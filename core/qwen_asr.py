@@ -204,18 +204,38 @@ def resolve_engine(requested=None):
 
 
 def _model_source(repo_id):
-    """优先用本地完整副本；找不到再交给 HF/魔搭 缓存。
+    """优先用本地完整副本（含 asr.offline_dir 离线目录）；否则交给 HF/魔搭 缓存。
 
-    依次尝试 `asr.model_dir`（默认 `_model_cache/qwen3_asr`）、旧 `model_dir`、
-    `_model_cache/qwen3_asr`，兼容不同版本的模型存放位置。
+    完整性由 `core.asr_models` 判定（按 index.json 核对分片），避免"配置在、权重缺"
+    的半截目录被当成可用模型（实测会在加载时才炸）。
     """
+    try:
+        from core import asr_models
+    except Exception:
+        asr_models = None
+
+    if asr_models is not None:
+        spec = next((item for item in asr_models.MODELS.values() if item.repo == repo_id), None)
+        if spec is not None:
+            local = asr_models.model_path(spec)
+            if local is not None:
+                rprint(f"[green]Using local Qwen model: {local.resolve()}[/green]")
+                return str(local.resolve())
+            existing = next((path for path in asr_models.candidate_dirs(spec) if path.is_dir()), None)
+            if existing is not None:
+                raise RuntimeError(
+                    f"Qwen 模型不完整：{existing}\n"
+                    f"运行 `python -m app.models download {spec.key}` 续传/重下，"
+                    "或在设置里选择其他模型目录。"
+                )
+
+    # 未知仓库（例如 mlx 变体）：退回旧行为，只信任 config.json
     name = repo_id.split("/")[-1]
-    bases = [
+    for base in (
         Path(str(_setting("model_dir", "./_model_cache/qwen3_asr"))),
         Path(str(load_key_or("model_dir", "./_model_cache"))),
         Path("./_model_cache/qwen3_asr"),
-    ]
-    for base in bases:
+    ):
         local = base / name
         if (local / "config.json").is_file():
             rprint(f"[green]Using local Qwen model: {local.resolve()}[/green]")
