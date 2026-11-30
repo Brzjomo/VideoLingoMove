@@ -228,3 +228,5 @@ ffmpeg-master-latest-win64-gpl/
 
 # 原生 app 的产物归档
 /results/
+config.yaml.bak
+config.yaml.*.tmp

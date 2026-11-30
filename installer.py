@@ -2077,6 +2077,7 @@ def build_parser():
                         help="允许自动切换 pip 镜像（默认不改动用户全局设置）")
     parser.add_argument("--launch", action="store_true", help="装完启动应用")
     parser.add_argument("--no-launch", action="store_true", help="装完不启动")
+    parser.add_argument("--no-shortcut", action="store_true", help="不创建桌面快捷方式")
     return parser
 
 
@@ -2236,6 +2237,14 @@ __     ___     _            _     _
     panel("✅ 安装完成", style="bold green")
     info("启动应用：[bold cyan]python launch.py[/bold cyan] 或 "
          "[bold cyan]run_native.bat[/bold cyan]")
+
+    if not getattr(args, "no_shortcut", False):
+        try:
+            from app.shortcut import create_shortcut
+
+            info(f"桌面快捷方式：[bold cyan]{create_shortcut()}[/bold cyan]")
+        except Exception as error:  # noqa: BLE001 - 建快捷方式失败不该让安装算失败
+            info(f"⚠️ 桌面快捷方式未创建：{error}", style="yellow")
 
     if args.launch and not args.no_launch:
         return launch()

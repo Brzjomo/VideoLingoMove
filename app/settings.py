@@ -6,10 +6,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
-from pathlib import Path
-
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout,
@@ -124,10 +120,10 @@ class SettingsDialog(QDialog):
             return f"状态未知：{error}"
 
     def _open_model_manager(self) -> None:
-        subprocess.Popen(
-            [sys.executable, "-m", "app.models", "list"],
-            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
-        ) if sys.platform == "win32" else subprocess.Popen([sys.executable, "-m", "app.models", "list"])
+        from app.models_dialog import ModelsDialog
+
+        ModelsDialog(self).exec()
+        self.model_status.setText(self._model_summary())
 
     def _choose_results_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择结果目录", self.results_dir.text() or ".")

@@ -36,7 +36,7 @@ try:
 except Exception:
     pass
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal  # noqa: E402
+from PySide6.QtCore import QDir, QLockFile, QObject, Qt, QThread, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QColor, QPainter, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
@@ -179,9 +179,10 @@ class MainWindow(QMainWindow):
         self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止")
         self.btn_open = QPushButton("打开结果目录")
+        self.btn_models = QPushButton("模型…")
         self.btn_settings = QPushButton("设置…")
         for button in (self.btn_files, self.btn_dir, self.btn_start, self.btn_pause,
-                       self.btn_stop, self.btn_open, self.btn_settings):
+                       self.btn_stop, self.btn_open, self.btn_models, self.btn_settings):
             buttons.addWidget(button)
         buttons.addStretch(1)
         layout.addLayout(buttons)
@@ -209,6 +210,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.clicked.connect(self.toggle_pause)
         self.btn_stop.clicked.connect(self.stop_queue)
         self.btn_open.clicked.connect(self.open_results)
+        self.btn_models.clicked.connect(self.open_models)
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
@@ -331,6 +333,26 @@ class MainWindow(QMainWindow):
 
             subprocess.Popen(["xdg-open", str(directory)])
 
+    def open_models(self) -> None:
+        from app.models_dialog import ModelsDialog
+
+        ModelsDialog(self).exec()
+
+    def check_models_on_start(self) -> None:
+        """首次启动（或模型被删）时引导下载，避免用户点开始后才发现没模型。"""
+        try:
+            from core import asr_models
+
+            active = str(asr_models._config("asr.qwen_model", "1.7b"))
+            if asr_models.ready_for(active):
+                return
+        except Exception:
+            return
+        from app.models_dialog import ModelsDialog
+
+        self.append_log("检测到本地 ASR 模型缺失，已打开模型下载向导。")
+        ModelsDialog(self, startup=True).exec()
+
     def open_settings(self) -> None:
         from app.settings import SettingsDialog
 
@@ -351,7 +373,19 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     app = QApplication(sys.argv[:1])
+
+    # 单实例：两个窗口同时写 output/ 与 config.yaml 会互相踩
+    lock = QLockFile(str(Path(QDir.tempPath()) / "videolingo_instance.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        QMessageBox.warning(None, "VideoLingo 已在运行",
+                            "已经有一个 VideoLingo 窗口在运行。\n"
+                            "请切换到那个窗口；如果它已崩溃，重启电脑或删除临时目录里的 "
+                            "videolingo_instance.lock 后重试。")
+        return 1
+
     window = MainWindow()
+    window._instance_lock = lock  # 保持引用，窗口关闭/进程退出时自动释放
     bridge = StreamBridge()
     bridge.text.connect(window.append_log)
     sys.stdout = bridge
@@ -359,6 +393,7 @@ def main(argv=None) -> int:
     if args.paths:
         window.add_paths(args.paths)
     window.show()
+    QTimer.singleShot(400, window.check_models_on_start)
     return app.exec()
 
 

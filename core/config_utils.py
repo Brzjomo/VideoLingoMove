@@ -1,7 +1,9 @@
 from ruamel.yaml import YAML
 from typing import Any
 import os, sys, re, shutil
+import tempfile
 import threading
+from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -18,6 +20,32 @@ ENV_PREFIX = 'VIDEOLINGO_'
 # 尚未替换的占位符（模板里的值），命中即视为"未配置"
 PLACEHOLDER_MARKERS = ('YOUR_', '密钥', 'your_', '<', '>')
 
+
+def _write_config(data) -> None:
+    """原子写 config.yaml：同目录临时文件 + os.replace，并保留一份 .bak。
+
+    为什么不能直接 open(..., 'w')：写到一半断电/被杀，配置文件就被截断，
+    下次启动所有 `load_key` 都拿到默认值，用户看起来像"设置全丢了"。
+    这里先写临时文件并 fsync，再原子替换；替换前把旧文件复制成 config.yaml.bak。
+    """
+    target = Path(CONFIG_PATH)
+    directory = target.parent if str(target.parent) else Path(".")
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(directory))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            yaml.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if target.exists():
+            shutil.copy2(target, target.with_name(target.name + ".bak"))
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 def _to_env_name(key: str) -> str:
     """把配置键路径转成环境变量名：`api.key` -> `VIDEOLINGO_API_KEY`"""
@@ -141,13 +169,11 @@ def update_key(key: str, new_value: Any, add_missing: bool = False) -> bool:
             # 选择 "auto" 时不覆盖：此时应交给下一次转录写入真实检测结果。
             if key == "whisper.language" and new_value != "auto" and "detected_language" in current:
                 current["detected_language"] = new_value
-            with open(CONFIG_PATH, 'w', encoding='utf-8') as file:
-                yaml.dump(data, file)
+            _write_config(data)
             return True
         if add_missing and isinstance(current, dict):
             current[keys[-1]] = new_value
-            with open(CONFIG_PATH, 'w', encoding='utf-8') as file:
-                yaml.dump(data, file)
+            _write_config(data)
             return True
         raise KeyError(f"Key '{keys[-1]}' not found in configuration")
 
@@ -322,8 +348,7 @@ def assign_key(target_key: str, source_key: str) -> bool:
 
         if isinstance(current, dict) and target_keys[-1] in current:
             current[target_keys[-1]] = source_value
-            with open(CONFIG_PATH, 'w', encoding='utf-8') as file:
-                yaml.dump(data, file)
+            _write_config(data)
             return True
         else:
             raise KeyError(f"Key '{target_keys[-1]}' not found in configuration")
