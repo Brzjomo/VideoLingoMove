@@ -184,6 +184,14 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
         except Exception:
             pass
 
+        # 真实 usage 记进计价台账（含缓存命中/未命中）；失败不影响翻译
+        try:
+            from core import pricing
+
+            pricing.record_response_usage(str(log_title or "llm"), response.usage, model=model)
+        except Exception:
+            pass
+
         raw_content = response.choices[0].message.content
 
         if not response_json:

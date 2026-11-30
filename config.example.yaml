@@ -266,3 +266,27 @@ language_split_without_space:
 - 'ja'
 speed_factor:
   max: 1.4
+
+# 计价：DeepSeek 价目表（元/百万 tokens），用户可改；峰谷按北京时间自动判定
+# 空闲价 = 高峰价的一半；法定节假日、周末、调休上班的周末全天按空闲
+pricing:
+  currency: CNY
+  timezone: Asia/Shanghai
+  windows:
+    peak: ['09:00-12:00', '14:00-18:00']
+    weekdays: [0, 1, 2, 3, 4]
+    holidays:
+      - '2026-01-01..2026-01-03'
+      - '2026-02-15..2026-02-23'
+      - '2026-04-04..2026-04-06'
+      - '2026-05-01..2026-05-05'
+      - '2026-06-19..2026-06-21'
+      - '2026-09-25..2026-09-27'
+      - '2026-10-01..2026-10-07'
+  models:
+    deepseek-chat:
+      input_cache_hit:  {off_peak: 0.02, peak: 0.04}
+      input_cache_miss: {off_peak: 1.00, peak: 2.00}
+      output:           {off_peak: 4.00, peak: 8.00}
+  # 仅当接口不返回缓存字段时的回退命中率（DeepSeek 会返回，一般用不到）
+  assumed_cache_hit_rate: 0.0

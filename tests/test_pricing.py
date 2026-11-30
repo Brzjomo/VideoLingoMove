@@ -15,9 +15,11 @@
 import datetime as dt
 import json
 import os
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -313,3 +315,120 @@ class TestDefaultTableMatchesUserTable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUsageExtraction(unittest.TestCase):
+    """从 API usage 里取缓存命中/未命中/输出：兼容 DeepSeek 与 OpenAI 两种字段。"""
+
+    def test_deepseek_shape(self):
+        usage = SimpleNamespace(
+            prompt_tokens=1000, completion_tokens=200,
+            prompt_cache_hit_tokens=900, prompt_cache_miss_tokens=100,
+        )
+        self.assertEqual(
+            pricing.extract_usage(usage),
+            {"cache_hit": 900, "cache_miss": 100, "output": 200},
+        )
+
+    def test_openai_details_shape(self):
+        usage = SimpleNamespace(
+            prompt_tokens=1000, completion_tokens=50,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=400),
+        )
+        self.assertEqual(
+            pricing.extract_usage(usage),
+            {"cache_hit": 400, "cache_miss": 600, "output": 50},
+        )
+
+    def test_dict_shape(self):
+        usage = {"prompt_tokens": 10, "completion_tokens": 2,
+                 "prompt_cache_hit_tokens": 6, "prompt_cache_miss_tokens": 4}
+        self.assertEqual(
+            pricing.extract_usage(usage),
+            {"cache_hit": 6, "cache_miss": 4, "output": 2},
+        )
+
+    def test_missing_fields_fall_back_to_assumed_rate(self):
+        usage = {"prompt_tokens": 1000, "completion_tokens": 10}
+        result = pricing.extract_usage(usage, assumed_cache_hit_rate=0.5)
+        self.assertEqual(result["cache_hit"], 500)
+        self.assertEqual(result["cache_miss"], 500)
+
+    def test_none_usage_is_zero(self):
+        self.assertEqual(
+            pricing.extract_usage(None),
+            {"cache_hit": 0, "cache_miss": 0, "output": 0},
+        )
+
+
+class TestLedgerRuntime(unittest.TestCase):
+    """每个视频一份台账：start_video → 逐次记账 → 落盘 → 报表。"""
+
+    def setUp(self):
+        pricing.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ledger_path = os.path.join(self.tmp.name, "log", "cost_ledger.json")
+        self.report_path = os.path.join(self.tmp.name, "log", "cost_report.txt")
+        self._patches = [
+            mock.patch.object(pricing, "LEDGER_PATH", self.ledger_path),
+            mock.patch.object(pricing, "REPORT_PATH", self.report_path),
+        ]
+        for patch in self._patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self._patches):
+            patch.stop()
+        pricing.reset()
+        self.tmp.cleanup()
+
+    def test_start_video_resets_entries(self):
+        ledger = pricing.start_video("a.mp4")
+        ledger.add("翻译", cache_hit=1, cache_miss=1, output=1, at=PEAK)
+        new_ledger = pricing.start_video("b.mp4")
+        self.assertEqual(new_ledger.video, "b.mp4")
+        self.assertEqual(new_ledger.entries, [])
+
+    def test_record_response_usage_adds_entry_and_saves(self):
+        pricing.start_video("demo.mp4")
+        usage = SimpleNamespace(
+            prompt_tokens=1000, completion_tokens=200,
+            prompt_cache_hit_tokens=900, prompt_cache_miss_tokens=100,
+        )
+        entry = pricing.record_response_usage("翻译", usage, model="deepseek-chat", at=PEAK)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["tokens"]["input_cache_hit"], 900)
+        self.assertEqual(entry["stage"], "翻译")
+        with open(self.ledger_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        self.assertEqual(data["summary"]["calls"], 1)
+        self.assertEqual(data["summary"]["video"], "demo.mp4")
+        self.assertGreater(data["summary"]["amount"], 0)
+
+    def test_record_usage_never_raises(self):
+        pricing.start_video("demo.mp4")
+        self.assertIsNotNone(pricing.record_response_usage("翻译", None))
+        entry = pricing.record_response_usage("翻译", None)
+        self.assertEqual(entry["amount"], 0.0)
+
+    def test_write_report(self):
+        pricing.start_video("demo.mp4")
+        pricing.record_response_usage(
+            "翻译",
+            SimpleNamespace(prompt_tokens=1_000_000, completion_tokens=1_000_000,
+                            prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=1_000_000),
+            at=OFF,
+        )
+        text = pricing.write_report(video="demo.mp4", duration="12:34")
+        self.assertIn("总费用：5.000 CNY", text)
+        self.assertTrue(os.path.isfile(self.report_path))
+
+    def test_write_report_without_entries_is_empty(self):
+        pricing.start_video("empty.mp4")
+        self.assertEqual(pricing.write_report(), "")
+        self.assertFalse(os.path.exists(self.report_path))
+
+    def test_active_ledger_autocreates(self):
+        self.assertIsNotNone(pricing.active_ledger())
+        pricing.reset()
+        self.assertIsNone(pricing.active_ledger(create=False))

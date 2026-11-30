@@ -178,6 +178,20 @@ def get_formated_total_estimated_cost():
     return "{:.5f}".format(get_total_estimated_cost()) + "元"
 
 def record_messages():
+    # 有真实台账时写详细报表（按阶段/缓存命中率/峰谷）；否则退回旧的估算文本
+    try:
+        from core import pricing
+
+        ledger = pricing.active_ledger(create=False)
+        if ledger is not None and ledger.entries:
+            text = ledger.report(video=original_name or "",
+                                 duration=convert_seconds(time_duration))
+            with open("output/cost.txt", "w", encoding="utf-8") as f:
+                f.write(text)
+            return
+    except Exception:
+        pass
+
     output = "消耗时长: " + convert_seconds(time_duration)
     output += "\n" + "消耗 prompt tokens: " + str(prompt_tokens)
     output += "\n" + "消耗 completion tokens: " + str(completion_tokens)

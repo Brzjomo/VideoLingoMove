@@ -66,6 +66,8 @@ DEFAULT_PRICING: Dict[str, Any] = {
             "output": {"peak": 8.0, "off_peak": 4.0},
         }
     },
+    #: 仅当接口完全不返回缓存字段时才用（DeepSeek 会返回，一般用不到）
+    "assumed_cache_hit_rate": 0.0,
 }
 
 #: 展示用的小数位；内部累加用 6 位，避免大量小额调用被四舍五入吃掉
@@ -343,7 +345,8 @@ def _money(value: float) -> str:
 
 
 def _tokens_text(tokens: Dict[str, int]) -> str:
-    return f"{tokens['input_cache_miss']:,} / {tokens['input_cache_hit']:,} / {tokens['output']:,}"
+    """未命中 / 命中；输出单独一列，避免重复展示。"""
+    return f"{tokens['input_cache_miss']:,} / {tokens['input_cache_hit']:,}"
 
 
 @dataclass
@@ -493,3 +496,117 @@ class Ledger:
         if local:
             lines.append(f"本地计算：{local}（0 元）")
         return "\n".join(lines)
+
+
+# ------------------------------------------------------------ 运行期单例 ----
+
+#: 每个视频一份台账：`output/log/cost_ledger.json`；人读报表另存 `cost_report.txt`
+LEDGER_PATH = "output/log/cost_ledger.json"
+REPORT_PATH = "output/log/cost_report.txt"
+
+_ACTIVE_LEDGER: Optional["Ledger"] = None
+
+
+def start_video(video: str = "", ledger: Optional["Ledger"] = None) -> "Ledger":
+    """开始一个新视频的台账（会清空上一个视频的累积）。"""
+    global _ACTIVE_LEDGER
+    _ACTIVE_LEDGER = ledger if ledger is not None else Ledger(video=video)
+    return _ACTIVE_LEDGER
+
+
+def active_ledger(create: bool = True) -> Optional["Ledger"]:
+    """取当前视频的台账；`create=True` 且尚未开始时自动建一个空台账。"""
+    global _ACTIVE_LEDGER
+    if _ACTIVE_LEDGER is None and create:
+        _ACTIVE_LEDGER = Ledger()
+    return _ACTIVE_LEDGER
+
+
+def reset() -> None:
+    global _ACTIVE_LEDGER
+    _ACTIVE_LEDGER = None
+
+
+def _field(value, name):
+    """兼容 OpenAI SDK 对象与普通 dict 两种 usage 形态。"""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def extract_usage(usage, *, assumed_cache_hit_rate: float = 0.0) -> Dict[str, int]:
+    """从 OpenAI 兼容的 `usage` 里取"缓存命中 / 未命中 / 输出"三类 token。
+
+    优先级：
+      1. DeepSeek：`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
+      2. OpenAI 风格：`prompt_tokens_details.cached_tokens`（命中），其余算未命中
+      3. 接口什么都没给：按 `pricing.assumed_cache_hit_rate` 估（默认 0，保守）
+    """
+    prompt = int(_field(usage, "prompt_tokens") or 0)
+    output = int(_field(usage, "completion_tokens") or 0)
+
+    hit = _field(usage, "prompt_cache_hit_tokens")
+    miss = _field(usage, "prompt_cache_miss_tokens")
+    if hit is None or miss is None:
+        details = _field(usage, "prompt_tokens_details")
+        cached = _field(details, "cached_tokens")
+        if cached is not None:
+            hit = int(cached)
+            miss = max(0, prompt - int(cached))
+
+    if hit is None or miss is None:
+        rate = max(0.0, min(1.0, float(assumed_cache_hit_rate or 0.0)))
+        hit = int(round(prompt * rate))
+        miss = max(0, prompt - hit)
+
+    return {
+        "cache_hit": max(0, int(hit)),
+        "cache_miss": max(0, int(miss)),
+        "output": max(0, output),
+    }
+
+
+def record_response_usage(stage: str, usage, model: Optional[str] = None,
+                          at: Optional[_dt.datetime] = None) -> Optional[Dict[str, Any]]:
+    """把一次 API 调用的真实 usage 记进当前台账，并落盘。
+
+    任何异常都吞掉：计价不能影响正常翻译流程。
+    """
+    try:
+        ledger = active_ledger(create=True)
+        rate = float(ledger.pricing.get("assumed_cache_hit_rate", 0.0) or 0.0)
+        tokens = extract_usage(usage, assumed_cache_hit_rate=rate)
+        entry = ledger.add(stage, model=model, at=at, **tokens)
+        save_ledger()
+        return entry
+    except Exception:
+        return None
+
+
+def save_ledger(path: Optional[str] = None) -> None:
+    path = path or LEDGER_PATH
+    ledger = active_ledger(create=False)
+    if ledger is None:
+        return
+    ledger.video = ledger.video or ""
+    ledger.save(path)
+
+
+def write_report(path: Optional[str] = None, *, video: str = "", duration: str = "",
+                 local: str = "") -> str:
+    """写人读报表并返回文本；没有调用记录时返回空串。"""
+    ledger = active_ledger(create=False)
+    if ledger is None or not ledger.entries:
+        return ""
+    path = path or REPORT_PATH
+    text = ledger.report(video=video, duration=duration, local=local)
+    import os
+
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return text

@@ -533,6 +533,14 @@ def transcribe():
     # 同样适用（ffmpeg 的 -vn 只是丢弃不存在的视频轨）。
     video_file, _media_type = find_media_file()
 
+    # 计价台账：一个视频一份，ask_gpt 每次调用往里记真实 usage
+    try:
+        from core import pricing
+
+        pricing.start_video(os.path.basename(str(video_file)))
+    except Exception:
+        pass
+
     # 内容寻址缓存：命中"完整结果"时连 Demucs 人声分离都一起跳过。
     # 这是 dev 相对上游能多省一步的地方 —— dev 没有配音链路消费 vocal.mp3，
     # 所以缓存命中时根本不需要生成它。

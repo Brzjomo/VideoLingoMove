@@ -357,6 +357,16 @@ def align_timestamp_main():
                         .format(eu.convert_seconds(eu.time_duration), eu.prompt_tokens, eu.completion_tokens, 
                                 eu.get_total_tokens(), eu.get_formated_estimated_cost())))
     eu.record_messages()
+    # 价格台账的人读报表（按阶段、缓存命中率、峰/谷）；本地 ASR 等耗时为 0 元
+    try:
+        from core import pricing
+
+        report = pricing.write_report(video=getattr(eu, "original_name", "") or "",
+                                      duration=eu.convert_seconds(eu.time_duration))
+        if report:
+            console.print(Panel(report, title="🧾 本视频费用"))
+    except Exception as exc:  # noqa: BLE001 - 报表失败不能影响出片
+        console.print(f"[yellow]⚠️ 费用报表写入失败：{type(exc).__name__}: {exc}[/yellow]")
     send_tanslation_complete_notification()
 
 def record_summary_info():
