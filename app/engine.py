@@ -70,6 +70,12 @@ def _materialize(source: Path, target: Path) -> None:
 
 def prepare_workspace(source: Path, workspace: str = "output") -> Tuple[Path, str]:
     """清空工作区并把输入放进去；返回 (工作区内的媒体路径, video/audio)。"""
+    try:  # 无头运行（命令行/测试）也要拿到项目内 ffmpeg 与缓存目录
+        import runtime_libraries
+
+        runtime_libraries.setup()
+    except Exception:
+        pass
     from core.step1_ytdlp import sanitize_filename, write_input_manifest
 
     source = Path(source)
@@ -149,6 +155,7 @@ def archive_results(source: Path, result: TaskResult, workspace: str = "output")
         for item in work.glob(pattern):
             if item.is_file():
                 shutil.copy2(item, target / item.name)
+    result.result_dir = str(target)
     metadata = target / "task.json"
     metadata.write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     return target

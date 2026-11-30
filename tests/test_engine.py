@@ -88,6 +88,7 @@ class TestArchive(unittest.TestCase):
         metadata = json.loads((target / "task.json").read_text(encoding="utf-8"))
         self.assertTrue(metadata["ok"])
         self.assertEqual(metadata["amount"], 0.42)
+        self.assertEqual(metadata["result_dir"], str(target))
 
     def test_archive_avoids_name_collision(self):
         source = self.root / "tutorial.mp4"

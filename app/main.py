@@ -28,6 +28,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
+# 把项目内 ffmpeg / 缓存目录接进本进程（与 launch.py 一致，幂等）
+try:
+    import runtime_libraries
+
+    runtime_libraries.setup()
+except Exception:
+    pass
+
 from PySide6.QtCore import QObject, Qt, QThread, Signal  # noqa: E402
 from PySide6.QtGui import QColor, QPainter, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402

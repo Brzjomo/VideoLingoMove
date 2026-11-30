@@ -225,3 +225,6 @@ ffmpeg-master-latest-win64-gpl/
 !devdocs/**/*.md
 # ASR 基准输出（scripts/bench_*.py）
 /.bench/
+
+# 原生 app 的产物归档
+/results/
