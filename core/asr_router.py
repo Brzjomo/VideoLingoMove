@@ -56,14 +56,9 @@ def available() -> dict:
 
 
 def configured_backend() -> str:
-    """读取 `asr.backend`；旧配置里有 `asr_engine` 时做一次映射。"""
+    """读取 `asr.backend`（auto / qwen / whisper），非法值按 auto 处理。"""
     value = load_key_or("asr.backend")
     if value is None:
-        legacy = load_key_or("asr_engine")
-        if legacy == "volcano":
-            return "whisper"  # 火山下线后回退到 whisper（本地路径仍然可用）
-        if legacy:
-            return "whisper"
         return AUTO
     value = str(value).strip().lower()
     return value if value in (AUTO,) + BACKENDS else AUTO

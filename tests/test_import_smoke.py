@@ -41,10 +41,11 @@ PIPELINE_MODULES = (
     "core.align_model",
     "easy_util",
     "runtime_libraries",
-    "st_components.sidebar_setting",
-    "st_components.download_video_section",
-    "st_components.imports_and_utils",
-    "st_components.task_runner",
+    "core.task_runner",
+    "core.asr_router",
+    "core.asr_models",
+    "app.ingest",
+    "app.engine",
 )
 
 

@@ -14,8 +14,8 @@ def sanitize_filename(filename):
     # Use default name if filename is empty
     return filename if filename else 'video'
 
-# 上传纯音频时，st_components.download_video_section.convert_audio_to_video()
-# 会把音频包成一个黑底视频，文件名固定为 black_screen.mp4，再走与视频完全相同的流程。
+# 纯音频输入：input_manifest.json 里记录 media_type=audio，下游据此跳过压制。
+# 历史上曾把音频包成 black_screen.mp4 占位视频；v4 已改为清单标记，这里保留旧名兼容。
 AUDIO_PLACEHOLDER_NAME = 'black_screen.mp4'
 
 def is_audio_placeholder(video_file: str) -> bool:
@@ -44,103 +44,6 @@ def probe_duration(media_file: str) -> float:
             f"无法用 ffprobe 读取时长：{media_file}（{result.stderr.strip()[:200]}）"
         )
 
-
-def download_video_ytdlp(url, save_path='output', resolution='1080', cutoff_time=None):
-    allowed_resolutions = ['360', '1080', 'best']
-    if resolution not in allowed_resolutions:
-        resolution = '360'
-    
-    os.makedirs(save_path, exist_ok=True)
-    ydl_opts = {
-        'format': 'bestvideo+bestaudio/best' if resolution == 'best' else f'bestvideo[height<={resolution}]+bestaudio/best[height<={resolution}]',
-        'outtmpl': f'{save_path}/%(title)s.%(ext)s',
-        'noplaylist': True,
-        'writethumbnail': True,
-        # 明确要求合并成 mp4。否则 bestvideo+bestaudio 可能被合并成 mkv/webm，
-        # 后续 -c copy 与字幕烧录都按 mp4 假设，容易在这一步踩坑。
-        'merge_output_format': 'mp4',
-        'postprocessors': [{
-            'key': 'FFmpegThumbnailsConvertor',
-            'format': 'jpg',
-        }],
-    }
-
-    # --- YouTube 专用设置（config 的 `youtube:` 段，缺失时视为未配置）---
-    # 用 load_key_or 是因为旧 config.yaml 里可能还没有这个段：
-    # config_utils 只在文件缺失时才从模板引导，已存在的旧文件不会自动补键。
-    youtube = load_key_or("youtube") or {}
-    if not isinstance(youtube, dict):
-        youtube = {}
-
-    # 需要登录 / 年龄限制 / 会员视频：填 Netscape 格式的 cookies.txt 路径
-    cookies_path = youtube.get("cookies_path") or ""
-    if cookies_path:
-        if os.path.exists(cookies_path):
-            ydl_opts["cookiefile"] = str(cookies_path)
-        else:
-            print(f"[yellow]⚠️ youtube.cookies_path 指向的文件不存在：{cookies_path}[/yellow]")
-
-    # 代理语义（与 yt-dlp 约定一致）：
-    #   缺省/None = 交给 yt-dlp 自己按系统与环境变量发现
-    #   空串 ""   = 显式禁用代理（环境里有 HTTP_PROXY 时很有用）
-    #   URL       = 强制使用该代理
-    proxy = youtube.get("proxy")
-    if proxy is not None:
-        if not isinstance(proxy, str):
-            raise ValueError("youtube.proxy 必须是 null、空字符串或代理 URL")
-        ydl_opts["proxy"] = proxy.strip()
-
-    # Update yt-dlp to avoid download failure due to API changes
-    try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"])
-    except subprocess.CalledProcessError as e:
-        print(f"Warning: Failed to update yt-dlp: {e}")
-    # Reload yt-dlp
-    if 'yt_dlp' in sys.modules:
-        del sys.modules['yt_dlp']
-    from yt_dlp import YoutubeDL
-    with YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-    
-    # Check and rename files after download
-    for file in os.listdir(save_path):
-        if os.path.isfile(os.path.join(save_path, file)):
-            filename, ext = os.path.splitext(file)
-            new_filename = sanitize_filename(filename)
-            if new_filename != filename:
-                os.rename(os.path.join(save_path, file), os.path.join(save_path, new_filename + ext))
-
-    # 记录输入清单：后续步骤据此区分音频/视频输入，不必再靠文件名特判
-    write_input_manifest(find_video_files(save_path), "video", save_path)
-
-    # cut the video to make demo
-    if cutoff_time:
-        print(f"Cutoff time: {cutoff_time}, Now checking video duration...")
-        video_file = find_video_files(save_path)
-        
-        # 用 ffprobe 取时长，而不是 librosa.get_duration(filename=...)：
-        # `filename=` 参数在 librosa 1.x 已被移除，且 ffmpeg/ffprobe 本就是硬依赖，
-        # 没必要为一次时长查询引入音频解码库。
-        duration = probe_duration(video_file)
-        
-        if duration > cutoff_time:
-            print(f"Video duration ({duration:.2f}s) is longer than cutoff time. Cutting the video...")
-            file_name, file_extension = os.path.splitext(video_file)
-            trimmed_file = f"{file_name}_trim{file_extension}"
-            ffmpeg_cmd = ['ffmpeg', '-i', video_file, '-t', str(cutoff_time), '-c', 'copy', trimmed_file]
-            print("🎬 Start cutting video...")
-            process = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding='utf-8')
-            for line in process.stdout:
-                print(line, end='')
-            process.wait()
-            print(f"✅ Video has been cut to the first {cutoff_time} seconds")
-            
-            # Remove the original file and rename the trimmed file
-            os.remove(video_file)
-            os.rename(trimmed_file, video_file)
-            print(f"Original file removed and trimmed file renamed to {os.path.basename(video_file)}")
-        else:
-            print(f"Video duration ({duration:.2f}s) is not longer than cutoff time. No need to cut.")
 
 # 本流程自己生成的成品，永远不算"待处理的源视频"。
 # 旧实现用 `not file.startswith("output/output")` 过滤，方向是错的（两个方向都错）：
@@ -263,18 +166,3 @@ def is_audio_only_input(save_path='output') -> bool:
     except Exception:
         return False
 
-if __name__ == '__main__':
-    # Windows 控制台默认是 GBK，本模块会打印 emoji 与中文，直接运行会抛
-    # UnicodeEncodeError（实测 `python -m core.step2_whisperX` 会崩）。
-    # rich 的终端编码是首次打印时才决定的，因此在入口处补一次即可修复。
-    try:
-        import easy_util as _eu
-        _eu.ensure_utf8_console()
-    except Exception:
-        pass
-    # Example usage
-    url = input('Please enter the URL of the video you want to download: ')
-    resolution = input('Please enter the desired resolution (360/1080, default 1080): ')
-    resolution = int(resolution) if resolution.isdigit() else 1080
-    download_video_ytdlp(url, resolution=resolution)
-    print(f"🎥 Video has been downloaded to {find_video_files()}")

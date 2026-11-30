@@ -1,7 +1,6 @@
 """向后兼容入口：真正的实现在 installer.py。
 
-保留这个文件是因为启动器（OneKeyStart.bat / batch/StartBatch.bat /
-AudioExtract/Start.bat）与文档都还在调用 `python install.py`。
+保留这个文件是因为启动器（OneKeyStart.bat）与文档都还在调用 `python install.py`。
 行为与 `python installer.py --launch` 一致。
 
 体检请直接用：`python installer.py --check`（或 `python install.py --check`）。

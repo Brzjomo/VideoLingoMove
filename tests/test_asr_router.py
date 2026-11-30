@@ -111,13 +111,6 @@ class TestConfigBackend(unittest.TestCase):
         ):
             self.assertEqual(asr_router.configured_backend(), "qwen")
 
-    def test_legacy_volcano_maps_to_whisper(self):
-        values = {"asr_engine": "volcano"}
-        with mock.patch.object(
-            asr_router, "load_key_or", side_effect=lambda key, default=None: values.get(key, default)
-        ):
-            self.assertEqual(asr_router.configured_backend(), "whisper")
-
     def test_invalid_value_is_auto(self):
         values = {"asr.backend": "something"}
         with mock.patch.object(

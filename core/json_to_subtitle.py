@@ -78,13 +78,7 @@ def extract_segments(data: Dict) -> List[Dict]:
     # 检查完整版格式
     elif 'converted_result' in data and 'segments' in data['converted_result']:
         segments = data['converted_result']['segments']
-    # 检查原始火山引擎格式
-    elif 'original_result' in data and 'result' in data['original_result']:
-        # 需要转换火山引擎格式
-        from core.all_whisper_methods.volcano_asr import VolcanoASR
-        asr = VolcanoASR()
-        whisper_result = asr._convert_to_whisper_format(data['original_result'])
-        segments = whisper_result['segments']
+
     else:
         raise ValueError("无法识别JSON格式：未找到segments或converted_result字段")
 

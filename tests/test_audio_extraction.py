@@ -55,10 +55,10 @@ def _code_only(path):
 
 
 class ExtractionSourceTest(unittest.TestCase):
-    def test_timeline_flag_present_on_both_commands(self):
+    def test_timeline_flag_present(self):
         code = _code_only(WHISPER_UTILS)
-        self.assertEqual(code.count(TIMELINE_FLAG), 2,
-                         "raw.wav 与 raw.mp3 两条抽取命令都必须带时间轴对齐标志")
+        self.assertEqual(code.count(TIMELINE_FLAG), 1,
+                         "raw.mp3 抽取命令必须带时间轴对齐标志")
 
     def test_raw_mp3_no_longer_derived_from_raw_wav(self):
         """这是"假 32kHz"的根因：raw.mp3 若以 raw.wav 为输入，带宽就已被限死。"""
@@ -66,13 +66,6 @@ class ExtractionSourceTest(unittest.TestCase):
         self.assertNotIn("'-i', RAW_AUDIO_WAV_FILE", code)
         # raw.mp3 必须以源媒体为输入
         self.assertIn("'-i', video_file", code)
-
-    def test_volcano_format_contract_intact(self):
-        """火山侧 ffprobe 校验 16kHz/单声道/s16，这三个参数不能动。"""
-        code = _code_only(WHISPER_UTILS)
-        self.assertIn("'-ar', '16000'", code)
-        self.assertIn("'-ac', '1'", code)
-        self.assertIn("'pcm_s16le'", code)
 
     def test_encoder_fallback_present(self):
         """conda-forge 等构建没有 libmp3lame，必须有回退而不是直接失败。"""
@@ -123,14 +116,6 @@ class ExtractionBehaviorTest(unittest.TestCase):
     def _import_module(self):
         from core.all_whisper_methods import whisperX_utils
         return whisperX_utils
-
-    def test_volcano_wav_contract_holds(self):
-        module = self._import_module()
-        module.convert_video_to_audio(str(self._make_source(440)))
-        values = self._ffprobe("output/audio/raw.wav",
-                               "stream=sample_rate,channels,bits_per_sample")
-        self.assertEqual(values, ["16000", "1", "16"],
-                         "火山 ASR 的 ffprobe 校验要求 16kHz/单声道/16bit")
 
     def test_raw_mp3_is_genuinely_32khz(self):
         module = self._import_module()

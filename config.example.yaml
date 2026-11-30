@@ -46,7 +46,6 @@ asr:
   qwen_engine: 'transformers'
 
 # 旧键：保留仅为兼容；asr.backend 优先级更高
-asr_engine: 'whisper'
 demucs: false
 whisper:
   # ["medium", "large-v3", "large-v3-turbo"]. Note: for zh model will force to use Belle/large-v3
@@ -61,64 +60,7 @@ whisper:
   initial_prompt: ''
 
 # Volcano Engine ASR configuration
-volcano_asr:
-  # App ID from Volcano Engine console
-  app_id: 'YOUR_VOLCANO_APP_ID'
-  # Access token from Volcano Engine console
-  access_token: 'YOUR_VOLCANO_ACCESS_TOKEN'
-  # Resource ID, default: "volc.bigasr.auc"
-  resource_id: 'volc.bigasr.auc'
-  # Language code (optional, auto-detect if empty)
-  # en-US, ja-JP, id-ID, es-MX, pt-BR, de-DE, fr-FR, ko-KR, fil-PH, ms-MY, th-TH, ar-SA
-  language: 'zh-CN'
-  # Enable punctuation
-  enable_punc: false
-  # Enable ITN (text normalization)
-  enable_itn: true
-  # Enable DDC (semantic smoothing)
-  enable_ddc: true
-  # Enable speaker info (speaker diarization)
-  enable_speaker_info: false
-  # Show utterances with timestamps
-  show_utterances: true
-  # Enable channel split for stereo audio
-  enable_channel_split: false
-  # Use VAD segmentation
-  vad_segment: false
-  # Model version: "310" (default) or "400" (improved performance)
-  model_version: '400'
-
-# TOS (Volcano Engine Object Storage) configuration
-tos:
-  # Access Key from Volcano Engine console
-  access_key: 'YOUR_TOS_ACCESS_KEY'
-  # Secret Key from Volcano Engine console
-  secret_key: 'YOUR_TOS_SECRET_KEY'
-  # Endpoint for TOS service
-  endpoint: 'tos-cn-shanghai.volces.com'
-  # Region for TOS service
-  region: 'cn-shanghai'
-  # Bucket name
-  bucket_name: 'lingo'
-  # Whether to enable TOS upload (if false, will use file:// URLs)
-  enabled: true
-  # Public URL prefix (auto-generated if empty)
-  public_url_prefix: ''
-  # Auto cleanup uploaded files after ASR completion
-  auto_cleanup: true
-
-# Video resolution [0x0, 640x360, 1920x1080]  0x0 will generate a 0-second black video placeholder
 resolution: '0x0'
-ytb_resolution: '1080'
-
-# YouTube 下载设置
-youtube:
-  # 需要登录 / 年龄限制 / 会员视频：填 Netscape 格式 cookies.txt 的路径（留空表示不用）
-  cookies_path: ''
-  # 代理。留空字符串 = 显式禁用代理（环境里有 HTTP_PROXY 时有用）；
-  # 删除本行或写 null = 交给 yt-dlp 按系统/环境变量自动发现；填 URL = 强制使用该代理
-  proxy: null
-
 subtitle:
   # 按语言自动设置字幕长度（推荐开启）：
   #   开 = 切「识别语言」/改「目标语言」时按语言档位覆盖下面两个值，且**运行期按当前语言现算**
@@ -276,17 +218,17 @@ pricing:
     peak: ['09:00-12:00', '14:00-18:00']
     weekdays: [0, 1, 2, 3, 4]
     holidays:
-      - '2026-01-01..2026-01-03'
-      - '2026-02-15..2026-02-23'
-      - '2026-04-04..2026-04-06'
-      - '2026-05-01..2026-05-05'
-      - '2026-06-19..2026-06-21'
-      - '2026-09-25..2026-09-27'
-      - '2026-10-01..2026-10-07'
+    - '2026-01-01..2026-01-03'
+    - '2026-02-15..2026-02-23'
+    - '2026-04-04..2026-04-06'
+    - '2026-05-01..2026-05-05'
+    - '2026-06-19..2026-06-21'
+    - '2026-09-25..2026-09-27'
+    - '2026-10-01..2026-10-07'
   models:
     deepseek-chat:
-      input_cache_hit:  {off_peak: 0.02, peak: 0.04}
+      input_cache_hit: {off_peak: 0.02, peak: 0.04}
       input_cache_miss: {off_peak: 1.00, peak: 2.00}
-      output:           {off_peak: 4.00, peak: 8.00}
+      output: {off_peak: 4.00, peak: 8.00}
   # 仅当接口不返回缓存字段时的回退命中率（DeepSeek 会返回，一般用不到）
   assumed_cache_hit_rate: 0.0

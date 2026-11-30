@@ -7,7 +7,6 @@ from core.config_utils import update_key
 
 AUDIO_DIR = "output/audio"
 RAW_AUDIO_FILE = "output/audio/raw.mp3"  # 向后兼容
-RAW_AUDIO_WAV_FILE = "output/audio/raw.wav"  # 新的原始WAV文件
 CLEANED_CHUNKS_EXCEL_PATH = "output/log/cleaned_chunks.xlsx"
 
 def _ffmpeg_has_encoder(encoder_name: str) -> bool:
@@ -52,29 +51,7 @@ def compress_audio(input_file: str, output_file: str):
 def convert_video_to_audio(video_file: str):
     os.makedirs(AUDIO_DIR, exist_ok=True)
 
-    # --- 1) raw.wav：火山引擎 ASR 专用 ---
-    # ⚠️ 16kHz / 单声道 / 16-bit PCM 这三个参数是火山侧的硬约定：
-    #    volcano_asr._convert_audio_for_volcano() 会用 ffprobe 校验 sample_rate=16000、
-    #    channels=1、bits_per_sample=16，改动任意一项都会让火山分支直接失败。
-    #
-    # `aresample=async=1:first_pts=0` 用于把"解码出的采样点"与"容器呈现时间轴"
-    # 重新对齐：压缩帧可能解码出比容器时长更多的采样点，逐点拼接会把识别时钟
-    # 越推越后，导致字幕整体逐渐偏移（且下游无法修复，因为成片用的是同一条时钟）。
-    if not os.path.exists(RAW_AUDIO_WAV_FILE):
-        print(f"🎬➡️🎵 Converting video to high quality WAV audio (Volcano ASR format) ......")
-        subprocess.run([
-            'ffmpeg', '-y', '-i', video_file, '-vn',
-            '-af', 'aresample=async=1:first_pts=0',
-            '-ar', '16000',          # 采样率 16kHz
-            '-ac', '1',              # 单声道
-            '-acodec', 'pcm_s16le',  # 16-bit PCM
-            '-metadata', 'encoding=UTF-8',
-            '-f', 'wav',             # WAV格式
-            RAW_AUDIO_WAV_FILE
-        ], check=True, stderr=subprocess.PIPE)
-        print(f"🎬➡️🎵 Converted <{video_file}> to Volcano ASR format: <{RAW_AUDIO_WAV_FILE}>\n")
-
-    # --- 2) raw.mp3：Whisper 转录 + Demucs 人声分离的输入 ---
+    # raw.mp3：Whisper 转录 + Demucs 人声分离的输入（v4 已删掉火山专用的 raw.wav）
     # 必须直接从**源视频**编码。旧实现是从上面那个 16kHz 的 raw.wav 转码出来的，
     # 虽然写着 `-ar 32000`，实际带宽已被 raw.wav 限制在 8kHz 以内 —— 参数是假的，
     # Demucs 与 Whisper 拿到的都是窄带音频。
