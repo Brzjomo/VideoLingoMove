@@ -113,7 +113,12 @@ def load_key_or(key: str, default: Any = None) -> Any:
         return default
 
 
-def update_key(key: str, new_value: Any) -> bool:
+def update_key(key: str, new_value: Any, add_missing: bool = False) -> bool:
+    """写入配置；`add_missing=True` 时不存在的中层键会自动建出来。
+
+    旧版本对缺失键直接抛 KeyError，导致"新版本新增的 asr.* / pricing.* 键在旧
+    config.yaml 里写不进去"——迁移时必须兼容老配置文件。
+    """
     with config_lock:
         data = _read_config()
 
@@ -121,6 +126,9 @@ def update_key(key: str, new_value: Any) -> bool:
         current = data
         for k in keys[:-1]:
             if isinstance(current, dict) and k in current:
+                current = current[k]
+            elif add_missing and isinstance(current, dict):
+                current[k] = {}
                 current = current[k]
             else:
                 return False
@@ -136,8 +144,12 @@ def update_key(key: str, new_value: Any) -> bool:
             with open(CONFIG_PATH, 'w', encoding='utf-8') as file:
                 yaml.dump(data, file)
             return True
-        else:
-            raise KeyError(f"Key '{keys[-1]}' not found in configuration")
+        if add_missing and isinstance(current, dict):
+            current[keys[-1]] = new_value
+            with open(CONFIG_PATH, 'w', encoding='utf-8') as file:
+                yaml.dump(data, file)
+            return True
+        raise KeyError(f"Key '{keys[-1]}' not found in configuration")
 
 
 def get_source_language() -> str:

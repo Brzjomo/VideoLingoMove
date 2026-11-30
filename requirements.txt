@@ -92,3 +92,11 @@ tos>=2.8.7
 #   pyannote-audio 4.x 自己声明，不再手工钉版本（钉住反而会与 torch 2.8 冲突）。
 # edge-tts / InquirerPy / xmltodict: 上游有、dev 代码里无人引用，不引入。
 # whisperx / demucs 的 git 源: 新栈改走 PyPI，不再需要 git+https 安装。
+# --- ASR：Qwen3-ASR（本地，默认 zh/en 等语言） ---------------------------------
+# qwen-asr 会连带装 gradio 等 UI 依赖（官方包自带的 demo），体积换准确性。
+# 模型权重不入库：由 app/models.py 下载到 _model_cache/qwen3_asr（魔搭优先）。
+qwen-asr==0.0.6
+# 语音边界裁剪（core/speech_edges.py）：只在 Qwen 路径用，很小
+silero-vad>=6.2.3,<6.3
+# HuggingFace 大文件走 Xet 通道；魔搭下载失败时回退 HF 用得上
+hf_xet>=1.8

@@ -34,6 +34,18 @@ transcription_only: false
 # false = 只用 spaCy 结果 + 标点就近断开（零 LLM 调用，断行略生硬）
 # 注意：关闭后「翻译」相关的 LLM 调用不受影响，只是不做断句优化。
 llm_sentence_split: true
+# ASR 后端：auto = 按识别语言自动分流（ja/ko → whisper，其余 → qwen）；也可强制 qwen / whisper
+# 实测依据见 devdocs/05-guides/10-v4原生重构方案.md 6.4（CER：中文 qwen 优、日/韩 whisper 优）
+asr:
+  backend: 'auto'
+  # Qwen3-ASR 档位：1.7b 更准（5.0GB 显存）；0.6b 省显存（2.5GB），准确率略低
+  qwen_model: '1.7b'
+  # Qwen 模型目录（模型管理器下载到这里，每个模型一个子目录）
+  model_dir: './_model_cache/qwen3_asr'
+  # 引擎：transformers（Windows/Linux）；macOS Apple Silicon 自动走 mlx
+  qwen_engine: 'transformers'
+
+# 旧键：保留仅为兼容；asr.backend 优先级更高
 asr_engine: 'whisper'
 demucs: false
 whisper:

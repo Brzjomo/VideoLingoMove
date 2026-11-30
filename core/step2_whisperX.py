@@ -77,6 +77,7 @@ from core.all_whisper_methods import transcription_cache
 from core.all_whisper_methods.demucs_vl import demucs_main, RAW_AUDIO_FILE, VOCAL_AUDIO_FILE
 from core.all_whisper_methods.whisperX_utils import process_transcription, convert_video_to_audio, split_audio, save_results, save_language, compress_audio, compute_normalization_gain, CLEANED_CHUNKS_EXCEL_PATH, RAW_AUDIO_WAV_FILE
 from core.step1_ytdlp import find_video_files, find_media_file
+from core.asr_router import resolve_backend, normalize_language, configured_backend
 
 # 尝试导入火山引擎ASR
 try:
@@ -85,6 +86,9 @@ try:
 except ImportError:
     VOLCANO_ASR_AVAILABLE = False
     rprint("[yellow]⚠️ 火山引擎ASR模块导入失败，确保volcano_asr.py文件存在[/yellow]")
+
+#: 本次运行选定的后端（transcribe() 里设置，分段调用时复用，避免每段重复探测）
+_ACTIVE_BACKEND = None
 
 # 注意：`ENHANCED_VOCAL_PATH` 只在 demucs=true 时被 enhance_vocals() 使用。
 MODEL_DIR = load_key("model_dir")
@@ -403,36 +407,21 @@ def transcribe_audio_with_volcano(audio_file: str, start: float, end: float) -> 
 
 
 def transcribe_audio(audio_file: str, start: float, end: float) -> Dict:
+    """转录音频文件：按 `asr.backend` / 识别语言分流到 Qwen 或 whisper。
+
+    返回结构与 whisper 分支一致（`{"segments": [...], "language": "zh"}`），
+    下游 process_transcription / 缓存都按同一契约消费。
     """
-    转录音频文件，根据配置选择ASR引擎
+    backend = _ACTIVE_BACKEND or resolve_backend(load_key_or("whisper.language", ""))
 
-    Args:
-        audio_file: 音频文件路径
-        start: 开始时间（秒）
-        end: 结束时间（秒）
+    if backend == "qwen":
+        from core import qwen_asr
 
-    Returns:
-        dict: 转录结果
-    """
-    # 获取ASR引擎配置
-    asr_engine = load_key("asr_engine")
+        # Demucs 开启时：用原始音轨做识别、用人声轨做强制对齐（上游同款双轨）
+        vocal_file = VOCAL_AUDIO_FILE if load_key("demucs") else audio_file
+        return qwen_asr.transcribe_audio(audio_file, vocal_file, start, end)
 
-    rprint(f"[cyan]🔧 Selected ASR engine: {asr_engine}[/cyan]")
-
-    if asr_engine == "volcano":
-        # 检查火山引擎配置
-        app_id = load_key("volcano_asr.app_id")
-        access_token = load_key("volcano_asr.access_token")
-
-        if not app_id or not access_token:
-            rprint("[yellow]⚠️ 火山引擎ASR配置不完整，回退到Whisper引擎[/yellow]")
-            rprint("[yellow]请在config.yaml中配置volcano_asr.app_id和volcano_asr.access_token[/yellow]")
-            asr_engine = "whisper"
-
-    if asr_engine == "volcano":
-        return transcribe_audio_with_volcano(audio_file, start, end)
-    else:
-        return transcribe_audio_with_whisper(audio_file, start, end)
+    return transcribe_audio_with_whisper(audio_file, start, end)
 
 
 def enhance_vocals(target_db=-20.0, asr_engine="whisper"):
@@ -501,17 +490,27 @@ def enhance_vocals(target_db=-20.0, asr_engine="whisper"):
 def _asr_cache_settings() -> Dict:
     """构造参与转录缓存身份的 ASR 设置。
 
-    只放"会实质改变识别结果"的东西：引擎、模型、识别语言、是否人声分离，
-    以及火山侧那一组会影响输出的参数。不含密钥、文件名与翻译设置。
+    只放"会实质改变识别结果"的东西：后端、模型、识别语言、是否人声分离，
+    以及火山侧那一组会影响输出的参数（兼容旧配置）。不含密钥、文件名与翻译设置。
+
+    ⚠️ 后端与模型必须进缓存键：否则从 whisper 切到 Qwen（或 1.7b↔0.6b）后，
+    旧缓存会被当成命中，用户以为换了后端其实还在用旧字幕。
     """
     whisper = load_key("whisper")
+    configured_language = whisper.get("language") if isinstance(whisper, dict) else None
+    backend = resolve_backend(configured_language)
     settings = {
-        "asr_engine": load_key("asr_engine"),
+        "asr_backend": backend,
+        "asr_model": (
+            load_key_or("asr.qwen_model", "1.7b")
+            if backend == "qwen"
+            else (whisper.get("model") if isinstance(whisper, dict) else None)
+        ),
         "model": whisper.get("model") if isinstance(whisper, dict) else None,
-        "language": whisper.get("language") if isinstance(whisper, dict) else None,
+        "language": configured_language,
         "demucs": bool(load_key("demucs")),
     }
-    if settings["asr_engine"] == "volcano":
+    if settings["asr_backend"] == "volcano":
         volcano = load_key("volcano_asr") or {}
         if isinstance(volcano, dict):
             settings["volcano"] = {
@@ -561,23 +560,34 @@ def transcribe():
     if load_key("demucs"):
         demucs_main()
     
-    # step2 根据ASR引擎选择音频处理流程
-    asr_engine = load_key("asr_engine")
+    # step2 选择 ASR 后端：默认 auto（ja/ko → whisper，其余 → qwen），也可强制
+    # 配置 `asr.backend: qwen|whisper`。语言为 auto 时先用 Qwen 探一次语言再分流。
+    backend_language = load_key_or("whisper.language", "")
+    if normalize_language(backend_language) is None and configured_backend() == "auto":
+        try:
+            from core import qwen_asr
+
+            probed = qwen_asr.detect_language(RAW_AUDIO_FILE, seconds=30)
+            if probed:
+                backend_language = probed
+                rprint(f"[cyan]🌐 语言探测（Qwen, 前 30s）：{probed}[/cyan]")
+        except Exception as error:
+            rprint(f"[yellow]⚠️ 语言探测失败，按默认后端继续：{error}[/yellow]")
+    asr_engine = resolve_backend(backend_language)
+
+    global _ACTIVE_BACKEND
+    _ACTIVE_BACKEND = asr_engine
+    rprint(f"[cyan]🔧 ASR backend: {asr_engine}（语言 {backend_language!r}）[/cyan]")
 
     if asr_engine == "volcano":
-        # 使用火山引擎：直接使用WAV格式的原始音频
+        # 火山已下线；保留分支只为兼容旧配置（router 不会选到它）
         choose_audio = enhance_vocals(asr_engine=asr_engine) if load_key("demucs") else RAW_AUDIO_WAV_FILE
-        # 火山引擎使用原始WAV文件，不需要额外转换
         volcano_audio = choose_audio
-        # 为split_audio函数准备一个MP3版本（split_audio可能期望MP3）
-        # 但split_audio应该能处理WAV文件，所以我们可以直接使用WAV
         audio_for_split = choose_audio
-        # 为Whisper分支定义whisper_audio变量（虽然不会使用）
         whisper_audio = None
     else:
-        # 使用Whisper：使用MP3格式的原始音频
+        # whisper 与 qwen 共用同一条音频准备链路（qwen 内部再按需解码）
         choose_audio = enhance_vocals(asr_engine=asr_engine) if load_key("demucs") else RAW_AUDIO_FILE
-        # 压缩音频用于Whisper转录
         whisper_audio = compress_audio(choose_audio, WHISPER_FILE)
         audio_for_split = whisper_audio
         volcano_audio = None

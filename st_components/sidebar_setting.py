@@ -326,19 +326,40 @@ def page_setting():
                 st.toast(f"获取失败：{e}", icon="❌")
     
     with st.expander("字幕设置", expanded=False):
-        # ASR 引擎选择
-        asr_engines = {
-            "Whisper": "whisper",
-            "火山引擎ASR": "volcano"
+        # ASR 后端：默认按识别语言分流；也可强制 qwen / whisper（实测见 devdocs 10 号文档 6.4）
+        backends = {
+            "自动（按识别语言）": "auto",
+            "Qwen3-ASR（本地）": "qwen",
+            "Whisper（本地）": "whisper",
         }
-        selected_asr_engine = st.selectbox(
-            "ASR 引擎",
-            options=list(asr_engines.keys()),
-            index=list(asr_engines.values()).index(load_key("asr_engine")) if load_key("asr_engine") in asr_engines.values() else 0
+        current_backend = load_key_or("asr.backend", "auto")
+        if current_backend not in backends.values():
+            current_backend = "auto"
+        selected_backend = st.selectbox(
+            "ASR 后端",
+            options=list(backends.keys()),
+            index=list(backends.values()).index(current_backend),
+            help="自动：日语/韩语用 Whisper，其他语言用 Qwen3-ASR。也可强制指定。",
         )
-        if asr_engines[selected_asr_engine] != load_key("asr_engine"):
-            update_key("asr_engine", asr_engines[selected_asr_engine])
-            st.rerun() # 建议在这里也加上 rerun，防止引擎切换时的状态不同步
+        if backends[selected_backend] != current_backend:
+            update_key("asr.backend", backends[selected_backend], add_missing=True)
+            st.rerun()
+
+        if backends[selected_backend] in ("auto", "qwen"):
+            qwen_sizes = {"Qwen3-ASR 1.7B（更准，约 5GB 显存）": "1.7b",
+                          "Qwen3-ASR 0.6B（省显存，约 2.5GB）": "0.6b"}
+            current_size = load_key_or("asr.qwen_model", "1.7b")
+            if current_size not in qwen_sizes.values():
+                current_size = "1.7b"
+            selected_size = st.selectbox(
+                "Qwen 模型档位",
+                options=list(qwen_sizes.keys()),
+                index=list(qwen_sizes.values()).index(current_size),
+                help="模型需先在设置里下载（_model_cache/qwen3_asr）；1.7B 更准，0.6B 省显存。",
+            )
+            if qwen_sizes[selected_size] != current_size:
+                update_key("asr.qwen_model", qwen_sizes[selected_size], add_missing=True)
+                st.rerun()
 
         c1, c2 = st.columns(2)
         with c1:
