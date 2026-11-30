@@ -41,6 +41,20 @@ def _is_no_log(log_title):
     return log_title in NO_LOG_TITLES
 
 
+def _retry_delay(attempt: int, error) -> float:
+    """指数退避 + 抖动；429 优先遵守服务端 Retry-After（上限 30s）。"""
+    delay = min(2 ** attempt, 8) + random.uniform(0, 0.4)
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers:
+        retry_after = headers.get("Retry-After") or headers.get("retry-after")
+        if retry_after:
+            try:
+                delay = min(max(float(retry_after), 0.5), 30.0)
+            except (TypeError, ValueError):
+                pass
+    return delay
+
 def save_log(model, prompt, response, log_title='default', message=None):
     if _is_no_log(log_title):
         return
@@ -165,15 +179,17 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
         except RequestException as e:
             last_error = f"网络请求失败: {e}"
             if attempt < max_retries - 1:
-                print(f"Request error: {e}. Retrying ({attempt + 1}/{max_retries})...")
-                time.sleep(2)
+                delay = _retry_delay(attempt, e)
+                print(f"Request error: {e}. Retrying ({attempt + 1}/{max_retries}) in {delay:.1f}s...")
+                time.sleep(delay)
                 continue
             raise Exception(f"Still failed after {max_retries} attempts: {e}") from e
         except Exception as e:
             last_error = f"调用失败: {e}"
             if attempt < max_retries - 1:
-                print(f"Unexpected error occurred: {e}\nRetrying...")
-                time.sleep(2)
+                delay = _retry_delay(attempt, e)
+                print(f"Unexpected error occurred: {e}\nRetrying in {delay:.1f}s...")
+                time.sleep(delay)
                 continue
             raise Exception(f"Still failed after {max_retries} attempts: {e}") from e
 

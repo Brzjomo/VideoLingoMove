@@ -14,6 +14,7 @@ from core import config_utils
 from core import subtitle_limits
 from core import subtitle_split
 from core.subtitle_limits import resolve_limits
+from core.workers import local_workers
 import easy_util as eu
 from rich.panel import Panel
 from rich.console import Console
@@ -291,7 +292,7 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
         tr_lines[i] = tr_parts
         remerged_tr_lines[i] = tr_remerged
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=load_key("max_workers")) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=local_workers()) as executor:
         # 必须消费 map 的返回值：executor.map 是惰性的，不迭代就不会取回结果，
         # 工作线程里的异常会被完全吞掉（见 devdocs 已知问题 P3-6）。
         list(executor.map(process, to_split))

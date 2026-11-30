@@ -4,6 +4,7 @@ api:
   base_url: 'https://api.deepseek.com'
   model: 'deepseek-flash'
 
+  max_workers: 8
 deepseek_api:
   key: 'YOUR_DEEPSEEK_API_KEY'
   base_url: 'https://api.deepseek.com'
@@ -137,9 +138,6 @@ subtitle:
 
 # * Summary length, set low to 2k if using local LLM
 summary_length: 8000
-max_workers: 1000
-# 首次粗切的词数上限（spaCy token ≈ 词，同时作为 LLM 提示词里的 "each less than N words"）：
-# 自动模式由语言档位表决定（中日 30 / 韩 28 / 拉丁 26 / 泰 20）；手动模式才读这里的值
 max_split_length: 20
 reflect_translate: true
 pause_before_translate: false
@@ -232,3 +230,5 @@ pricing:
       output: {off_peak: 4.00, peak: 8.00}
   # 仅当接口不返回缓存字段时的回退命中率（DeepSeek 会返回，一般用不到）
   assumed_cache_hit_rate: 0.0
+local:
+  max_workers: 8

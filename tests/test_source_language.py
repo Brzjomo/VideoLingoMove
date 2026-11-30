@@ -42,6 +42,9 @@ class SourceLanguageTest(unittest.TestCase):
         else:
             os.environ["VIDEOLINGO_CONFIG"] = self._old_env
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+        # 必须把模块恢复成"默认配置"再交给后面的用例，否则 CONFIG_PATH 仍指向已删除的临时文件
+        import core.config_utils as config_utils
+        importlib.reload(config_utils)
 
     def test_explicit_language_wins_over_detected(self):
         """language 是明确语言时，必须以它为准（而不是残留的 detected_language）。"""

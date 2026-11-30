@@ -12,7 +12,8 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
+    QVBoxLayout,
 )
 
 from core.config_utils import load_key_or, update_key
@@ -106,9 +107,14 @@ class SettingsDialog(QDialog):
         self.api_key = QLineEdit(str(load_key_or("api.key", "")))
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_model = QLineEdit(str(load_key_or("api.model", "")))
+        self.api_workers = QSpinBox()
+        self.api_workers.setRange(1, 16)
+        self.api_workers.setValue(int(load_key_or("api.max_workers", 8) or 8))
+        self.api_workers.setToolTip("同时发出的 LLM 请求数；太高容易触发限流（默认 8）")
         api_form.addRow("Base URL", self.api_base)
         api_form.addRow("API Key", self.api_key)
         api_form.addRow("模型", self.api_model)
+        api_form.addRow("翻译并发", self.api_workers)
         layout.addWidget(api_box)
 
         result_box = QGroupBox("输出")
@@ -187,6 +193,7 @@ class SettingsDialog(QDialog):
             "api.base_url": self.api_base.text().strip(),
             "api.key": self.api_key.text().strip(),
             "api.model": self.api_model.text().strip(),
+            "api.max_workers": int(self.api_workers.value()),
             "output.results_dir": self.results_dir.text().strip() or "./results",
         }
         failures = []

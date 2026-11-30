@@ -24,7 +24,9 @@ step6 只有在**开关打开且行数与 step5 产物一致**时才优先读润
 容错：任何一批失败（网络/JSON/校验）都只影响那一批 —— 那批保持原译文并计数，绝不丢内容。
 """
 
+import concurrent.futures
 import os
+import time
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -34,6 +36,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.ask_gpt import ask_gpt
 from core.config_utils import load_key, load_key_or
+from core.workers import api_workers
 from core import config_utils
 from core import subtitle_limits
 from core import subtitle_split
@@ -137,6 +140,63 @@ def _audit_info_changes(pairs: Sequence[Tuple[int, str, str]], stats: Dict[str, 
     return flagged
 
 
+def _process_polish_batch(batch_index: int, index_group: Sequence[int],
+                          sources: Sequence[str], current: Sequence[str],
+                          max_width: Optional[float], min_coverage: float,
+                          extra_body) -> Dict:
+    """处理一批：润色 + 护栏 + 审校，返回本批增量。异常只影响本批。"""
+    batch_stats = {"batches": 1, "failed_batches": 0, "rejected": 0,
+                   "audit_calls": 0, "audit_flagged": 0, "audit_failed": 0, "reverted": 0}
+    reasons: List[str] = []
+    updates: Dict[int, str] = {}
+    rows = [(i, sources[i], current[i]) for i in index_group]
+
+    try:
+        prompt = get_polish_prompt(rows, max_width if max_width is not None else 999)
+
+        def valid_polish(response_data, expected_ids=tuple(i for i, _, _ in rows)):
+            if not isinstance(response_data.get('lines'), list):
+                return {"status": "error", "message": "Missing required key: `lines`"}
+            ids = {item.get('id') for item in response_data['lines'] if isinstance(item, dict)}
+            if len(ids) != len(expected_ids) or not set(expected_ids) <= ids:
+                return {"status": "error",
+                        "message": (f"expected exactly one entry per id ({len(expected_ids)} lines: "
+                                    f"{list(expected_ids)}), got {len(response_data['lines'])} entries. "
+                                    f"Return every id once, in order, without merging or splitting lines")}
+            return {"status": "success", "message": "polish ok"}
+
+        data = ask_gpt(prompt, response_json=True, valid_def=valid_polish,
+                       log_title=_log_title('polish_subs', extra_body), extra_body=extra_body)
+        parsed = _parse_polish_response(data, tuple(i for i, _, _ in rows))
+        if parsed is None:
+            raise ValueError("响应行数与输入的 id 对不上")
+    except Exception as exc:  # noqa: BLE001 - 一批失败只影响这一批
+        batch_stats['failed_batches'] = 1
+        console.print(f"[yellow]⚠️ 第 {batch_index} 批润色不可用（{type(exc).__name__}），"
+                      f"这 {len(index_group)} 行保持原译文[/yellow]")
+        return {"updates": {}, "reverted": [], "stats": batch_stats, "reasons": reasons}
+
+    changed_pairs: List[Tuple[int, str, str]] = []
+    for row_id, (polished, changed) in parsed.items():
+        original = current[row_id]
+        ok, reason = subtitle_split.polish_ok(original, polished, max_width=max_width,
+                                              min_coverage=min_coverage)
+        if not ok:
+            batch_stats['rejected'] += 1
+            if len(reasons) < 5:
+                reasons.append(f"#{row_id} {reason}")
+            continue
+        updates[row_id] = polished
+        if subtitle_split.normalize_text(polished) != subtitle_split.normalize_text(original):
+            changed_pairs.append((row_id, original, polished))
+
+    reverted = list(_audit_info_changes(changed_pairs, batch_stats))
+    for row_id in reverted:
+        updates.pop(row_id, None)
+    batch_stats['reverted'] += len(reverted)
+    return {"updates": updates, "reverted": reverted, "stats": batch_stats, "reasons": reasons}
+
+
 def polish_lines(sources: Sequence[str], translations: Sequence[str],
                  max_width: Optional[float] = None, *,
                  use_thinking: Optional[bool] = None,
@@ -150,6 +210,7 @@ def polish_lines(sources: Sequence[str], translations: Sequence[str],
       * `long_lines_only`：只把"有分句的长行"送去润色（`needs_polish_long_line`），
         其余行原样保留并计入 `skipped`。
     """
+    _started = time.time()
     sources = ["" if pd.isna(s) else str(s) for s in sources]
     current = ["" if pd.isna(t) else str(t) for t in translations]
     result = list(current)
@@ -173,60 +234,51 @@ def polish_lines(sources: Sequence[str], translations: Sequence[str],
 
     extra_body = None if use_thinking else {"thinking": {"type": "disabled"}}
 
-    for batch_index, index_group in enumerate(_chunks(targets, BATCH_SIZE), start=1):
-        eu.check_cancel()
-        rows = [(i, sources[i], current[i]) for i in index_group]
-        stats['batches'] += 1
-        try:
-            prompt = get_polish_prompt(rows, max_width if max_width is not None else 999)
+    batches = list(enumerate(_chunks(targets, BATCH_SIZE), start=1))
+    workers = min(api_workers(), max(1, len(batches)))
+    outcomes: Dict[int, Dict] = {}
 
-            def valid_polish(response_data, expected_ids=tuple(i for i, _, _ in rows)):
-                if not isinstance(response_data.get('lines'), list):
-                    return {"status": "error", "message": "Missing required key: `lines`"}
-                ids = {item.get('id') for item in response_data['lines'] if isinstance(item, dict)}
-                if len(ids) != len(expected_ids) or not set(expected_ids) <= ids:
-                    return {"status": "error",
-                            "message": (f"expected exactly one entry per id ({len(expected_ids)} lines: "
-                                        f"{list(expected_ids)}), got {len(response_data['lines'])} entries. "
-                                        f"Return every id once, in order, without merging or splitting lines")}
-                return {"status": "success", "message": "polish ok"}
+    if workers <= 1:
+        for batch_index, index_group in batches:
+            eu.check_cancel()
+            outcomes[batch_index] = _process_polish_batch(
+                batch_index, index_group, sources, current, max_width, min_coverage, extra_body)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {}
+            for batch_index, index_group in batches:
+                eu.check_cancel()  # 提交前也响应暂停/停止
+                future = executor.submit(
+                    _process_polish_batch, batch_index, index_group,
+                    sources, current, max_width, min_coverage, extra_body)
+                futures[future] = batch_index
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    eu.check_cancel()
+                    outcomes[futures[future]] = future.result()
+            except BaseException:
+                # 撤掉尚未开始的任务；已开始的会在 as_completed 结束后自行退出
+                for pending in futures:
+                    pending.cancel()
+                raise
 
-            data = ask_gpt(prompt, response_json=True, valid_def=valid_polish,
-                           log_title=_log_title('polish_subs', extra_body), extra_body=extra_body)
-            parsed = _parse_polish_response(data, tuple(i for i, _, _ in rows))
-            if parsed is None:
-                raise ValueError("响应行数与输入的 id 对不上")
-        except Exception as exc:  # noqa: BLE001 - 一批失败只影响这一批
-            stats['failed_batches'] += 1
-            console.print(f"[yellow]⚠️ 第 {batch_index} 批润色不可用（{type(exc).__name__}），"
-                          f"这 {len(index_group)} 行保持原译文[/yellow]")
+    # 按批次顺序合并，保证结果与输入行一一对应（顺序不因并发而改变）
+    for batch_index, _index_group in batches:
+        outcome = outcomes.get(batch_index)
+        if not outcome:
             continue
-
-        changed_pairs: List[Tuple[int, str, str]] = []
-        for row_id, (polished, changed) in parsed.items():
-            original = current[row_id]
-            ok, reason = subtitle_split.polish_ok(original, polished, max_width=max_width,
-                                                 min_coverage=min_coverage)
-            if not ok:
-                stats['rejected'] += 1
-                if len(reject_reasons) < 5:
-                    reject_reasons.append(f"#{row_id} {reason}")
-                continue
+        for row_id, polished in outcome["updates"].items():
             result[row_id] = polished
-            # 只有"归一化后真的不同"的行才送审：只改标点（如去掉行尾句号）不算信息改动，
-            # 送审只会白花钱。这里刻意**不看**模型自报的 `changed` 标记 —— 它既可能虚报（说改了
-            # 其实没改），也可能漏报（说没改其实改了标点），以文本差异为准才和用户所见一致；
-            # 最终"改动行数"再从 result 与原列对比得出（见函数末尾）。
-            if subtitle_split.normalize_text(polished) != subtitle_split.normalize_text(original):
-                changed_pairs.append((row_id, original, polished))
-
-        for row_id in _audit_info_changes(changed_pairs, stats):
+        for row_id in outcome["reverted"]:
             result[row_id] = current[row_id]
-            stats['reverted'] = stats.get('reverted', 0) + 1
+        for key, value in outcome["stats"].items():
+            stats[key] = stats.get(key, 0) + value
+        reject_reasons.extend(outcome["reasons"])
 
     # "改动行数"以**最终文本**为准（用户看到的差异），而不是模型自报的 changed 标记 ——
     # 否则"只改了标点但模型说没改"的行会被漏计，统计行与肉眼所见的差异对不上。
     stats['changed'] = sum(1 for before, after in zip(current, result) if str(before) != str(after))
+    console.print(f"[cyan]⏱️ 润色耗时 {time.time() - _started:.1f}s（{stats['batches']} 批，并发 {workers}）[/cyan]")
     if reject_reasons:
         stats['reasons'] = reject_reasons  # type: ignore[assignment]
     return result, stats

@@ -1,4 +1,5 @@
 import sys, os
+import time
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pandas as pd
 import json
@@ -8,6 +9,7 @@ from core.step4_1_summarize import search_things_to_note_in_prompt
 from core.subtitle_trim import check_len_then_trim
 from core.step6_generate_final_timeline import align_timestamp
 from core.config_utils import load_key
+from core.workers import api_workers
 import easy_util as eu
 from rich.console import Console
 from rich.panel import Panel
@@ -105,13 +107,14 @@ def translate_all():
         theme_prompt = json.load(file).get('topic')
 
     # 🔄 Use concurrent execution for translation
+    _started = time.time()
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         transient=True,
     ) as progress:
         task = progress.add_task("[cyan]Translating chunks...", total=len(chunks))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=load_key("max_workers")) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=api_workers()) as executor:
             futures = []
             for i, chunk in enumerate(chunks):
                 future = executor.submit(translate_chunk, chunk, chunks, theme_prompt, i)
@@ -137,6 +140,7 @@ def translate_all():
     # 按 chunk 下标还原顺序。as_completed 的返回顺序随机，而下面的回配依赖
     # 相似度取 max：内容完全相同的重复 chunk 会因为顺序不同而选到不同的那一份。
     results.sort(key=lambda x: x[0])
+    console.print(f"[cyan]⏱️ 翻译耗时 {time.time() - _started:.1f}s（{len(chunks)} 块，并发 {api_workers()}）[/cyan]")
 
     # 💾 Save results to lists and Excel file
     src_text, trans_text = [], []

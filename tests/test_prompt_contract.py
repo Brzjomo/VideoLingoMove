@@ -55,6 +55,11 @@ class PromptContractTest(unittest.TestCase):
         else:
             os.environ["VIDEOLINGO_CONFIG"] = cls._old_env
         shutil.rmtree(cls.tmpdir, ignore_errors=True)
+        # 恢复模块默认配置，避免把 CONFIG_PATH 留给后面的用例（指向已删除的临时文件）
+        import core.config_utils as config_utils
+        import core.prompts_storage as prompts_storage
+        importlib.reload(config_utils)
+        importlib.reload(prompts_storage)
 
     # ---------------- 断句提示词 ----------------
 

@@ -8,6 +8,7 @@ import math
 from core.spacy_utils.load_nlp_model import init_nlp
 from core.config_utils import load_key, get_joiner, get_source_language, use_llm_sentence_split
 from core.subtitle_limits import resolve_limits
+from core.workers import api_workers
 import easy_util as eu
 from rich.console import Console
 from rich.table import Table
@@ -216,7 +217,7 @@ def split_sentences_by_meaning():
     console.print(f"[cyan]📐 字幕长度档位：[/cyan]{limits.label}")
     # 🔄 process sentences multiple times to ensure all are split
     for retry_attempt in range(3):
-        sentences = parallel_split_sentences(sentences, max_length=limits.max_split_length, max_workers=load_key("max_workers"), nlp=nlp, retry_attempt=retry_attempt)
+        sentences = parallel_split_sentences(sentences, max_length=limits.max_split_length, max_workers=api_workers(), nlp=nlp, retry_attempt=retry_attempt)
 
     # 出口守卫：LLM 也可能把切点插在词中间（"…とし / て…"），同样并回去
     try:

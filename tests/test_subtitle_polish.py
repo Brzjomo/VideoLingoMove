@@ -233,7 +233,7 @@ class TestPolishThinkingAndScopeSwitches(unittest.TestCase):
                 mock.patch.object(p5, "ask_gpt", side_effect=fake_ask), \
                 mock.patch.object(p5, "_audit_info_changes", return_value=set()), \
                 mock.patch.object(p5.eu, "check_cancel", lambda *a, **k: None):
-            polished, stats = p5.polish_lines(sources, translations, long_lines_only=True)
+            polished, stats = p5.polish_lines(sources, translations, long_lines_only=True, use_thinking=True)
         self.assertEqual(stats['skipped'], 2)
         self.assertEqual(stats['sent'], 1)
         self.assertEqual(sent_prompts, ["PROMPT 2"])           # 只把第 2 行送出去
