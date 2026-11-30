@@ -1,0 +1,320 @@
+"""Qwen3-ASR 模型管理：位置、完整性校验、下载（魔搭优先）与删除。
+
+为什么单独一模块
+----------------
+模型权重 8.4GB，不能塞进仓库，也不能指望用户自己去 HuggingFace 点下载：
+
+* 国内直连 huggingface.co 实测只有 **0.2 MB/s**（下 8.4GB 要十来个小时），
+  ModelScope 能到 **40–50 MB/s**（约 3.5 分钟）——所以默认走魔搭，失败再回退 HF；
+* 下载中断会留下 `.incomplete` / 半截分片，只看 `config.json` 会误判"已下载"，
+  加载时才报 `FileNotFoundError`（2026-11-30 实测踩过），必须按 `index.json`
+  逐个核对分片；
+* 用户要能"分别选择、分别下载、随时切换、离线导入"，这些都需要一个统一入口。
+
+数据位置（按优先级）
+--------------------
+1. `asr.offline_dir`：用户指定的现成模型目录（离线导入，只读使用）；
+2. `asr.model_dir`：默认 `./_model_cache/qwen3_asr`（本模块下载到这里）；
+3. 旧 `model_dir`（`./_model_cache`）与 `_model_cache/qwen3_asr`：兼容旧布局。
+
+每个模型一个子目录，例如 `.../qwen3_asr/Qwen3-ASR-1.7B`。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Optional
+
+MODELS: Dict[str, "ModelSpec"] = {}
+MODELSCOPE_FILES_API = (
+    "https://modelscope.cn/api/v1/models/{repo}/repo/files?Revision=master&Recursive=true"
+)
+MODELSCOPE_FILE_URL = "https://modelscope.cn/models/{repo}/resolve/master/{path}"
+DEFAULT_MODEL_DIR = "./_model_cache/qwen3_asr"
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    key: str
+    repo: str
+    folder: str
+    approx_gb: float
+    required: bool
+    label: str
+
+
+MODELS.update({
+    "1.7b": ModelSpec("1.7b", "Qwen/Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B", 4.70, False,
+                      "Qwen3-ASR 1.7B（更准，约 5GB 显存）"),
+    "0.6b": ModelSpec("0.6b", "Qwen/Qwen3-ASR-0.6B", "Qwen3-ASR-0.6B", 1.88, False,
+                      "Qwen3-ASR 0.6B（省显存，约 2.5GB）"),
+    "aligner": ModelSpec("aligner", "Qwen/Qwen3-ForcedAligner-0.6B", "Qwen3-ForcedAligner-0.6B",
+                         1.84, True, "Qwen3-ForcedAligner 0.6B（时间轴对齐，必装）"),
+})
+
+
+def _config(key: str, default=None):
+    try:
+        from core.config_utils import load_key_or
+
+        value = load_key_or(key)
+        return default if value is None else value
+    except Exception:
+        return default
+
+
+def model_root() -> Path:
+    """下载目标目录（项目内）。"""
+    return Path(str(_config("asr.model_dir", DEFAULT_MODEL_DIR))).expanduser()
+
+
+def offline_root() -> Optional[Path]:
+    """用户指定的离线模型目录；未配置或不存在时返回 None。"""
+    raw = _config("asr.offline_dir", "")
+    if not raw:
+        return None
+    path = Path(str(raw)).expanduser()
+    return path if path.is_dir() else None
+
+
+def legacy_roots() -> list:
+    """旧布局的候选根目录：旧 `model_dir` 与默认目录，兼容基准脚本下载的位置。
+
+    单独成函数，便于测试把"真实项目目录"排除掉，避免单测读到本机已下好的模型。
+    """
+    return [
+        Path(str(_config("model_dir", "./_model_cache"))),
+        Path(DEFAULT_MODEL_DIR),
+    ]
+
+
+def candidate_dirs(spec: ModelSpec) -> list:
+    """按优先级返回所有可能存放该模型的位置（不保证存在）。"""
+    roots = []
+    offline = offline_root()
+    if offline is not None:
+        roots.append(offline)
+    roots.append(model_root())
+    roots.extend(legacy_roots())
+    seen, result = set(), []
+    for root in roots:
+        path = (root / spec.folder)
+        key = str(path.resolve()) if path.exists() else str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(path)
+    return result
+
+
+def model_path(spec: ModelSpec) -> Optional[Path]:
+    """返回第一个"完整"的模型目录；都没有则 None。"""
+    for path in candidate_dirs(spec):
+        if is_complete(path):
+            return path
+    return None
+
+
+def _weights_files(path: Path) -> list:
+    """index.json 列出的分片；单文件模型返回目录下的 *.safetensors。"""
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map", {})
+        except (OSError, ValueError):
+            return []
+        return sorted(set(weight_map.values()))
+    return sorted(item.name for item in path.glob("*.safetensors"))
+
+
+def is_complete(path: Path) -> bool:
+    """目录是否真的可用于加载：配置在、分片齐全、没有残留下载临时文件。"""
+    path = Path(path)
+    if not (path / "config.json").is_file():
+        return False
+    shards = _weights_files(path)
+    if not shards:
+        return False
+    for name in shards:
+        shard = path / name
+        if not shard.is_file() or shard.stat().st_size == 0:
+            return False
+    download_cache = path / ".cache" / "huggingface" / "download"
+    if download_cache.is_dir() and any(download_cache.rglob("*.incomplete")):
+        return False
+    if any(path.rglob("*.part")):
+        return False
+    return True
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def status() -> Dict[str, dict]:
+    """每个模型的状态：ok / partial / missing，字节数、路径与标签。"""
+    result = {}
+    for key, spec in MODELS.items():
+        found = None
+        for path in candidate_dirs(spec):
+            if is_complete(path):
+                found = path
+                break
+        if found is not None:
+            state, path = "ok", found
+        else:
+            existing = next((p for p in candidate_dirs(spec) if p.is_dir()), None)
+            state, path = ("partial" if existing else "missing"), existing
+        result[key] = {
+            "key": key,
+            "label": spec.label,
+            "repo": spec.repo,
+            "required": spec.required,
+            "approx_gb": spec.approx_gb,
+            "state": state,
+            "path": str(path) if path else "",
+            "bytes": _dir_size(path) if path else 0,
+        }
+    return result
+
+
+def required_ready() -> bool:
+    """对齐模型是否就绪（Qwen 路径的最低前提）。"""
+    spec = MODELS["aligner"]
+    return model_path(spec) is not None
+
+
+def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], None]) -> None:
+    import requests
+
+    response = requests.get(MODELSCOPE_FILES_API.format(repo=spec.repo), timeout=30)
+    response.raise_for_status()
+    files = (response.json().get("Data") or {}).get("Files") or []
+    files = [item for item in files if item.get("Type") != "tree" and item.get("Path")]
+    total = sum(int(item.get("Size") or 0) for item in files)
+    log(f"[modelscope] {spec.repo}：{len(files)} 个文件，共 {total / 1e9:.2f} GB")
+
+    for item in files:
+        path = str(item["Path"])
+        size = int(item.get("Size") or 0)
+        destination = target / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_file() and destination.stat().st_size == size:
+            continue
+
+        part = destination.with_name(destination.name + ".part")
+        done = part.stat().st_size if part.is_file() else 0
+        headers = {"Range": f"bytes={done}-"} if done else {}
+        started = time.time()
+        with requests.get(
+            MODELSCOPE_FILE_URL.format(repo=spec.repo, path=path),
+            stream=True, timeout=60, headers=headers,
+        ) as stream:
+            if done and stream.status_code == 200:
+                done = 0  # 服务器没理 Range
+                part.unlink(missing_ok=True)
+            stream.raise_for_status()
+            step = 512 << 20
+            next_mark = (done // step + 1) * step if size else 0
+            written = done
+            with open(part, "ab" if done else "wb") as handle:
+                for chunk in stream.iter_content(1 << 20):
+                    handle.write(chunk)
+                    written += len(chunk)
+                    if size and written >= next_mark:
+                        log(f"  {path}: {written / 1e9:.2f}/{size / 1e9:.2f} GB")
+                        next_mark += step
+        if size and part.stat().st_size != size:
+            raise RuntimeError(f"下载不完整：{path} 得到 {part.stat().st_size} 字节，应为 {size}")
+        part.replace(destination)
+        log(f"  [ok] {path}（{size / 1e9:.2f} GB，{time.time() - started:.1f}s）")
+
+
+def _download_huggingface(spec: ModelSpec, target: Path, log: Callable[[str], None]) -> None:
+    from huggingface_hub import snapshot_download
+
+    log(f"[huggingface] {spec.repo}（国内可能很慢，可先试 --source modelscope）")
+    kwargs = dict(repo_id=spec.repo, local_dir=str(target))
+    try:
+        snapshot_download(**kwargs)
+    except TypeError:  # 旧版 huggingface_hub
+        snapshot_download(**kwargs, local_dir_use_symlinks=False)
+
+
+def download(key: str, source: str = "auto", log: Callable[[str], None] = print) -> Path:
+    """下载/续传一个模型，返回其目录。`source`：auto/modelscope/hf。"""
+    spec = MODELS.get(key)
+    if spec is None:
+        raise KeyError(f"未知模型 {key!r}，可选：{sorted(MODELS)}")
+
+    existing = model_path(spec)
+    if existing is not None:
+        log(f"[skip] {key} 已就绪：{existing}")
+        return existing
+
+    target = model_root() / spec.folder
+    if target.exists() and not is_complete(target):
+        log(f"[resume] 发现未完成的目录，续传：{target}")
+    target.mkdir(parents=True, exist_ok=True)
+
+    if source in ("auto", "modelscope"):
+        try:
+            _download_modelscope(spec, target, log)
+        except Exception as error:
+            if source == "modelscope":
+                raise
+            log(f"[warn] 魔搭下载失败（{type(error).__name__}: {error}），回退 HuggingFace")
+            _download_huggingface(spec, target, log)
+    elif source == "hf":
+        _download_huggingface(spec, target, log)
+    else:
+        raise ValueError(f"source 只能是 auto/modelscope/hf，收到 {source!r}")
+
+    if not is_complete(target):
+        raise RuntimeError(
+            f"模型仍不完整：{target}。删除该目录后重试，或换 --source hf / --source modelscope。"
+        )
+    return target
+
+
+def remove(key: str) -> bool:
+    """删除某个模型目录（只删本项目 model_root 下的，不动离线目录）。"""
+    spec = MODELS.get(key)
+    if spec is None:
+        raise KeyError(f"未知模型 {key!r}，可选：{sorted(MODELS)}")
+    target = model_root() / spec.folder
+    if not target.exists():
+        return False
+    shutil.rmtree(target)
+    return True
+
+
+def set_active(size: str) -> None:
+    """切换默认 Qwen 档位（1.7b / 0.6b），写回 config.yaml。"""
+    if size not in ("1.7b", "0.6b"):
+        raise ValueError(f"档位只能是 1.7b 或 0.6b，收到 {size!r}")
+    from core.config_utils import update_key
+
+    update_key("asr.qwen_model", size, add_missing=True)
+
+
+def ready_for(size: str) -> bool:
+    """指定档位 + 对齐模型是否都就绪。"""
+    if size not in ("1.7b", "0.6b"):
+        raise ValueError(size)
+    return (
+        model_path(MODELS[size]) is not None
+        and model_path(MODELS["aligner"]) is not None
+    )
