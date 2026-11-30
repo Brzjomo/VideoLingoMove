@@ -6,7 +6,8 @@
     输入（未命中）     空闲 1.00   高峰 2.00
     输出               空闲 4.00   高峰 8.00
 
-时段默认：高峰 08:30–00:30、空闲 00:30–08:30（Asia/Shanghai，跨零点）。
+时段口径（DeepSeek 规则，北京时间）：周一至周五 09:00–12:00、14:00–18:00 为高峰；
+其余时段（含午休、夜间、周末、法定节假日全天、调休上班的周末）为空闲，空闲价为高峰半价。
 
 全部离线：不联网、不读真实 config，价目表与时间都显式传入。
 """
@@ -22,54 +23,117 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import pricing  # noqa: E402
 
-PEAK = dt.datetime(2026, 1, 2, 9, 0)    # 09:00 → 高峰
-OFF = dt.datetime(2026, 1, 2, 3, 0)     # 03:00 → 空闲
+PEAK = dt.datetime(2026, 3, 4, 9, 0)     # 周三 09:00 → 高峰
+OFF = dt.datetime(2026, 3, 4, 3, 0)      # 周三 03:00 → 空闲
+WEEKEND = dt.datetime(2026, 3, 7, 10, 0)  # 周六 10:00 → 空闲
+HOLIDAY = dt.datetime(2026, 10, 1, 10, 0)  # 国庆（周四）10:00 → 空闲
+MAKEUP_WEEKEND = dt.datetime(2026, 1, 4, 10, 0)  # 调休上班的周日 → 仍空闲
 
 
 class TestWindows(unittest.TestCase):
     def test_parse_window_ok(self):
-        self.assertEqual(pricing.parse_window("08:30-00:30"), (510, 30))
+        self.assertEqual(pricing.parse_window("09:00-12:00"), (540, 720))
         self.assertEqual(pricing.parse_window("00:00-00:00"), (0, 0))
 
     def test_parse_window_bad_format(self):
-        for bad in ("08:30", "8:30-0:30-1:00", "aa:bb-01:00", "24:00-01:00", "08:60-09:00"):
+        for bad in ("09:00", "8:30-0:30-1:00", "aa:bb-01:00", "24:00-01:00", "08:60-09:00"):
             with self.assertRaises(ValueError):
                 pricing.parse_window(bad)
 
     def test_window_contains_wraps_midnight(self):
-        start, end = pricing.parse_window("08:30-00:30")
-        self.assertTrue(pricing._window_contains(start, end, 9 * 60))
-        self.assertTrue(pricing._window_contains(start, end, 23 * 60 + 59))
-        self.assertTrue(pricing._window_contains(start, end, 29))
-        self.assertFalse(pricing._window_contains(start, end, 30))
-        self.assertFalse(pricing._window_contains(start, end, 8 * 60 + 29))
+        start, end = pricing.parse_window("18:00-02:00")
+        self.assertTrue(pricing._window_contains(start, end, 23 * 60))
+        self.assertTrue(pricing._window_contains(start, end, 60))
+        self.assertFalse(pricing._window_contains(start, end, 3 * 60))
 
     def test_window_contains_same_start_end_is_all_day(self):
         self.assertTrue(pricing._window_contains(60, 60, 0))
         self.assertTrue(pricing._window_contains(60, 60, 23 * 60 + 59))
 
+    def test_peak_intervals_accepts_string_and_list(self):
+        self.assertEqual(pricing.peak_intervals({"peak": "09:00-12:00"}), [(540, 720)])
+        self.assertEqual(
+            pricing.peak_intervals({"peak": ["09:00-12:00", "14:00-18:00"]}),
+            [(540, 720), (840, 1080)],
+        )
+        self.assertEqual(pricing.peak_intervals({}), [])
+
+
+class TestHolidays(unittest.TestCase):
+    def test_parse_single_and_range(self):
+        self.assertEqual(
+            pricing.parse_holiday("2026-10-01"),
+            (dt.date(2026, 10, 1), dt.date(2026, 10, 1)),
+        )
+        self.assertEqual(
+            pricing.parse_holiday("2026-10-01..2026-10-07"),
+            (dt.date(2026, 10, 1), dt.date(2026, 10, 7)),
+        )
+        self.assertEqual(
+            pricing.parse_holiday("2026-10-01~2026-10-07"),
+            (dt.date(2026, 10, 1), dt.date(2026, 10, 7)),
+        )
+
+    def test_parse_bad(self):
+        for bad in ("", "2026-13-01", "2026-10-07..2026-10-01", "20261001"):
+            with self.assertRaises(ValueError):
+                pricing.parse_holiday(bad)
+
+    def test_is_holiday_inclusive_ends(self):
+        holidays = ["2026-10-01..2026-10-07"]
+        self.assertTrue(pricing.is_holiday(dt.date(2026, 10, 1), holidays))
+        self.assertTrue(pricing.is_holiday(dt.date(2026, 10, 7), holidays))
+        self.assertFalse(pricing.is_holiday(dt.date(2026, 10, 8), holidays))
+        self.assertFalse(pricing.is_holiday(dt.date(2026, 10, 1), []))
+
 
 class TestTier(unittest.TestCase):
-    def tier(self, hour, minute=0):
-        when = dt.datetime(2026, 1, 2, hour, minute)
+    def tier(self, when):
         return pricing.tier_at(when, timezone="Asia/Shanghai")
 
-    def test_boundaries(self):
-        self.assertEqual(self.tier(8, 29), "off_peak")
-        self.assertEqual(self.tier(8, 30), "peak")
-        self.assertEqual(self.tier(12, 0), "peak")
-        self.assertEqual(self.tier(0, 29), "peak")
-        self.assertEqual(self.tier(0, 30), "off_peak")
-        self.assertEqual(self.tier(7, 0), "off_peak")
+    def at(self, hour, minute=0):
+        return self.tier(dt.datetime(2026, 3, 4, hour, minute))  # 周三
 
-    def test_gap_between_windows_counts_as_peak(self):
-        # 只配了空闲窗口、且当前时间不在其中 → 按高峰（宁高勿低）
+    def test_morning_boundaries(self):
+        self.assertEqual(self.at(8, 59), "off_peak")
+        self.assertEqual(self.at(9, 0), "peak")
+        self.assertEqual(self.at(11, 59), "peak")
+        self.assertEqual(self.at(12, 0), "off_peak")  # 午休
+        self.assertEqual(self.at(13, 59), "off_peak")
+        self.assertEqual(self.at(14, 0), "peak")
+        self.assertEqual(self.at(17, 59), "peak")
+        self.assertEqual(self.at(18, 0), "off_peak")
+        self.assertEqual(self.at(23, 0), "off_peak")
+
+    def test_weekend_is_off_peak(self):
+        self.assertEqual(self.tier(WEEKEND), "off_peak")
+
+    def test_holiday_weekday_is_off_peak(self):
+        self.assertEqual(self.tier(HOLIDAY), "off_peak")
+
+    def test_makeup_workday_on_weekend_is_still_off_peak(self):
+        # 2026-01-04（周日）国务院规定上班，但 DeepSeek 按"周末全天空闲"计
+        self.assertEqual(self.tier(MAKEUP_WEEKEND), "off_peak")
+
+    def test_day_after_spring_festival_is_peak(self):
+        self.assertEqual(self.tier(dt.datetime(2026, 2, 24, 10, 0)), "peak")
+
+    def test_spring_festival_is_off_peak(self):
+        self.assertEqual(self.tier(dt.datetime(2026, 2, 16, 10, 0)), "off_peak")
+
+    def test_custom_weekdays(self):
         tier = pricing.tier_at(
-            dt.datetime(2026, 1, 2, 12, 0),
-            windows={"off_peak": "00:30-08:30"},
-            timezone="Asia/Shanghai",
+            dt.datetime(2026, 3, 7, 10, 0),  # 周六
+            windows={"peak": ["09:00-12:00"], "weekdays": [5, 6], "holidays": []},
         )
         self.assertEqual(tier, "peak")
+
+    def test_missing_peak_intervals_raises(self):
+        with self.assertRaises(ValueError):
+            pricing.tier_at(
+                dt.datetime(2026, 3, 4, 10, 0),
+                windows={"weekdays": [0, 1, 2, 3, 4], "holidays": []},
+            )
 
 
 class TestCost(unittest.TestCase):
@@ -84,6 +148,12 @@ class TestCost(unittest.TestCase):
         entry = pricing.cost(1_000_000, 1_000_000, 1_000_000, at=OFF)
         self.assertEqual(entry["tier"], "off_peak")
         self.assertAlmostEqual(entry["amount"], 0.02 + 1.00 + 4.00, places=6)
+
+    def test_weekend_call_is_half_price(self):
+        weekend = pricing.cost(1_000_000, 0, 0, at=WEEKEND)
+        weekday = pricing.cost(1_000_000, 0, 0, at=PEAK)
+        self.assertEqual(weekend["tier"], "off_peak")
+        self.assertAlmostEqual(weekend["amount"], weekday["amount"] / 2, places=9)
 
     def test_explicit_tier_wins_over_clock(self):
         entry = pricing.cost(1_000_000, 0, 0, at=PEAK, tier="off_peak")
@@ -116,6 +186,13 @@ class TestPriceTable(unittest.TestCase):
         self.assertEqual(models["output"]["peak"], 9.0)
         self.assertEqual(models["output"]["off_peak"], 4.0)      # 默认值保留
         self.assertEqual(models["input_cache_hit"]["peak"], 0.04)
+
+    def test_default_off_peak_is_half_of_peak(self):
+        model = pricing.DEFAULT_PRICING["models"]["deepseek-chat"]
+        for kind in pricing.KINDS:
+            self.assertAlmostEqual(
+                model[kind]["off_peak"] * 2, model[kind]["peak"], places=9
+            )
 
     def test_custom_model_added(self):
         merged = pricing.merge_pricing(
@@ -216,6 +293,22 @@ class TestLedger(unittest.TestCase):
         self.assertIn("缓存命中率 50.0%", text)
         self.assertIn("本地计算：ASR 4m12s（0 元）", text)
         self.assertIn("翻译", text)
+
+
+class TestDefaultTableMatchesUserTable(unittest.TestCase):
+    """把用户给的价目表钉死在用例里，防止有人手滑改错。"""
+
+    def test_numbers(self):
+        model = pricing.DEFAULT_PRICING["models"]["deepseek-chat"]
+        self.assertEqual(model["input_cache_hit"], {"peak": 0.04, "off_peak": 0.02})
+        self.assertEqual(model["input_cache_miss"], {"peak": 2.0, "off_peak": 1.0})
+        self.assertEqual(model["output"], {"peak": 8.0, "off_peak": 4.0})
+
+    def test_windows(self):
+        windows = pricing.DEFAULT_PRICING["windows"]
+        self.assertEqual(windows["peak"], ["09:00-12:00", "14:00-18:00"])
+        self.assertEqual(windows["weekdays"], [0, 1, 2, 3, 4])
+        self.assertIn("2026-10-01..2026-10-07", windows["holidays"])
 
 
 if __name__ == "__main__":

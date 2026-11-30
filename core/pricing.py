@@ -10,16 +10,19 @@
 ------------
 * 单价表来自 `config.yaml` 的 `pricing` 段：每个模型 6 个数（3 类 token × 2 个时段），
   与用户界面上看到的价目表一一对应，用户改完立即生效；
-* 时段由 `pricing.windows` 决定（默认 DeepSeek：高峰 08:30–00:30、空闲 00:30–08:30，
-  时区 `Asia/Shanghai`），窗口支持跨零点；
+* 时段按 DeepSeek 的规则（北京时间）：**周一至周五 09:00–12:00、14:00–18:00 为高峰；
+  其余所有时段（含午休、夜间、周末、法定节假日全天、调休上班的周末）为空闲**。
+  空闲价 = 高峰价的一半，价目表里直接写两组数，不在这里做除法；
+* 法定节假日清单写在 `pricing.windows.holidays`（支持 `YYYY-MM-DD` 与
+  `YYYY-MM-DD..YYYY-MM-DD` 区间），随每年国务院通知更新；
 * 每次调用按**实际 usage** 记账：缓存命中 tokens、缓存未命中 tokens、输出 tokens，
-  各自乘对应单价；金额保留 6 位小数参与累加，展示时四舍五入到 4 位；
+  各自乘对应单价；金额保留 6 位小数参与累加，展示时四舍五入到 3 位；
 * 一个视频一个 `Ledger`，按阶段（`log_title`）汇总，输出 JSON 台账与可读报表。
 
 单位与口径
 ----------
 * 单价单位：元 / 百万 tokens（与厂商价目表一致）。
-* `peak` = 高峰，`off_peak` = 空闲（低谷）；时段未命中任何窗口时按 `peak` 计（宁高勿低）。
+* `peak` = 高峰，`off_peak` = 空闲（低谷）。
 * 本地计算（ASR / Demucs / spaCy）不产生费用，只在报表里显示耗时。
 """
 
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -34,11 +38,27 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 KINDS: Tuple[str, str, str] = ("input_cache_hit", "input_cache_miss", "output")
 TIERS: Tuple[str, str] = ("peak", "off_peak")
 
-#: 默认价目表 = 用户截图里的 DeepSeek 价（元/百万 tokens）
+#: 默认价目表 = 用户确认的 DeepSeek 价（元/百万 tokens），空闲价是高峰的一半
 DEFAULT_PRICING: Dict[str, Any] = {
     "currency": "CNY",
     "timezone": "Asia/Shanghai",
-    "windows": {"peak": "08:30-00:30", "off_peak": "00:30-08:30"},
+    "windows": {
+        # 高峰：工作日两个时段；其余一律空闲
+        "peak": ["09:00-12:00", "14:00-18:00"],
+        # 0=周一 … 6=周日
+        "weekdays": [0, 1, 2, 3, 4],
+        # 2026 年法定节假日（国务院办公厅 国办发明电〔2025〕7号，2025-11-04）
+        # 周末本来就空闲，这里列全是为了不依赖"节假日一定落在工作日"的假设
+        "holidays": [
+            "2026-01-01..2026-01-03",  # 元旦
+            "2026-02-15..2026-02-23",  # 春节
+            "2026-04-04..2026-04-06",  # 清明
+            "2026-05-01..2026-05-05",  # 劳动节
+            "2026-06-19..2026-06-21",  # 端午
+            "2026-09-25..2026-09-27",  # 中秋
+            "2026-10-01..2026-10-07",  # 国庆
+        ],
+    },
     "models": {
         "deepseek-chat": {
             "input_cache_hit": {"peak": 0.04, "off_peak": 0.02},
@@ -69,7 +89,7 @@ def _parse_hhmm(text: str) -> int:
 
 
 def parse_window(spec: str) -> Tuple[int, int]:
-    """`"08:30-00:30"` → (510, 30)。起止相等表示全天。"""
+    """`"09:00-12:00"` → (540, 720)。起止相等表示全天。"""
     text = str(spec).strip()
     if "-" not in text:
         raise ValueError(f"时段应写成 HH:MM-HH:MM，收到 {spec!r}")
@@ -98,16 +118,63 @@ def _zone(name: Optional[str]):
         return _dt.timezone(_dt.timedelta(hours=8))
 
 
+def parse_holiday(spec: str) -> Tuple[_dt.date, _dt.date]:
+    """`"2026-10-01"` 或 `"2026-10-01..2026-10-07"` → (起, 止)，两端包含。"""
+    text = str(spec).strip()
+    if not text:
+        raise ValueError("节假日为空字符串")
+    if ".." in text:
+        start_text, end_text = text.split("..", 1)
+    elif "~" in text:
+        start_text, end_text = text.split("~", 1)
+    else:
+        start_text = end_text = text
+
+    def _as_date(value: str) -> _dt.date:
+        value = value.strip()
+        # 只接受 YYYY-MM-DD：`date.fromisoformat` 还认 "20261001"，配置里不该出现两种写法
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError(f"日期应写成 YYYY-MM-DD，收到 {value!r}")
+        try:
+            return _dt.date.fromisoformat(value)
+        except ValueError:
+            raise ValueError(f"日期不存在：{value!r}")
+
+    start = _as_date(start_text)
+    end = _as_date(end_text)
+    if end < start:
+        raise ValueError(f"节假日区间终点早于起点：{spec!r}")
+    return start, end
+
+
+def is_holiday(day: _dt.date, holidays: Optional[Sequence[str]]) -> bool:
+    """`day` 是否落在法定节假日清单（区间两端包含）里。"""
+    for spec in holidays or ():
+        start, end = parse_holiday(spec)
+        if start <= day <= end:
+            return True
+    return False
+
+
+def peak_intervals(windows: Dict[str, Any]) -> List[Tuple[int, int]]:
+    """`windows.peak` 允许写一个字符串或一组字符串，统一解析成分钟区间。"""
+    raw = windows.get("peak")
+    if raw is None:
+        return []
+    specs = [raw] if isinstance(raw, str) else list(raw)
+    return [parse_window(spec) for spec in specs]
+
+
 def tier_at(
     when: Optional[_dt.datetime] = None,
     *,
-    windows: Optional[Dict[str, str]] = None,
+    windows: Optional[Dict[str, Any]] = None,
     timezone: Optional[str] = None,
 ) -> str:
-    """返回 `"peak"` 或 `"off_peak"`。
+    """返回 `"peak"` 或 `"off_peak"`（DeepSeek 规则：工作日两个时段算高峰）。
 
-    `when` 为 naive 时间时按 `timezone` 解释（默认 `pricing.timezone`）；不带时区的
-    调用一律按当前本地时间。
+    `when` 为 naive 时间时按 `timezone` 解释（默认 `pricing.timezone`）；
+    不传则按当前时间。周末与法定节假日全天一律空闲，**调休上班的周末也算空闲**。
     """
     windows = windows if windows is not None else DEFAULT_PRICING["windows"]
     tz = _zone(timezone or DEFAULT_PRICING["timezone"])
@@ -116,16 +183,24 @@ def tier_at(
         moment = moment.replace(tzinfo=tz)
     else:
         moment = moment.astimezone(tz)
-    minute = moment.hour * 60 + moment.minute
 
-    peak_spec = windows.get("peak")
-    off_spec = windows.get("off_peak")
-    if peak_spec and _window_contains(*parse_window(peak_spec), minute):
-        return "peak"
-    if off_spec and _window_contains(*parse_window(off_spec), minute):
+    weekdays = windows.get("weekdays")
+    weekdays = [0, 1, 2, 3, 4] if weekdays is None else [int(day) for day in weekdays]
+    if moment.weekday() not in weekdays:
         return "off_peak"
-    # 两个窗口之间有缝隙（或只配了空闲窗口）：按高峰算（宁可高估，不低估）
-    return "peak"
+    if is_holiday(moment.date(), windows.get("holidays")):
+        return "off_peak"
+
+    intervals = peak_intervals(windows)
+    if not intervals:
+        raise ValueError(
+            "pricing.windows.peak 未配置：至少要有 ['09:00-12:00', '14:00-18:00'] 这样的高峰时段"
+        )
+    minute = moment.hour * 60 + moment.minute
+    for start, end in intervals:
+        if _window_contains(start, end, minute):
+            return "peak"
+    return "off_peak"
 
 
 # ---------------------------------------------------------------- 价目 ----
