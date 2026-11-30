@@ -176,21 +176,21 @@ class TestCost(unittest.TestCase):
     def test_currency_and_model_recorded(self):
         entry = pricing.cost(0, 0, 0, at=PEAK)
         self.assertEqual(entry["currency"], "CNY")
-        self.assertEqual(entry["model"], "deepseek-chat")
+        self.assertEqual(entry["model"], "deepseek-flash")
 
 
 class TestPriceTable(unittest.TestCase):
     def test_partial_override_keeps_other_fields(self):
         merged = pricing.merge_pricing(
-            {"models": {"deepseek-chat": {"output": {"peak": 9.0}}}}
+            {"models": {"deepseek-flash": {"output": {"peak": 9.0}}}}
         )
-        models = merged["models"]["deepseek-chat"]
+        models = merged["models"]["deepseek-flash"]
         self.assertEqual(models["output"]["peak"], 9.0)
         self.assertEqual(models["output"]["off_peak"], 4.0)      # 默认值保留
         self.assertEqual(models["input_cache_hit"]["peak"], 0.04)
 
     def test_default_off_peak_is_half_of_peak(self):
-        model = pricing.DEFAULT_PRICING["models"]["deepseek-chat"]
+        model = pricing.DEFAULT_PRICING["models"]["deepseek-flash"]
         for kind in pricing.KINDS:
             self.assertAlmostEqual(
                 model[kind]["off_peak"] * 2, model[kind]["peak"], places=9
@@ -219,11 +219,11 @@ class TestPriceTable(unittest.TestCase):
 
     def test_unknown_model_with_single_falls_back(self):
         merged = pricing.merge_pricing({})
-        self.assertEqual(pricing.resolve_model(merged, "deepseek-reasoner"), "deepseek-chat")
+        self.assertEqual(pricing.resolve_model(merged, "deepseek-reasoner"), "deepseek-flash")
 
     def test_prefix_match(self):
-        merged = pricing.merge_pricing({"models": {"deepseek-chat": {}, "other": {}}})
-        self.assertEqual(pricing.resolve_model(merged, "deepseek-chat-0324"), "deepseek-chat")
+        merged = pricing.merge_pricing({"models": {"deepseek-flash": {}, "other": {}}})
+        self.assertEqual(pricing.resolve_model(merged, "deepseek-flash-0324"), "deepseek-flash")
 
     def test_missing_kind_counts_as_zero(self):
         merged = pricing.merge_pricing({"models": {"x": {"output": {"peak": 1.0}}}})
@@ -301,7 +301,7 @@ class TestDefaultTableMatchesUserTable(unittest.TestCase):
     """把用户给的价目表钉死在用例里，防止有人手滑改错。"""
 
     def test_numbers(self):
-        model = pricing.DEFAULT_PRICING["models"]["deepseek-chat"]
+        model = pricing.DEFAULT_PRICING["models"]["deepseek-flash"]
         self.assertEqual(model["input_cache_hit"], {"peak": 0.04, "off_peak": 0.02})
         self.assertEqual(model["input_cache_miss"], {"peak": 2.0, "off_peak": 1.0})
         self.assertEqual(model["output"], {"peak": 8.0, "off_peak": 4.0})
@@ -395,7 +395,7 @@ class TestLedgerRuntime(unittest.TestCase):
             prompt_tokens=1000, completion_tokens=200,
             prompt_cache_hit_tokens=900, prompt_cache_miss_tokens=100,
         )
-        entry = pricing.record_response_usage("翻译", usage, model="deepseek-chat", at=PEAK)
+        entry = pricing.record_response_usage("翻译", usage, model="deepseek-flash", at=PEAK)
         self.assertIsNotNone(entry)
         self.assertEqual(entry["tokens"]["input_cache_hit"], 900)
         self.assertEqual(entry["stage"], "翻译")

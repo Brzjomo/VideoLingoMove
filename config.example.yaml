@@ -226,7 +226,7 @@ pricing:
     - '2026-09-25..2026-09-27'
     - '2026-10-01..2026-10-07'
   models:
-    deepseek-chat:
+    deepseek-flash:
       input_cache_hit: {off_peak: 0.02, peak: 0.04}
       input_cache_miss: {off_peak: 1.00, peak: 2.00}
       output: {off_peak: 4.00, peak: 8.00}

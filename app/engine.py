@@ -181,6 +181,8 @@ def run_task(
         media, media_type = prepare_workspace(source, workspace=workspace)
         result.video = Path(media).name
         pricing.start_video(Path(media).name)
+        import easy_util as _eu
+        _eu.start_time = started  # 让 step6 的"耗时"显示真实值（无头运行时原本是 0）
         log(f"开始处理：{source.name}（{media_type}）")
     except Exception as error:  # noqa: BLE001 - 准备失败直接回报
         result.error = f"准备输入失败：{type(error).__name__}: {error}"

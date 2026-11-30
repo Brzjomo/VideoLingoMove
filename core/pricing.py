@@ -60,7 +60,7 @@ DEFAULT_PRICING: Dict[str, Any] = {
         ],
     },
     "models": {
-        "deepseek-chat": {
+        "deepseek-flash": {
             "input_cache_hit": {"peak": 0.04, "off_peak": 0.02},
             "input_cache_miss": {"peak": 2.0, "off_peak": 1.0},
             "output": {"peak": 8.0, "off_peak": 4.0},
@@ -241,7 +241,7 @@ def load_pricing() -> Dict[str, Any]:
 def _models(pricing: Dict[str, Any]) -> Dict[str, Any]:
     models = pricing.get("models")
     if not isinstance(models, dict) or not models:
-        raise ValueError("pricing.models 为空：至少要有 deepseek-chat 一项")
+        raise ValueError("pricing.models 为空：至少要有 deepseek-flash 一项")
     return models
 
 
@@ -251,7 +251,7 @@ _WARNED_MODELS: set = set()
 def resolve_model(pricing: Dict[str, Any], model: Optional[str]) -> str:
     """把调用方给的模型名解析成价目表里的键。
 
-    规则：精确匹配 → 唯一模型直接用 → 同前缀（如 `deepseek-chat-0324`）→ 报错。
+    规则：精确匹配 → 唯一模型直接用 → 同前缀（如 `deepseek-flash-0324`）→ 报错。
     """
     models = _models(pricing)
     if model and model in models:

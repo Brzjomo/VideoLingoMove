@@ -36,7 +36,7 @@ class _Handler(BaseHTTPRequestHandler):
             "id": "chatcmpl-test",
             "object": "chat.completion",
             "created": 0,
-            "model": "deepseek-chat",
+            "model": "deepseek-flash",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"},
                          "finish_reason": "stop"}],
             "usage": USAGE,
@@ -77,7 +77,7 @@ class TestAskGptPricing(unittest.TestCase):
             if key == "api":
                 return {"key": "test-key",
                         "base_url": f"http://127.0.0.1:{self.port}/v1",
-                        "model": "deepseek-chat"}
+                        "model": "deepseek-flash"}
             if key == "llm_support_json":
                 return []
             raise KeyError(key)
@@ -109,7 +109,7 @@ class TestAskGptPricing(unittest.TestCase):
         entry = ledger.entries[0]
         self.assertEqual(entry["stage"], "翻译")
         self.assertEqual(entry["tokens"], {"input_cache_hit": 800, "input_cache_miss": 200, "output": 20})
-        self.assertEqual(entry["model"], "deepseek-chat")
+        self.assertEqual(entry["model"], "deepseek-flash")
         # 金额口径一致：同一组 tokens/时刻，cost() 算出来必须相等
         expected = pricing.cost(800, 200, 20, at=None, pricing=ledger.pricing)
         self.assertAlmostEqual(entry["amount"], expected["amount"], places=6)
