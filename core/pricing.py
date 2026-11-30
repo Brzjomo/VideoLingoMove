@@ -245,6 +245,9 @@ def _models(pricing: Dict[str, Any]) -> Dict[str, Any]:
     return models
 
 
+_WARNED_MODELS: set = set()
+
+
 def resolve_model(pricing: Dict[str, Any], model: Optional[str]) -> str:
     """把调用方给的模型名解析成价目表里的键。
 
@@ -254,7 +257,12 @@ def resolve_model(pricing: Dict[str, Any], model: Optional[str]) -> str:
     if model and model in models:
         return model
     if len(models) == 1:
-        return next(iter(models))
+        only = next(iter(models))
+        if model and str(model) != only and str(model) not in _WARNED_MODELS:
+            _WARNED_MODELS.add(str(model))
+            print(f"[pricing] 价目表里没有模型 {model!r}，暂按 {only!r} 的价格计算；"
+                  f"如价格不同，请在 config.yaml 的 pricing.models 下补一项。")
+        return only
     if model:
         for key in models:
             if str(model).startswith(key):

@@ -1,215 +1,170 @@
-<div align="center">
+# VideoLingo 4（原生桌面版）
 
-<img src="/assets/logo.png" alt="VideoLingo Logo" height="140">
+把一段视频丢进窗口，自动完成**转录 → 断句 → 术语提取 → 翻译 → 字幕切分 → 润色 → 时间轴对齐 → 压制**，产出 Netflix 风格的单行字幕与成片。
 
-# Connect the World, Frame by Frame
+v4 起是**纯本地桌面应用**：没有网页版、不需要浏览器；语音识别全部在本机跑，只有翻译/断句调用你配置的 LLM（默认 DeepSeek）。
 
-[Website](https://videolingo.io) | [开发者文档](/devdocs/README.md)
+---
 
-</div>
+## ✨ 主要特性
 
-## 🌟 项目简介
+- **本地 ASR，按语言自动分流**：中文/英文等走 Qwen3-ASR；日语/韩语走 Whisper（实测 CER 更低）。可强制指定后端。
+- **拖拽即用**：文件、多个文件、整个文件夹拖进窗口即入队；递归展开、去重、跳过 `output/`、`results/`。
+- **队列与实时反馈**：状态、进度、耗时、费用逐行显示；支持暂停 / 停止（当前步骤结束后生效）。
+- **模型自动管理**：首次启动缺模型会弹向导，窗口内下载（魔搭优先、断点续传、分片校验）；支持离线模型目录。
+- **费用台账**：按 DeepSeek 真实 usage（缓存命中 / 未命中 / 输出、峰谷价）逐次记账，出片后给出按阶段的费用报表；价目表可在 `config.yaml` 里改。
+- **字幕质量**：LLM 断句优化（可关）、术语一致性、逐行润色（可关）、单行长度检查、时间轴对齐。
+- **防破坏**：单实例锁、`config.yaml` 原子写 + `.bak`、安装器自动建桌面快捷方式。
 
-VideoLingo 是一站式视频翻译本地化工具，能够一键生成 Netflix 级别的高质量字幕，告别生硬机翻，告别多行字幕，让全世界的知识能够跨越语言的障碍共享。
+> 配音（Dubbing）链路已删除，本项目只产出字幕与（可选）压制后的视频。
 
-主要特点和功能：
+---
 
-- 🎥 使用 yt-dlp 从 Youtube 链接下载视频，也支持直接上传视频或音频
-- **🎙️ 使用 WhisperX 进行单词级时间轴字幕识别**（或火山引擎大模型录音识别）
-- **📝 使用 NLP 和 GPT 根据句意进行字幕分割**
-- **📚 GPT 总结提取术语知识库，上下文连贯翻译**
-- **🔄 三步直译、反思、意译，媲美字幕组精翻效果**
-- **✅ 按照 Netflix 标准检查单行长度，绝无双行字幕**
-- 🚀 一键安装（`Install.bat`），在 streamlit 中一键出片
-- 📝 详细记录每步操作日志，支持暂停 / 停止与恢复进度
+## 🚀 快速开始（Windows）
 
-> ⚠️ **配音（Dubbing）功能已移除**：早期版本支持 GPT-SoVITS / Fish / Azure / OpenAI / Edge 等配音引擎，
-> 现在整条配音链路已删除，本项目**只产出字幕文件**。
-
-与同类项目相比的优势：**绝无多行字幕，最佳的翻译质量，术语一致的上下文连贯翻译**
-
-## 改进
-
-相对于原版在UX上有所改进：
-
-**流程与质量**
-
-- 支持一键切换模型API配置
-- 记录并显示视频翻译的时间消耗和token消耗
-- 优化打包字幕的名称；打包时额外包含视频转录文本，便于后续用于AI视频总结
-- 支持qwen系列大模型
-- **断句优化开关**：只生成原语言字幕时可关闭 LLM 断句，整条链路零 LLM 调用（翻译模式下强制开启，以保证双语对齐与单行长度达标）
-- 直通模式下跳过"把源文与自己对-齐"的无谓 LLM 调用
-- 仅转录模式下默认字幕改用 `src.srt`（而非双语 `trans_src.srt`）
-- 统一源语言解析，修掉"切换识别语言后提示词/断句仍用旧语种"的错配
-
-**界面**
-
-- **后台任务执行器**：支持暂停 / 继续 / 停止与实时进度，断句与字幕切分阶段也响应停止
-- 区块门控（没有输入素材时不显示"开始处理"）、字幕长度面板、上传幂等、模型搜索框
-- 转录缓存与火山 ASR 缓存都有 UI 清理入口，不用去翻目录
-
-**性能与可靠性**
-
-- 内容寻址的**转录缓存**：源媒体内容 + ASR 设置不变时，连 Demucs 人声分离一起跳过
-- 本地模型完整性校验；按实测电平归一化人声
-- 抽取音频改为直接从源媒体编码（修掉 `raw.mp3` 带宽被卡在 8kHz 的问题），并加 `aresample` 对齐时间轴
-
-**输入与批量**
-
-- 音频输入改用 `output/input_manifest.json`，不再包装成 `black_screen.mp4`
-- 批量模式支持指定目录，而非必需拷贝至input目录
-- 批量模式支持跳过已翻译的视频（存在同名srt字幕）
-- 批量模式支持用户界面显示
-- 批量模式支持处理音频
-- 支持批量提取视频的音频，便于远程部署使用
-- 支持优先处理本地音频，配合设置工作时间段，实现忙时本地处理音频，闲时交互大模型进行翻译任务
-- 支持韩语、葡萄牙语（其实抱脸上有模型，即可自行添加）
-
-**工程**
-
-- **一键安装**（`Install.bat`）：按显卡算力自动挑 torch 的 CUDA 版本，全项目内落盘
-- **清理工具**（`Cleanup.bat`）：盘点并清理旧 conda 环境与散落各处的模型缓存
-- **回归测试**：`tests/` 下 9 个文件 / 174 个用例（标准库 `unittest`，不需要 torch 也能跑大部分）
-
-## 安装
-
-> 本节已按 **torch 2.8 / whisperx 3.8** 新栈更新。
-> 与旧版最大的不同：**不再需要手工安装 CUDA Toolkit 与 cuDNN**，也不需要 conda ——
-> CUDA 版 PyTorch 的 wheel 自带所需的 CUDA 运行库。
-> 本项目**主要在 Windows 下运行**（Docker / Colab 等产物已移除；macOS / Linux 的代码分支仍在，但不再维护与实测）。
-
-### 最快路径：双击 `Install.bat`
-
-```shell
+```bat
+:: 1) 安装（零提问；会自动准备项目内 .venv、依赖、ffmpeg、并做体检）
 Install.bat
+
+:: 2) 启动（也可以双击桌面上的 VideoLingo）
+run_native.bat
 ```
 
-它会自动完成下面全部步骤，可反复运行（已装好的会跳过）：
+首次启动若本地没有 ASR 模型，会弹出**模型管理**向导：
 
-1. 准备 **Python 3.11**（3.10–3.13 也可）—— 依次尝试：**项目内 `.python\`（装过一次之后
-   就不再依赖系统 Python）** → 复用已有 `.venv` → `py` 启动器 → PATH 上的 python →
-   让 uv 下载到项目内 → `winget` 安装 → 下载官方安装包静默安装；
-2. 安装 **uv**（用于在项目内建虚拟环境，不占 C 盘）；
-3. 建 `<项目>\.python`（解释器）与 `<项目>\.venv`（环境），把模型与下载缓存都指向项目内
-   （`_model_cache\`、`.uv-cache\`、`.pip-cache\`、`_downloads\`），**整个项目可直接搬移**；
-   `.venv` 的宿主解释器就是 `.python\` 里那个 —— 标准库不会跑到别的项目去；
-4. 安装依赖。**torch 的 CUDA 版本按显卡算力自动选择**，无需你指定：
+- 下载 `Qwen3-ASR 1.7B`（更准，约 5GB 显存）或 `0.6B`（省显存），以及必装的 `ForcedAligner`；
+- 默认走魔搭（ModelScope），断了可续传；也可以稍后在工具栏「模型…」里再下。
 
-   | 显卡 | 算力 | 选用的 torch 后端 |
-   | --- | --- | --- |
-   | RTX 50 系（Blackwell） | 12.x | cu129 |
-   | RTX 20/30/40 系、A100、T4、V100 | 7.0–11.x | cu128 |
-   | Quadro P2200、GTX 10 系等 Pascal/更老 | < 7.0 | cu126 |
-   | 无 N 卡 | — | CPU 版（转录非常慢） |
+模型齐全后，把视频拖进去 → 点「开始」。
 
-   > 老卡必须走 cu126：CUDA 12.8/12.9 的 PyTorch 构建已移除 Pascal 及更老架构。
+### 命令行辅助
 
-5. 体检 + 单元测试，并打印启动方式。
-
-### 网络不佳？先下大文件，再安装
-
-torch 的单个 wheel 有 **2.7–3.6 GB**。安装脚本默认会自己把这三个轮子下到
-`_downloads\` 并**一直留在那里**（装完不删），之后无论是重装、`--force` 还是
-重建 `.venv`，都直接用本地文件，不再联网 —— 想去掉这个行为用
-`Install.bat --no-keep-wheels`。
-
-网络实在太差时还能"下载与安装分离"：
-
-```shell
-Install.bat --download-only     # 只打印文件名/下载地址/sha256/存放位置
-# 用浏览器或下载工具把文件下好，放进项目内的 _downloads\ 目录
-Install.bat                     # 再次安装：优先使用本地文件，不再联网
+```powershell
+python -m app.models list              # 看模型状态/占用/路径
+python -m app.models download all      # 下载缺失模型（--source hf 可换线路）
+python -m app.models switch 0.6b       # 切换默认档位（写回 asr.qwen_model）
+python -m app.models offline "D:\models"   # 指定离线模型目录
+python -m app.models verify            # 校验 Qwen 是否可直接运行
+python installer.py --check            # 环境体检
+python installer.py --force            # 修复/重装依赖
 ```
 
-脚本自己下载时也支持**断点续传**（中断会留下 `xxx.whl.part`，下次接着下），
-并按索引页里的 sha256 校验，避免把损坏的 3 GB 文件装进去。
+---
 
-同样的机制也覆盖 FFmpeg 压缩包（`_downloads\ffmpeg-win64.zip`）与其余 pip 依赖
-（`_downloads\python\`）。`_downloads\` 因此会有几个 GB；确认不再重装时可用
-`Cleanup.bat --clean --only downloads --yes` 释放。
+## 🎬 输出结构
 
-### 手工步骤（等价于 Install.bat）
+每个视频成功后归档到 `results/<视频名>/`：
 
-```shell
-python setup_env.py --python 3.11      # 建项目内 .python + .venv + 装依赖
-python installer.py --check --smoke    # 体检：逐个 import whisperx/torchcodec/pyannote
+```
+src.srt / trans.srt          原文 / 译文字幕
+src_trans.srt / trans_src.srt 双语字幕
+output_sub.mp4               压制后的成片（开启压制时）
+translation_results*.xlsx    逐句对照表
+cost_ledger.json             逐次调用的 token 台账
+cost_report.txt              人读费用报表
+task.json                    源文件、状态、耗时、费用
 ```
 
-装完启动：`OneKeyStart.bat`（会先体检再通过 `launch.py` 启动，日志写到 `logs\`）。
-批量模式用 `batch\StartBatch.bat`。
+处理过程中的工作目录是 `output/`（下一个视频会清空），结果目录不会被动。
 
-三个 `.bat` 都会**优先使用项目内 `.venv`**，检测不到才回退到 conda 环境 `videolingo`
-—— 旧的 conda 流程仍然可用：`conda create -n videolingo python=3.11` 后直接
-`python installer.py`。
+---
 
-> 想让 `.venv` 换一个 Python（例如 3.11 → 3.12）要**显式重建**：`python setup_env.py --recreate`。
-> 脚本不会自作主张清空 `.venv` —— 那会连带删掉 2.7–3.6 GB 的 torch。
+## 🗣️ ASR 选择（默认 `asr.backend: auto`）
 
-### 清理 / 释放 C 盘空间
+| 识别语言 | 默认后端 | 依据（课程字幕 CER，越低越准） |
+|---|---|---|
+| 中文 | Qwen3-ASR 1.7B | 9.02% vs Whisper 9.84%，且标点齐全 |
+| 日语 | Whisper large-v3 | 1.03–1.06% vs Qwen 7–17% |
+| 韩语 | Whisper large-v3 | 5.77% vs Qwen 6.62% |
+| 其他/未知 | Qwen3-ASR 1.7B | — |
 
-项目从 conda 换成项目内 `.venv` 之后，旧环境与运行期自动下载的模型可能还留在
-C 盘。用 `Cleanup.bat`（或 `python cleanup.py`）盘点并清理：
+可在设置里强制 `qwen` 或 `whisper`；语言为 `auto` 时会先用 Qwen 探测一次再分流。
+Whisper 输出通常没有标点，日语/韩语建议保持「LLM 断句优化」开启。
 
-```shell
-Cleanup.bat                          # 只扫描报告，**不删任何东西**
-Cleanup.bat --clean                  # 清理安全档：pip / uv 下载缓存
-Cleanup.bat --clean --models         # 额外清理 HuggingFace / torch 模型缓存
-Cleanup.bat --clean --models --all   # 再加项目内 _downloads\ 与 ffmpeg\
+---
+
+## 💰 费用
+
+- 每次调用从 API 的 `usage` 读取 **缓存命中 / 未命中 / 输出** 三类 token；
+- 按**北京时间峰谷**计价：峰时段 `09:00–12:00`、`14:00–18:00`（工作日），其余（午休、夜间、周末、法定节假日、调休周末）为空闲价，空闲价 = 高峰价的一半；
+- 价目表在 `config.yaml` 的 `pricing.models` 下，用户可自行修改；
+- 本地 ASR/对齐不产生 API 费用（报表里显示耗时、金额 0）。
+
+对账脚本：
+
+```powershell
+python scripts\verify_billing.py            # 真实发两次极短请求，核对 usage/金额
+python scripts\verify_billing.py --dry-run  # 只检查 key 与价目表
 ```
 
-**它会告诉你"模型到底下到哪了"**。旧版项目从不设置 `HF_HOME`，所以除 Whisper
-识别模型（在项目内 `_model_cache/`）之外，其余模型都落在 HuggingFace / torch 的
-**默认缓存**里：
+---
 
-| 内容 | 旧版位置 |
-| --- | --- |
-| Whisper 识别模型（large-v3 / Belle 中文模型） | `<项目>\_model_cache\`（`load_model(download_root=...)`） |
-| pyannote VAD、wav2vec2 对齐 | `%USERPROFILE%\.cache\huggingface\hub\` |
-| torch.hub 对齐权重 | `%USERPROFILE%\.cache\torch\hub\checkpoints\` |
+## 🖥️ 环境要求
 
-脚本会把每个缓存目录里的模型逐条列出来，并标出归属：**① 本项目** /
-**② 别的项目** / **③ 未知**。只有 ① 会被 `--clean --models` 删掉。
+- Windows 10/11（当前主要支持平台），Python 3.10–3.13（安装器默认 3.11）
+- NVIDIA GPU（CUDA）强烈建议：Qwen 1.7B 约 5GB 显存；CPU 也能跑但很慢
+- 安装器会把 Python、依赖、ffmpeg、模型都放在**项目目录内**，不写系统盘
+- 翻译需要可用的 LLM API（默认 DeepSeek）；`config.yaml` 的 `api.key` 或环境变量 `VIDEOLINGO_API_KEY`
 
-> ⚠️ 默认缓存是全机共用的。本机 `%USERPROFILE%\.cache\huggingface\hub` 里
-> 4 个模型全是别的项目的（`aisummary` 的 distil-whisper、sentence-transformers、
-> DocLayout-YOLO 等），所以脚本**不会**整目录删 —— 要删整个缓存必须点名
-> `--only hf,torch`，而且会先警告会牵连哪些模型。
+---
 
-它会清的东西：
+## ⚙️ 关键配置（`config.yaml`）
 
-| 目标 | 说明 | 怎么触发 |
-| --- | --- | --- |
-| pip / uv 下载缓存 | 纯缓存（`pip cache purge` / `uv cache clean`），删了只是下次重下 | `--clean`（默认档） |
-| **本项目**的模型 | 逐条判定归属后只删 ① 那些（如 wav2vec2 对齐权重） | `--clean --models` |
-| `_downloads\`、`ffmpeg\` | 项目内大件；还要重装就别删 | `--clean --models --all` |
-| 整个 HF / torch 缓存 | ⚠️ 会牵连别的项目，需点名且会先警告 | `--clean --only hf,torch` |
-| 旧 conda 环境 `videolingo` | 只报告，并给出 `conda env remove -n videolingo -y` | 报告里列出 |
+```yaml
+asr:
+  backend: auto           # auto | qwen | whisper
+  qwen_model: 1.7b        # 1.7b | 0.6b
+  model_dir: ./_model_cache/qwen3_asr
+  offline_dir: ''         # 指定后优先只读使用
 
-它**绝不会**做两件事：卸载 Anaconda/Miniconda 本体（那里面还有别的项目），
-以及删除其他 conda 环境（本机就有 `aisummary`、`novelmanager`）。
+whisper:
+  model: large-v3
+  language: zh            # auto 时自动探测
 
-### FFmpeg
+transcription_only: false # true = 只出原文字幕，零 LLM
+llm_sentence_split: true  # 断句优化
+subtitle:
+  polish_translation: false
 
-需要 **FFmpeg 4–7**，而且必须是**带共享库的构建**（bin 目录里有 `avcodec-*.dll`）。
-⚠️ gyan.dev 的 `full_build` 是**静态**构建，虽然版本号合规，但 `torchcodec` 会加载失败；
-BtbN 的 **shared** 包才行。**如果环境里已经有满足这两条的版本，安装脚本会直接跳过下载**；
-没有才去取一份放进项目内 `ffmpeg\` 目录，运行期由 `runtime_libraries.py` 自动接入
-（不需要你改 PATH，也不需要重启终端）：
-
-```shell
-ffmpeg -version    # 确认大版本在 4–7 之间
+pricing: { ... }          # 价目表（峰谷/节假日/模型单价）
+api: { base_url, key, model }
 ```
+
+设置页（窗口右上「设置…」）覆盖高频项：ASR 后端/档位、离线模型目录、目标语言、仅转录、断句优化、润色、压制、API、结果目录、体检/修复入口。
+
+---
+
+## 🧪 开发
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests    # 全量用例
+.\.venv\Scripts\python.exe app\main.py                      # 带控制台启动窗口
+.\.venv\Scripts\python.exe -m app.models list               # 模型状态
+```
+
+设计文档在 [devdocs/](devdocs/README.md)，其中
+[10-v4原生重构方案.md](devdocs/05-guides/10-v4原生重构方案.md) 记录了 ASR 实测数据、
+价格方案、施工顺序与验收标准。
+
+---
+
+## ⚠️ 已知限制
+
+- 只支持本地文件/文件夹拖入，**不支持 URL 下载**（yt-dlp 已移除）；
+- 仅转录 + 关闭 LLM 断句时，字幕条可能偏长（按标点/宽度切分），翻译模式或开启断句优化后正常；
+- 单文件打包未做：程序、`.venv` 与模型都在项目目录内，整个目录拷走即可便携使用；
+- 价目表未内置的模型名会按同表唯一模型计费并打印提示，请在 `pricing.models` 补价格。
+
+---
 
 ## 📄 许可证
 
-本项目采用 Apache 2.0 许可证，我们衷心感谢以下开源项目的贡献：
+Apache 2.0。感谢以下开源项目：
 
-[whisperX](https://github.com/m-bain/whisperX), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [json_repair](https://github.com/mangiucugna/json_repair), [BELLE](https://github.com/LianjiaTech/BELLE)
+[whisperX](https://github.com/m-bain/whisperX)、[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)、[json_repair](https://github.com/mangiucugna/json_repair)、[BELLE](https://github.com/LianjiaTech/BELLE)
 
-## 📬 官方联系方式
+## 📬 联系方式
 
-- Join our Discord: https://discord.gg/9F2G92CWPp
-- Submit [Issues](https://github.com/Huanshere/VideoLingo/issues) or [Pull Requests](https://github.com/Huanshere/VideoLingo/pulls) on GitHub
-- Follow me on Twitter: [@Huanshere](https://twitter.com/Huanshere)
-- Email me at: team@videolingo.io
+- Discord: https://discord.gg/9F2G92CWPp
+- Issues / PRs: https://github.com/Huanshere/VideoLingo
+- Email: team@videolingo.io

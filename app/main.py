@@ -37,6 +37,8 @@ except Exception:
     pass
 
 from PySide6.QtCore import QDir, QLockFile, QObject, Qt, QThread, QTimer, Signal  # noqa: E402
+
+from app import __version__  # noqa: E402
 from PySide6.QtGui import QColor, QPainter, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
@@ -159,7 +161,7 @@ class QueueWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("VideoLingo")
+        self.setWindowTitle(f"VideoLingo {__version__}")
         self.resize(1040, 760)
         self.tasks: list[Path] = []
         self.worker: QueueWorker | None = None
