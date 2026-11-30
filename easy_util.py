@@ -342,7 +342,7 @@ def check_cancel():
         StopTask: 用户请求停止时（由 TaskRunner 定义并捕获）。
     """
     try:
-        from st_components.task_runner import TaskRunner
+        from core.task_runner import TaskRunner
     except Exception:
         return
     TaskRunner.check_cancel()

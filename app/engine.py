@@ -1,0 +1,233 @@
+"""单视频无头编排：原生 app（以及以后命令行）共用的一套流程。
+
+一段任务的完整生命周期：
+
+    prepare_workspace()  清空 output/ → 把输入文件放进 output/ → 写 input_manifest.json
+    build_steps()        按配置拼出步骤（转录 → 断句 → 术语 → 翻译 → 切分 → 润色 → 时间轴 → 压制）
+    TaskRunner           在后台线程里顺序执行，支持暂停/停止（core.task_runner）
+    archive_results()    把产物复制到 results/<视频名>/，并写 task.json
+
+GUI 只负责：拖入 → 入队 → 调 run_task() → 展示进度/日志/结果。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from core.config_utils import load_key, load_key_or
+
+
+@dataclass
+class TaskResult:
+    source: str
+    ok: bool = False
+    error: str = ""
+    error_step: str = ""
+    result_dir: str = ""
+    seconds: float = 0.0
+    amount: float = 0.0
+    video: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "source": self.source,
+            "ok": self.ok,
+            "error": self.error,
+            "error_step": self.error_step,
+            "result_dir": self.result_dir,
+            "seconds": round(self.seconds, 1),
+            "amount": round(self.amount, 4),
+            "video": self.video,
+        }
+
+
+def results_root() -> Path:
+    return Path(str(load_key_or("output.results_dir", "./results")))
+
+
+def sanitize_name(name: str) -> str:
+    """去掉 Windows 不允许的字符，保留中文与空格。"""
+    cleaned = "".join(ch for ch in str(name) if ch not in '<>:"/\\|?*').strip()
+    return cleaned.rstrip(". ") or "untitled"
+
+
+def _materialize(source: Path, target: Path) -> None:
+    """优先硬链接（同盘、零拷贝），失败再复制。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.unlink()
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def prepare_workspace(source: Path, workspace: str = "output") -> Tuple[Path, str]:
+    """清空工作区并把输入放进去；返回 (工作区内的媒体路径, video/audio)。"""
+    from core.step1_ytdlp import sanitize_filename, write_input_manifest
+
+    source = Path(source)
+    work = Path(workspace)
+    if work.exists():
+        shutil.rmtree(work, ignore_errors=True)
+    (work / "audio").mkdir(parents=True, exist_ok=True)
+    (work / "log").mkdir(parents=True, exist_ok=True)
+
+    name = sanitize_filename(source.name)
+    target = work / name
+    _materialize(source, target)
+
+    audio_formats = {str(item).lower() for item in (load_key_or("allowed_audio_formats", []) or [])}
+    media_type = "audio" if source.suffix.lower().lstrip(".") in audio_formats else "video"
+    write_input_manifest(str(target), media_type, save_path=str(work))
+    return target, media_type
+
+
+def _burn_enabled() -> bool:
+    configured = load_key_or("output.burn_subtitles")
+    if configured is not None:
+        return bool(configured)
+    return str(load_key_or("resolution", "0x0")) != "0x0"
+
+
+def build_steps() -> List[Tuple[str, Callable[[], None]]]:
+    """按当前 config 拼步骤；函数在调用时才 import（避免 GUI 启动即加载 torch）。"""
+    import core.step2_whisperX as step2
+    import core.step3_1_spacy_split as step3_1
+    import core.step3_2_splitbymeaning as step3_2
+    import core.step4_1_summarize as step4_1
+    import core.step4_2_translate_all as step4_2
+    import core.step5_splitforsub as step5
+    import core.step5_2_polish_subs as step5_2
+    import core.step6_generate_final_timeline as step6
+    import core.step7_merge_sub_to_vid as step7
+
+    def split_sentences() -> None:
+        step3_1.split_by_spacy()
+        step3_2.split_sentences_by_meaning()
+
+    steps: List[Tuple[str, Callable[[], None]]] = [
+        ("转录（ASR）", step2.transcribe),
+        ("断句（spaCy + LLM）", split_sentences),
+    ]
+    if not load_key("transcription_only"):
+        steps.append(("术语提取", step4_1.get_summary))
+    steps.extend([
+        ("翻译", step4_2.translate_all),
+        ("字幕切分", step5.split_for_sub_main),
+        ("字幕润色", step5_2.polish_subs_main),
+        ("时间轴对齐", step6.align_timestamp_main),
+    ])
+    if _burn_enabled():
+        steps.append(("压制字幕", step7.merge_subtitles_to_video))
+    return steps
+
+
+ARTIFACT_PATTERNS = (
+    "*.srt", "*.ass", "*.mp4",
+    "log/*.json", "log/*.xlsx", "log/*.txt",
+    "cost.txt",
+)
+
+
+def archive_results(source: Path, result: TaskResult, workspace: str = "output") -> Path:
+    """把 workdir 的产物复制到 `results/<视频名>/`，重名时加时间后缀。"""
+    work = Path(workspace)
+    base = sanitize_name(Path(source).stem)
+    target = results_root() / base
+    if target.exists():
+        target = results_root() / f"{base}_{time.strftime('%Y%m%d_%H%M%S')}"
+    target.mkdir(parents=True, exist_ok=True)
+
+    for pattern in ARTIFACT_PATTERNS:
+        for item in work.glob(pattern):
+            if item.is_file():
+                shutil.copy2(item, target / item.name)
+    metadata = target / "task.json"
+    metadata.write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    return target
+
+
+def run_task(
+    source: str | Path,
+    *,
+    progress: Optional[Callable[[float, str], None]] = None,
+    log: Callable[[str], None] = print,
+    on_runner=None,
+    workspace: str = "output",
+    archive: bool = True,
+) -> TaskResult:
+    """跑完一个视频（阻塞，直到完成/停止/失败）。GUI 在后台线程里调用它。"""
+    from core import pricing
+    from core.task_runner import TaskRunner
+
+    source = Path(source)
+    result = TaskResult(source=str(source), video=source.name)
+    started = time.time()
+    try:
+        media, media_type = prepare_workspace(source, workspace=workspace)
+        result.video = Path(media).name
+        pricing.start_video(Path(media).name)
+        log(f"开始处理：{source.name}（{media_type}）")
+    except Exception as error:  # noqa: BLE001 - 准备失败直接回报
+        result.error = f"准备输入失败：{type(error).__name__}: {error}"
+        result.seconds = time.time() - started
+        log(result.error)
+        return result
+
+    try:
+        steps = build_steps()
+        runner = TaskRunner()
+        if on_runner is not None:
+            on_runner(runner)
+        log("步骤：" + " → ".join(label for label, _ in steps))
+        runner.start(steps)
+
+        last = -1.0
+        while runner.is_active:
+            fraction = runner.progress
+            if progress is not None and abs(fraction - last) > 1e-6:
+                progress(fraction, runner.current_label or "准备中")
+                last = fraction
+            time.sleep(0.2)
+        if runner._thread is not None:
+            runner._thread.join(timeout=5)
+
+        if runner.state == "completed":
+            result.ok = True
+            if progress is not None:
+                progress(1.0, "完成")
+        elif runner.state == "stopped":
+            result.error = "已停止"
+            result.error_step = runner.current_label or ""
+        else:
+            result.error = runner.error_msg or "处理失败"
+            result.error_step = runner.current_label or ""
+        result.amount = pricing.active_ledger().amount
+    except Exception as error:  # noqa: BLE001 - 兜底，避免后台线程静默死掉
+        result.error = f"{type(error).__name__}: {error}"
+
+    result.seconds = time.time() - started
+    try:
+        pricing.write_report(video=result.video, duration=f"{int(result.seconds)}s")
+    except Exception:
+        pass
+
+    if archive and (result.ok or result.error == "已停止"):
+        try:
+            result.result_dir = str(archive_results(source, result, workspace=workspace))
+            log(f"产物已归档：{result.result_dir}")
+        except Exception as error:  # noqa: BLE001
+            log(f"归档失败：{type(error).__name__}: {error}")
+
+    if result.ok:
+        log(f"完成：{source.name}（{result.seconds:.0f}s，约 {result.amount:.3f} 元）")
+    else:
+        log(f"失败：{source.name}：{result.error}")
+    return result

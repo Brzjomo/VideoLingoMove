@@ -1,0 +1,73 @@
+"""把拖入的路径展开成待处理视频列表。
+
+规则：
+* 文件：按 `allowed_video_formats + allowed_audio_formats` 过滤；
+* 目录：递归查找，排序稳定；跳过 `output/`、`results/`、`_model_cache/` 等产物目录；
+* 去重：按解析后的绝对路径（大小写不敏感，Windows）；
+* 跳过流程自己生成的文件（`output_sub.mp4` 等），避免把成品当输入。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Iterable, List
+
+from core.config_utils import load_key_or
+
+#: 流程产物，永远不算待处理输入
+GENERATED_NAMES = {"output_sub.mp4", "output_dub.mp4"}
+#: 递归时跳过的目录（产物/缓存/环境）
+SKIP_DIRS = {"output", "results", ".venv", "_model_cache", "_downloads", "ffmpeg", ".git", "logs"}
+
+
+def media_extensions() -> set:
+    videos = load_key_or("allowed_video_formats", []) or []
+    audios = load_key_or("allowed_audio_formats", []) or []
+    return {
+        f".{str(ext).lower().lstrip('.')}"
+        for ext in list(videos) + list(audios)
+        if str(ext).strip()
+    }
+
+
+def is_media_file(path: Path, extensions: set | None = None) -> bool:
+    extensions = extensions or media_extensions()
+    path = Path(path)
+    if not path.is_file():
+        return False
+    if path.name.lower() in GENERATED_NAMES:
+        return False
+    return path.suffix.lower() in extensions
+
+
+def expand_paths(paths: Iterable[str | Path], extensions: set | None = None) -> List[Path]:
+    """展开文件/目录为去重后的媒体文件列表（保持传入顺序，目录内按名称排序）。"""
+    extensions = extensions or media_extensions()
+    seen: set = set()
+    result: List[Path] = []
+
+    def add(path: Path) -> None:
+        try:
+            key = str(path.resolve()).lower()
+        except OSError:
+            key = str(path).lower()
+        if key in seen:
+            return
+        seen.add(key)
+        result.append(path)
+
+    for raw in paths:
+        path = Path(raw)
+        if path.is_dir():
+            # 按文件名排序（大小写不敏感），让分集目录看起来是 1、2、3… 的顺序
+            entries = sorted(path.rglob("*"), key=lambda item: (item.name.casefold(), str(item).casefold()))
+            for item in entries:
+                if not item.is_file():
+                    continue
+                if any(part.lower() in SKIP_DIRS for part in item.parts):
+                    continue
+                if is_media_file(item, extensions):
+                    add(item)
+        elif is_media_file(path, extensions):
+            add(path)
+    return result

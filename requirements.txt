@@ -100,3 +100,5 @@ qwen-asr==0.0.6
 silero-vad>=6.2.3,<6.3
 # HuggingFace 大文件走 Xet 通道；魔搭下载失败时回退 HF 用得上
 hf_xet>=1.8
+# --- 原生 app（v4 起唯一入口；Essentials 不含 QtMultimedia 等 Addons） ---
+PySide6-Essentials>=6.12,<7
