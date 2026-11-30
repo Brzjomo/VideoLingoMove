@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout,
@@ -47,6 +51,25 @@ class SettingsDialog(QDialog):
         model_row.addWidget(self.model_status, 1)
         model_row.addWidget(model_button)
         asr_form.addRow("模型", model_row)
+
+        offline_row = QHBoxLayout()
+        self.offline_dir = QLineEdit(str(load_key_or("asr.offline_dir", "")))
+        self.offline_dir.setPlaceholderText("留空 = 用项目内 _model_cache/qwen3_asr")
+        offline_browse = QPushButton("选择…")
+        offline_browse.clicked.connect(self._choose_offline_dir)
+        offline_row.addWidget(self.offline_dir, 1)
+        offline_row.addWidget(offline_browse)
+        asr_form.addRow("离线模型目录", offline_row)
+
+        tools_row = QHBoxLayout()
+        check_button = QPushButton("体检环境")
+        check_button.clicked.connect(lambda: self._launch_tool(["--check"]))
+        repair_button = QPushButton("修复环境…")
+        repair_button.clicked.connect(self._repair)
+        tools_row.addWidget(check_button)
+        tools_row.addWidget(repair_button)
+        tools_row.addStretch(1)
+        asr_form.addRow("诊断", tools_row)
         layout.addWidget(asr_box)
 
         lang_box = QGroupBox("语言与字幕")
@@ -130,10 +153,32 @@ class SettingsDialog(QDialog):
         if path:
             self.results_dir.setText(path)
 
+    def _choose_offline_dir(self) -> None:
+        start = self.offline_dir.text() or str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, "选择离线模型目录", start)
+        if path:
+            self.offline_dir.setText(path)
+
+    def _launch_tool(self, arguments) -> None:
+        """在独立控制台里跑 installer.py（体检/修复），不阻塞设置窗口。"""
+        command = [sys.executable, str(Path(__file__).resolve().parent.parent / "installer.py"), *arguments]
+        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent.parent),
+                         creationflags=creationflags)
+
+    def _repair(self) -> None:
+        answer = QMessageBox.question(
+            self, "修复环境",
+            "将重新检查并安装缺失依赖（可能几分钟，需要网络）。\n继续吗？",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._launch_tool(["--force", "--no-launch", "--no-shortcut"])
+
     def _save(self) -> None:
         updates = {
             "asr.backend": self.backend.currentData(),
             "asr.qwen_model": self.qwen_size.currentData(),
+            "asr.offline_dir": self.offline_dir.text().strip(),
             "target_language": self.target_language.text().strip() or "简体中文",
             "transcription_only": self.transcription_only.isChecked(),
             "llm_sentence_split": self.llm_split.isChecked(),
