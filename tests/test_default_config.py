@@ -20,6 +20,8 @@ class TestDefaultConfig(unittest.TestCase):
         self.assertFalse(data["transcription_only"])
         self.assertTrue(data["llm_sentence_split"])
         self.assertFalse(data["subtitle"]["polish_translation"])
+        self.assertFalse(data["subtitle"]["copy_to_source_dir"])
+        self.assertEqual(data["subtitle"]["copy_to_source_which"], "trans_src")
         self.assertEqual(str(data["resolution"]), "0x0")
 
 

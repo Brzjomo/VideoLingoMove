@@ -127,6 +127,47 @@ class TestArchive(unittest.TestCase):
         self.assertTrue(second.is_dir())
 
 
+class TestCopySubtitleToSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.video = self.root / "课程 01.mp4"
+        self.video.write_bytes(b"v")
+        self.result = engine.TaskResult(source=str(self.video), ok=True)
+        self.result.result_dir = str(self.root / "results" / "课程 01")
+        details = Path(self.result.result_dir) / engine.RESULT_DETAILS_DIR
+        details.mkdir(parents=True)
+        (details / "trans_src.srt").write_text("译\n原\n", encoding="utf-8")
+        (details / "src_trans.srt").write_text("原\n译\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_copies_named_like_video(self):
+        target = engine.copy_bilingual_to_source(
+            self.video, Path(self.result.result_dir) / "details" / "trans_src.srt")
+        self.assertEqual(target, self.video.with_suffix(".srt"))
+        self.assertEqual(target.read_text(encoding="utf-8"), "译\n原\n")
+
+    def test_respects_which_setting_and_can_be_disabled(self):
+        with mock.patch.object(engine, "load_key_or",
+                               side_effect=lambda key, default=None: {
+                                   "subtitle.copy_to_source_dir": True,
+                                   "subtitle.copy_to_source_which": "src_trans",
+                               }.get(key, default)):
+            target = engine.copy_subtitle_if_enabled(
+                self.video, self.result, workspace=str(self.root / "output"))
+        self.assertEqual(target.read_text(encoding="utf-8"), "原\n译\n")
+
+        target.unlink()
+        with mock.patch.object(engine, "load_key_or",
+                               side_effect=lambda key, default=None: {
+                                   "subtitle.copy_to_source_dir": False,
+                               }.get(key, default)):
+            self.assertIsNone(engine.copy_subtitle_if_enabled(
+                self.video, self.result, workspace=str(self.root / "output")))
+        self.assertFalse(self.video.with_suffix(".srt").exists())
+
 class TestBurnToggle(unittest.TestCase):
     def test_explicit_output_burn_subtitles(self):
         values = {"output.burn_subtitles": False, "resolution": "1920x1080"}

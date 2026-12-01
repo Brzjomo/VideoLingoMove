@@ -113,6 +113,19 @@ class SettingsDialog(QDialog):
             burn_value = str(load_key_or("resolution", "1920x1080")) != "0x0"
         self.burn.setChecked(bool(burn_value))
         lang_form.addRow("", self.burn)
+
+        self.copy_subtitle = QCheckBox("把双语字幕复制到视频原目录（同名 .srt）")
+        self.copy_subtitle.setChecked(bool(load_key_or("subtitle.copy_to_source_dir", False)))
+        self.copy_subtitle.setToolTip("处理完成后，视频旁边会多一个同名 .srt，播放器可直接加载")
+        lang_form.addRow("", self.copy_subtitle)
+        self.copy_which = QComboBox()
+        self.copy_which.addItem("译文在上（翻译-原文）", "trans_src")
+        self.copy_which.addItem("原文在上（原文-翻译）", "src_trans")
+        current_which = str(load_key_or("subtitle.copy_to_source_which", "trans_src") or "trans_src")
+        self.copy_which.setCurrentIndex(max(0, self.copy_which.findData(current_which)))
+        self.copy_which.setEnabled(self.copy_subtitle.isChecked())
+        self.copy_subtitle.toggled.connect(self.copy_which.setEnabled)
+        lang_form.addRow("复制哪份字幕", self.copy_which)
         layout.addWidget(lang_box)
 
         api_box = QGroupBox("模型 API（翻译）")
@@ -349,6 +362,8 @@ class SettingsDialog(QDialog):
             "llm_sentence_split": self.llm_split.isChecked(),
             "subtitle.polish_translation": self.polish.isChecked(),
             "output.burn_subtitles": self.burn.isChecked(),
+            "subtitle.copy_to_source_dir": self.copy_subtitle.isChecked(),
+            "subtitle.copy_to_source_which": self.copy_which.currentData() or "trans_src",
             "api.base_url": self.api_base.text().strip(),
             "api.key": self.api_key.text().strip(),
             "api.model": self.api_model.text().strip(),

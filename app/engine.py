@@ -2,7 +2,7 @@
 
 一段任务的完整生命周期：
 
-    prepare_workspace()  清空 output/ → 把输入文件放进 output/ → 写 input_manifest.json
+    prepare_workspace()  清空 output/ → 写 input_manifest.json（直接指向源文件，不复制）
     build_steps()        按配置拼出步骤（转录 → 断句 → 术语 → 翻译 → 切分 → 润色 → 时间轴 → 压制）
     TaskRunner           在后台线程里顺序执行，支持暂停/停止（core.task_runner）
     archive_results()    把产物复制到 results/<视频名>/，并写 task.json
@@ -203,6 +203,42 @@ def archive_results(source: Path, result: TaskResult, workspace: str = "output",
     return target
 
 
+def copy_bilingual_to_source(source: Path, subtitle: Path) -> Optional[Path]:
+    """把双语字幕复制到视频同目录、同名 `.srt`；返回目标路径（源字幕不存在则 None）。"""
+    subtitle = Path(subtitle)
+    if not subtitle.is_file():
+        return None
+    target = Path(source).with_suffix(".srt")
+    if target.resolve() == subtitle.resolve():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(subtitle, target)
+    return target
+
+
+def copy_subtitle_if_enabled(source: Path, result: TaskResult, workspace: str,
+                             log=print) -> Optional[Path]:
+    """按设置把 `trans_src`/`src_trans` 复制回视频原目录；失败只记日志，不影响任务。"""
+    if not bool(load_key_or("subtitle.copy_to_source_dir", False)):
+        return None
+    which = str(load_key_or("subtitle.copy_to_source_which", "trans_src") or "trans_src")
+    if which not in ("trans_src", "src_trans"):
+        which = "trans_src"
+    base = Path(result.result_dir) / RESULT_DETAILS_DIR if result.result_dir else Path(workspace)
+    subtitle = base / f"{which}.srt"
+    if not subtitle.is_file():
+        subtitle = Path(workspace) / f"{which}.srt"
+    try:
+        target = copy_bilingual_to_source(source, subtitle)
+    except Exception as error:  # noqa: BLE001 - 复制失败不应让任务失败
+        log(f"[warn] 双语字幕复制到视频目录失败：{type(error).__name__}: {error}")
+        return None
+    if target is None:
+        log(f"[warn] 没找到 {which}.srt，跳过复制回视频目录")
+        return None
+    log(f"双语字幕已复制到视频目录：{target}")
+    return target
+
 def run_task(
     source: str | Path,
     *,
@@ -293,6 +329,7 @@ def run_task(
             log(f"归档失败：{type(error).__name__}: {error}")
 
     if result.ok:
+        copy_subtitle_if_enabled(source, result, workspace, log)
         log(f"完成：{source.name}（{result.seconds:.0f}s，约 {result.amount:.3f} 元）")
     else:
         log(f"失败：{source.name}：{result.error}")
