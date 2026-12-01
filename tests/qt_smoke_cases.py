@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -119,6 +120,21 @@ def main() -> int:
                 window.items[0].error = "boom"
                 window.retry_failed()
                 assert window.items[0].status == queue_mod.PENDING
+                # 真正跑一次队列（engine 打桩），防止 QueueWorker 里的 import 回归
+                from unittest import mock
+                from app import engine
+
+                fake = engine.TaskResult(source="b.mkv", video="b.mkv", ok=True,
+                                         seconds=1.0, amount=0.0)
+                with mock.patch("app.engine.run_task", return_value=fake):
+                    window.start_queue()
+                    deadline = time.time() + 3
+                    while time.time() < deadline and window.worker is not None \
+                            and window.worker.isRunning():
+                        app.processEvents()
+                        time.sleep(0.01)
+                    app.processEvents()
+                assert window.items[0].status == queue_mod.DONE, window.items[0].status
                 window.persist_queue()
                 second = MainWindow()
                 assert second.table.rowCount() == 1, second.table.rowCount()

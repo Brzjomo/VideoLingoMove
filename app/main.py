@@ -116,7 +116,7 @@ class QueueWorker(QThread):
         self._runner = None
 
     def run(self):  # noqa: D401 - QThread 入口
-        from app import engine, queue as queue_mod
+        from app import engine, task_queue as queue_mod
 
         for index, path in self.items:
             self.updated.emit(index, {"status": queue_mod.RUNNING})
@@ -560,7 +560,12 @@ class MainWindow(QMainWindow):
     def open_models(self) -> None:
         from app.models_dialog import ModelsDialog
 
-        ModelsDialog(self).exec()
+        dialog = ModelsDialog(self)
+        self._models_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._models_dialog = None
 
     def check_models_on_start(self) -> None:
         """首次启动（或模型被删）时引导下载，避免用户点开始后才发现没模型。"""
@@ -595,6 +600,11 @@ class MainWindow(QMainWindow):
             self.append_log("设置已保存（config.yaml）。")
 
     def closeEvent(self, event):  # noqa: N802
+        dialog = getattr(self, "_models_dialog", None)
+        if dialog is not None and getattr(dialog, "_download_active", lambda: False)():
+            self.append_log("模型下载进行中：请先取消下载并关闭模型窗口，再退出主程序。")
+            event.ignore()
+            return
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(5000)

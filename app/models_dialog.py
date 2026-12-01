@@ -280,6 +280,7 @@ class ModelsDialog(QDialog):
         self.worker.log.connect(self._append_log)
         self.worker.one_done.connect(self._one_done)
         self.worker.all_done.connect(self._all_done)
+        self.worker.finished.connect(self._worker_finished)
         self.worker.progress.connect(self._on_download_progress)
         self.worker.start()
         self.btn_missing.setEnabled(False)
@@ -321,8 +322,15 @@ class ModelsDialog(QDialog):
             self._append_log("正在取消下载…（当前文件结束后停止，已下载部分保留）")
             self.btn_cancel_download.setEnabled(False)
 
-    def _all_done(self, ok: bool) -> None:
+    def _worker_finished(self) -> None:
+        """QThread 真正结束后再释放，避免 Destroyed while thread is still running。"""
+        worker = self.worker
         self.worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self.refresh()
+
+    def _all_done(self, ok: bool) -> None:
         self.progress.setVisible(False)
         self.download_label.setVisible(False)
         self.btn_cancel_download.setEnabled(False)
@@ -336,9 +344,26 @@ class ModelsDialog(QDialog):
             else:
                 self._append_log("⚠️ 当前档位的模型仍不完整，请检查上面的错误。")
 
+    def _download_active(self) -> bool:
+        return self.worker is not None and self.worker.isRunning()
+
+    def _refuse_close(self) -> None:
+        self._append_log("下载进行中：请先点「取消下载」，等当前文件结束后再关闭窗口。")
+        QMessageBox.information(
+            self, "正在下载",
+            "下载线程还在运行，直接关闭会导致程序崩溃。\n"
+            "请先点「取消下载」，等当前文件结束后再关闭。")
+
+    def reject(self):  # noqa: N802 - Qt 命名
+        # 「关闭」按钮与 Esc 都走 reject()，不一定触发 closeEvent
+        if self._download_active():
+            self._refuse_close()
+            return
+        super().reject()
+
     def closeEvent(self, event):  # noqa: N802
-        if self.worker is not None and self.worker.isRunning():
-            self._append_log("下载进行中，请等待完成后再关闭（中断下次会续传）。")
+        if self._download_active():
+            self._append_log("下载进行中，请先取消下载再关闭。")
             event.ignore()
             return
         super().closeEvent(event)
