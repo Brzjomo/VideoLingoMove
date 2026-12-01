@@ -13,7 +13,7 @@ from core.config_utils import load_key, load_key_or, get_joiner, get_source_lang
 from core import config_utils
 from core import subtitle_limits
 from core import subtitle_split
-from core.subtitle_limits import resolve_limits
+from core.subtitle_limits import resolve_limits, normalize_language
 from core.workers import local_workers
 import easy_util as eu
 from rich.panel import Panel
@@ -197,8 +197,106 @@ def align_subs(src_sub: str, tr_sub: str, src_part: str) -> Tuple[List[str], Lis
     
     return src_parts, tr_parts, tr_remerged
 
+_TARGET_PUNCT = "。！？!?，,、；;：:."
+_TARGET_FIRST_LANGS = ("ja", "ko")
+
+
+def translation_first_enabled() -> bool:
+    """C 方案：日/韩 → 中文时，以译文宽度/标点为切分基准，原文允许超宽。"""
+    try:
+        if load_key("transcription_only"):
+            return False
+        if not bool(load_key_or("subtitle.translation_first_split", True)):
+            return False
+        source = normalize_language(get_source_language())
+        target = normalize_language(load_key("target_language"))
+        return source in _TARGET_FIRST_LANGS and target == "zh"
+    except Exception:
+        return False
+
+
+def row_needs_split(src: str, tr: str, limits, translation_first: bool) -> bool:
+    if translation_first:
+        # 译文优先：只看译文宽度；原文超宽由映射后的长原文行承担。
+        return calc_len(tr) > limits.tr_limit
+    return row_overflows(src, tr, limits)
+
+
+def _target_cut(text: str, limit: float) -> Optional[int]:
+    total = calc_len(text)
+    half = total / 2.0
+    candidates = [i + 1 for i, ch in enumerate(text) if ch in _TARGET_PUNCT]
+    candidates += [i for i in range(1, len(text)) if text[i - 1].isspace() or text[i].isspace()]
+    if not candidates:
+        candidates = list(range(1, len(text)))
+    best = None
+    best_score = None
+    for pos in candidates:
+        left, right = text[:pos].strip(), text[pos:].strip()
+        if not left or not right:
+            continue
+        left_w, right_w = calc_len(left), calc_len(right)
+        fits = left_w <= limit and right_w <= limit
+        score = abs(left_w - half) + (0 if fits else 1000)
+        if best_score is None or score < best_score:
+            best, best_score = pos, score
+    return best
+
+
+def split_translation_first_pair(src: str, tr: str, limits, num_parts: int = 2):
+    """按译文标点把一行切成 num_parts 段，再把原文按累计译文宽度比例映射过去。"""
+    tr, src = str(tr), str(src)
+    if num_parts <= 1:
+        return None
+    total = max(calc_len(tr), 1.0)
+    positions = [i + 1 for i, ch in enumerate(tr) if ch in _TARGET_PUNCT]
+    positions += [i for i in range(1, len(tr)) if tr[i - 1].isspace() or tr[i].isspace()]
+    if not positions:
+        positions = list(range(1, len(tr)))
+    cuts = []
+    for k in range(1, num_parts):
+        ideal = total * k / num_parts
+        best, best_score = None, None
+        for pos in positions:
+            if pos in cuts or pos <= 0 or pos >= len(tr):
+                continue
+            left = tr[:pos].strip()
+            right = tr[pos:].strip()
+            if not left or not right:
+                continue
+            score = abs(calc_len(left) - ideal)
+            if best_score is None or score < best_score:
+                best, best_score = pos, score
+        if best is None:
+            return None
+        cuts.append(best)
+    cuts = sorted(set(cuts))
+    if len(cuts) != num_parts - 1:
+        return None
+    bounds = [0] + cuts + [len(tr)]
+    target_parts = [tr[bounds[i]:bounds[i + 1]].strip() for i in range(num_parts)]
+    if not all(target_parts):
+        return None
+    if any(calc_len(part) > limits.tr_limit * 1.2 for part in target_parts):
+        return None
+    widths = [calc_len(part) for part in target_parts]
+    source_parts, previous, used = [], 0, 0.0
+    for i, width in enumerate(widths):
+        used += width
+        if i == len(widths) - 1:
+            cut = len(src)
+        else:
+            cut = int(round(len(src) * used / total))
+            cut = max(previous + 1, min(len(src) - (len(widths) - i - 1), cut))
+        source_parts.append(src[previous:cut].strip())
+        previous = cut
+    if not all(source_parts):
+        return None
+    return source_parts, target_parts
+
 def split_align_subs(src_lines: List[str], tr_lines: List[str],
-                     limits: Optional[subtitle_limits.SubtitleLimits] = None
+                     limits: Optional[subtitle_limits.SubtitleLimits] = None,
+                     translation_first: bool = False
                      ) -> Tuple[List[str], List[str], List[str]]:
     # 长度限制统一由 core/subtitle_limits 解析：打开"按语言自动档位"时两侧各用自己语言的
     # 上限（显示宽度）；关闭时退回旧行为（单一 max_length，源文按字符数）。
@@ -220,7 +318,7 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
             src = src.replace("\n", " ")
             tr = tr.replace("\n", " ")
             src_lines[i], tr_lines[i] = src, tr
-        if row_overflows(src, tr, limits):
+        if row_needs_split(src, tr, limits, translation_first):
             to_split.append(i)
             table = Table(title=f"📏 Line {i} needs to be split")
             table.add_column("Type", style="cyan")
@@ -234,7 +332,12 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
         # 没有这个钩子的话，"步骤 5 期间点停止"没有任何反应。
         eu.check_cancel()
         try:
-            if not use_llm:
+            target_pair = (split_translation_first_pair(src_lines[i], tr_lines[i], limits)
+                           if translation_first else None)
+            if target_pair:
+                src_parts, tr_parts = target_pair
+                tr_remerged = tr_lines[i]
+            elif not use_llm:
                 # 纯本地切分：源文按**句法边界**切成 need 段（标点优先、无标点时退到
                 # 日语接续/助词边界，窗口 ±boundary_window 内挑最接近理想宽度的那个），
                 # 译文同步等分（保持行数一致以便对齐）。零 LLM 调用。
@@ -346,7 +449,7 @@ def merge_short_cues_in_place(sources, translations, timestamps, limits):
 
 # 译文里这些开头通常是被切断的后半截（量词/趋向补语/助词），不该单独成句
 _CONTINUATION_STARTS = (
-    "件", "们", "者", "性", "化", "进去", "出来", "起来", "下去", "下来",
+    "件", "们", "者", "性", "化", "那样", "不同", "正合适", "进去", "出来", "起来", "下去", "下来",
     "上来", "的话",
 )
 _SENTENCE_ENDS = ("。", "！", "？", "!", "?", "…", ".")
@@ -392,6 +495,25 @@ def merge_translation_fragments(sources, translations):
         merged_tr.append(tr)
     return merged_src, merged_tr
 
+def merge_target_cues_in_place(sources, translations, limits):
+    """切分后再按译文并回“短到明显是半句”的相邻条（总宽仍在容差内才并）。"""
+    out_s, out_t = [], []
+    for src, tr in zip(sources, translations):
+        if out_t:
+            prev, cur = str(out_t[-1]).rstrip(), str(tr or "")
+            combined = _join_fragment(str(out_t[-1]), cur)
+            if (prev and not prev.endswith(_SENTENCE_ENDS)
+                    and not str(out_s[-1]).rstrip().endswith(_SENTENCE_ENDS)
+                    and (prev.endswith(_CLAUSE_ENDS)
+                         or cur.lstrip().startswith(_CONTINUATION_STARTS))
+                    and calc_len(combined) <= limits.tr_limit * 1.15):
+                out_s[-1] = _join_fragment(str(out_s[-1]), str(src or ""))
+                out_t[-1] = combined
+                continue
+        out_s.append(str(src or ""))
+        out_t.append(str(tr or ""))
+    return out_s, out_t
+
 def split_for_sub_main():
     console.print("[bold green]🚀 Start splitting subtitles...[/bold green]")
 
@@ -400,6 +522,9 @@ def split_for_sub_main():
     trans = df['Translation'].tolist()
 
     limits = resolve_limits()
+    translation_first = translation_first_enabled()
+    if translation_first:
+        console.print("[cyan]🌐 译文优先切分：日/韩→中文时只按译文宽度切，原文允许超宽[/cyan]")
     if (not load_key("transcription_only")
             and bool(load_key_or("subtitle.merge_translation_fragments", True))):
         before = len(src)
@@ -412,10 +537,12 @@ def split_for_sub_main():
     MAX_SPLIT_ATTEMPTS = 5
     for attempt in range(MAX_SPLIT_ATTEMPTS):  # 固定的 3 轮：每轮只把超长行再切一次
         console.print(Panel(f"🔄 Split attempt {attempt + 1}/{MAX_SPLIT_ATTEMPTS}", expand=False))
-        split_src, split_trans, remerged = split_align_subs(src.copy(), trans, limits)
+        split_src, split_trans, remerged = split_align_subs(
+            src.copy(), trans, limits, translation_first=translation_first)
         
         # 检查是否所有字幕都符合长度要求（源/译两侧各按自己语言的上限）
-        if all(not row_overflows(s, t, limits) for s, t in zip(split_src, split_trans)):
+        if all(not row_needs_split(s, t, limits, translation_first)
+               for s, t in zip(split_src, split_trans)):
             break
         
         # 更新源数据继续下一轮分割
@@ -429,8 +556,9 @@ def split_for_sub_main():
             f"源文/译文行数不一致（{len(split_src)} vs {len(split_trans)}），"
             f"拒绝写出，以免字幕整体错位")
 
+    split_src, split_trans = merge_target_cues_in_place(split_src, split_trans, limits)
     over = [(i, round(calc_len(t), 1)) for i, (s, t) in enumerate(zip(split_src, split_trans))
-            if row_overflows(s, t, limits)]
+            if row_needs_split(s, t, limits, translation_first)]
     if over:
         console.print(f"[yellow]⚠️ 切分后仍有 {len(over)} 条超长（未继续切）：{over[:8]}…[/yellow]")
 

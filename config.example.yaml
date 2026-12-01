@@ -122,6 +122,8 @@ subtitle:
   # 输出后把「翻译-原文」双语字幕复制回视频所在目录（视频同名 .srt，播放器可直接加载）
   # 按译文合并被源文断词切碎的相邻行（翻译模式有效；仅转录不启用）
   merge_translation_fragments: true
+  # C 方案：日/韩→中文时只按译文宽度/标点切，原文允许超宽（原文只做时间映射）
+  translation_first_split: true
   copy_to_source_dir: false
   # 复制哪份：trans_src = 译文在上（推荐）；src_trans = 原文在上
   copy_to_source_which: 'trans_src'
