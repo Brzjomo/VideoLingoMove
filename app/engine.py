@@ -161,6 +161,8 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     return steps
 
 
+RESULT_DETAILS_DIR = "details"
+
 ARTIFACT_PATTERNS = (
     "*.srt", "*.ass", "*.mp4", "run.log",
     "log/*.json", "log/*.xlsx", "log/*.txt",
@@ -182,14 +184,21 @@ def archive_results(source: Path, result: TaskResult, workspace: str = "output",
     target = results_root() / base
     if target.exists():
         target = results_root() / f"{base}_{time.strftime('%Y%m%d_%H%M%S')}"
-    target.mkdir(parents=True, exist_ok=True)
+    details = target / RESULT_DETAILS_DIR
+    details.mkdir(parents=True, exist_ok=True)
 
     for pattern in ARTIFACT_PATTERNS:
         for item in work.glob(pattern):
             if item.is_file():
-                shutil.copy2(item, target / item.name)
+                shutil.copy2(item, details / item.name)
+
+    # 顶部只放一个“翻译在上、原文在下”的双语字幕，文件名跟视频同名，方便播放器自动挂载
+    bilingual = details / "trans_src.srt"
+    if bilingual.is_file():
+        shutil.copy2(bilingual, target / f"{sanitize_name(Path(source).stem)}.srt")
+
     result.result_dir = str(target)
-    metadata = target / "task.json"
+    metadata = details / "task.json"
     metadata.write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     return target
 

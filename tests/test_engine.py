@@ -70,6 +70,7 @@ class TestArchive(unittest.TestCase):
         (self.workspace / "log").mkdir(parents=True)
         (self.workspace / "src.srt").write_text("1", encoding="utf-8")
         (self.workspace / "trans.srt").write_text("2", encoding="utf-8")
+        (self.workspace / "trans_src.srt").write_text("双语", encoding="utf-8")
         (self.workspace / "output_sub.mp4").write_bytes(b"mp4")
         (self.workspace / "log" / "cost_ledger.json").write_text("{}", encoding="utf-8")
         (self.workspace / "cost.txt").write_text("cost", encoding="utf-8")
@@ -88,7 +89,9 @@ class TestArchive(unittest.TestCase):
         result = engine.TaskResult(source=str(source), ok=True, seconds=12.3, amount=0.42,
                                    video="视频 一.mp4")
         target = engine.archive_results(source, result, workspace=str(self.workspace))
-        names = sorted(item.name for item in target.iterdir())
+        details = target / engine.RESULT_DETAILS_DIR
+        self.assertTrue(details.is_dir())
+        names = sorted(item.name for item in details.iterdir())
         self.assertIn("src.srt", names)
         self.assertIn("trans.srt", names)
         self.assertIn("output_sub.mp4", names)
@@ -96,7 +99,9 @@ class TestArchive(unittest.TestCase):
         self.assertIn("cost.txt", names)
         self.assertIn("task.json", names)
         self.assertNotIn("raw.mp3", names)  # 音频中间产物不入结果目录
-        metadata = json.loads((target / "task.json").read_text(encoding="utf-8"))
+        self.assertTrue((target / "视频 一.srt").is_file(), "顶层应为视频同名双语字幕")
+        self.assertEqual((target / "视频 一.srt").read_text(encoding="utf-8"), "双语")
+        metadata = json.loads((details / "task.json").read_text(encoding="utf-8"))
         self.assertTrue(metadata["ok"])
         self.assertEqual(metadata["amount"], 0.42)
         self.assertEqual(metadata["result_dir"], str(target))
@@ -108,10 +113,10 @@ class TestArchive(unittest.TestCase):
         result = engine.TaskResult(source=str(source), ok=False, error="boom", error_step="翻译")
         target = engine.archive_results(source, result, workspace=str(self.workspace), failed=True)
         self.assertTrue(target.name.endswith("_failed"))
-        metadata = json.loads((target / "task.json").read_text(encoding="utf-8"))
+        metadata = json.loads((target / engine.RESULT_DETAILS_DIR / "task.json").read_text(encoding="utf-8"))
         self.assertEqual(metadata["error"], "boom")
         self.assertEqual(metadata["error_step"], "翻译")
-        self.assertTrue((target / "run.log").is_file())
+        self.assertTrue((target / engine.RESULT_DETAILS_DIR / "run.log").is_file())
     def test_archive_avoids_name_collision(self):
         source = self.root / "tutorial.mp4"
         source.write_bytes(b"v")

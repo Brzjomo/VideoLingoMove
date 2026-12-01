@@ -61,18 +61,22 @@ python installer.py --force            # 修复/重装依赖
 
 ## 🎬 输出结构
 
-每个视频成功后归档到 `results/<视频名>/`：
+每个视频归档到 `results/<视频名>/`，顶层只放**一个和视频同名的双语字幕**，其余文件都在 `details/`：
 
 ```
-src.srt / trans.srt          原文 / 译文字幕
-src_trans.srt / trans_src.srt 双语字幕
-output_sub.mp4               压制后的成片（开启压制时）
-translation_results*.xlsx    逐句对照表
-cost_ledger.json             逐次调用的 token 台账
-cost_report.txt              人读费用报表
-task.json                    源文件、状态、耗时、费用、错误信息
-run.log                      本次运行的完整日志（失败时尤其有用）
+<视频名>.srt                  双语字幕（译文在上、原文在下），可直接拖给播放器
+details/
+  src.srt / trans.srt         原文 / 译文字幕
+  src_trans.srt / trans_src.srt 双语字幕（原始顺序各一份）
+  output_sub.mp4              压制后的成片（开启压制时）
+  translation_results*.xlsx   逐句对照表
+  cost_ledger.json            逐次调用的 token 台账
+  cost_report.txt             人读费用报表
+  task.json                   源文件、状态、耗时、费用、错误信息
+  run.log                     本次运行的完整日志（失败时尤其有用）
 ```
+
+失败任务同样按这个结构归档到 `results/<视频名>_failed/`。
 
 处理过程中的工作目录是 `output/`（下一个视频会清空），结果目录不会被动。
 

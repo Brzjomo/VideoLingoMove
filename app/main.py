@@ -406,9 +406,9 @@ class MainWindow(QMainWindow):
         open_dir = QAction("打开结果文件夹", self)
         open_dir.triggered.connect(lambda: self.open_row_result(row))
         open_video = QAction("打开成片", self)
-        open_video.triggered.connect(lambda: self.open_row_file(row, "output_sub.mp4"))
+        open_video.triggered.connect(lambda: self.open_row_file(row, "video"))
         open_srt = QAction("打开字幕", self)
-        open_srt.triggered.connect(lambda: self.open_row_file(row, "trans.srt"))
+        open_srt.triggered.connect(lambda: self.open_row_file(row, "srt"))
         remove = QAction("删除", self)
         remove.triggered.connect(self.remove_selected)
         retry = QAction("重试", self)
@@ -430,15 +430,32 @@ class MainWindow(QMainWindow):
             return
         self._open_path(Path(item.path).parent)
 
-    def open_row_file(self, row, filename: str) -> None:
+    def open_row_file(self, row, kind: str) -> None:
         if row < 0 or row >= len(self.items):
             return
         item = self.items[row]
-        candidate = Path(item.result_dir) / filename if item.result_dir else None
+        base = Path(item.result_dir) if item.result_dir else None
+        candidate = None
+        if base and base.is_dir():
+            if kind == "video":
+                for path in (base / "details" / "output_sub.mp4", base / "output_sub.mp4"):
+                    if path.is_file():
+                        candidate = path
+                        break
+            else:
+                # 新归档顶层只有“视频同名”的双语字幕；旧归档退回 trans_src.srt
+                top = sorted(p for p in base.glob("*.srt")
+                             if p.name not in ("src.srt", "trans.srt", "src_trans.srt"))
+                if top:
+                    candidate = top[0]
+                elif (base / "trans_src.srt").is_file():
+                    candidate = base / "trans_src.srt"
+                else:
+                    candidate = base / "details" / "trans_src.srt"
         if candidate and candidate.is_file():
             self._open_path(candidate)
         else:
-            self.statusBar().showMessage(f"还没有 {filename}（任务未完成或未归档）")
+            self.statusBar().showMessage(f"还没有{'成片' if kind == 'video' else '字幕'}（任务未完成或未归档）")
 
     def _open_path(self, path: Path) -> None:
         try:
