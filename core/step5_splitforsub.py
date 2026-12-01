@@ -243,42 +243,65 @@ def _target_cut(text: str, limit: float) -> Optional[int]:
     return best
 
 
+_SENTENCE_END_CHARS = "。！？!?"
+_CLOSING_CHARS = "”’」』）)]】"
+
+
+def _sentence_units(text: str):
+    """按句末标点切句，并把紧跟的右引号/右括号归到上一句。"""
+    units, buf = [], ""
+    for ch in text:
+        buf += ch
+        if ch in _SENTENCE_END_CHARS:
+            units.append(buf)
+            buf = ""
+    if buf:
+        units.append(buf)
+    for i in range(1, len(units)):
+        while units[i] and units[i][0] in _CLOSING_CHARS:
+            units[i - 1] += units[i][0]
+            units[i] = units[i][1:]
+    return [unit.strip() for unit in units if unit.strip()]
+
+
+def _split_long_target_unit(unit: str, limit: float):
+    """单句本身超宽：先按逗号/分号，仍超宽再按字符硬切。"""
+    parts = []
+    remaining = unit
+    while calc_len(remaining) > limit:
+        cut = _target_cut(remaining, limit)
+        if not cut:
+            cut = max(1, len(remaining) // 2)
+        parts.append(remaining[:cut].strip())
+        remaining = remaining[cut:].strip()
+    if remaining:
+        parts.append(remaining)
+    return [part for part in parts if part]
+
+
 def split_translation_first_pair(src: str, tr: str, limits, num_parts: int = 2):
-    """按译文标点把一行切成 num_parts 段，再把原文按累计译文宽度比例映射过去。"""
+    """先按译文句子/宽度切，再把原文按累计译文宽度比例映射；原文不反过来压缩译文。"""
     tr, src = str(tr), str(src)
-    if num_parts <= 1:
+    limit = limits.tr_limit
+    units = _sentence_units(tr)
+    target_parts, current = [], ""
+    for unit in units:
+        if calc_len(unit) > limit:
+            if current:
+                target_parts.append(current)
+                current = ""
+            target_parts.extend(_split_long_target_unit(unit, limit))
+        elif not current or calc_len(current + unit) <= limit:
+            current += unit
+        else:
+            target_parts.append(current)
+            current = unit
+    if current:
+        target_parts.append(current)
+    target_parts = [part for part in target_parts if part.strip()]
+    if len(target_parts) <= 1:
         return None
     total = max(calc_len(tr), 1.0)
-    positions = [i + 1 for i, ch in enumerate(tr) if ch in _TARGET_PUNCT]
-    positions += [i for i in range(1, len(tr)) if tr[i - 1].isspace() or tr[i].isspace()]
-    if not positions:
-        positions = list(range(1, len(tr)))
-    cuts = []
-    for k in range(1, num_parts):
-        ideal = total * k / num_parts
-        best, best_score = None, None
-        for pos in positions:
-            if pos in cuts or pos <= 0 or pos >= len(tr):
-                continue
-            left = tr[:pos].strip()
-            right = tr[pos:].strip()
-            if not left or not right:
-                continue
-            score = abs(calc_len(left) - ideal)
-            if best_score is None or score < best_score:
-                best, best_score = pos, score
-        if best is None:
-            return None
-        cuts.append(best)
-    cuts = sorted(set(cuts))
-    if len(cuts) != num_parts - 1:
-        return None
-    bounds = [0] + cuts + [len(tr)]
-    target_parts = [tr[bounds[i]:bounds[i + 1]].strip() for i in range(num_parts)]
-    if not all(target_parts):
-        return None
-    if any(calc_len(part) > limits.tr_limit * 1.2 for part in target_parts):
-        return None
     widths = [calc_len(part) for part in target_parts]
     source_parts, previous, used = [], 0, 0.0
     for i, width in enumerate(widths):
@@ -293,7 +316,6 @@ def split_translation_first_pair(src: str, tr: str, limits, num_parts: int = 2):
     if not all(source_parts):
         return None
     return source_parts, target_parts
-
 def split_align_subs(src_lines: List[str], tr_lines: List[str],
                      limits: Optional[subtitle_limits.SubtitleLimits] = None,
                      translation_first: bool = False

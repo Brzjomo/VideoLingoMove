@@ -16,7 +16,7 @@ from core.step5_splitforsub import (  # noqa: E402
 
 class TestTranslationFirst(unittest.TestCase):
     def setUp(self):
-        self.limits = types.SimpleNamespace(tr_limit=34.0, src_limit=34.0, src_unit="width")
+        self.limits = types.SimpleNamespace(tr_limit=15.0, src_limit=34.0, src_unit="width")
 
     def test_target_parts_follow_punctuation_and_source_is_complete(self):
         src = "これは最初の文です。これは二番目の文です。これは三番目の文です。"
