@@ -1,7 +1,7 @@
 import os, sys
 import glob
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from core.step1_ytdlp import find_media_file
+from core.step1_input import find_media_file
 import shutil
 
 def cleanup(history_dir="history"):
@@ -81,7 +81,7 @@ def sanitize_filename(filename):
 
 if __name__ == "__main__":
     # Windows 控制台默认是 GBK，本模块会打印 emoji 与中文，直接运行会抛
-    # UnicodeEncodeError（实测 `python -m core.step2_whisperX` 会崩）。
+    # UnicodeEncodeError（实测 `python -m core.step2_asr` 会崩）。
     # rich 的终端编码是首次打印时才决定的，因此在入口处补一次即可修复。
     try:
         import easy_util as _eu

@@ -1,15 +1,15 @@
-"""带暂停/继续/停止的后台任务执行器（Streamlit 侧）。
+"""带暂停/继续/停止的后台任务执行器（原生窗口与无头编排共用）。
 
 移植自上游 5f0ba8c 的 core/st_utils/task_runner.py，按 dev 的结构放在
-st_components/ 下（dev 没有 core/st_utils 包）。
+core/ 下，`st_components/task_runner.py` 只是兼容垫片。
 
 用法：
     runner = TaskRunner.get(st.session_state)
-    runner.start([("转录", step2_whisperX.transcribe), ...])
+    runner.start([("转录", step2_asr.transcribe), ...])
     runner.pause() / runner.resume() / runner.stop()
     runner.state  # idle | running | paused | stopped | completed | error
 
-为什么需要它：dev 原先是在 Streamlit 脚本线程里同步跑整条流程，唯一的
+为什么需要它：早期是在界面线程里同步跑整条流程，唯一的
 "中止"手段是杀掉服务进程。长视频的 Whisper 识别与多轮翻译动辄十几分钟，
 这对用户是不可接受的。
 """
@@ -139,6 +139,14 @@ class TaskRunner:
             self._pause_event.set()  # 若正暂停，先解除阻塞让线程能退出
             self.paused_for_review = False
             self.state = "stopped"
+
+    def wait(self, timeout=None) -> bool:
+        """等待执行线程结束（True=已退出）。供无头编排/测试使用。"""
+        thread = getattr(self, "_thread", None)
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
 
     def reset(self):
         """回到 idle（仅在非运行状态下允许）。"""

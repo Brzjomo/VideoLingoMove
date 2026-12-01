@@ -76,7 +76,7 @@ def prepare_workspace(source: Path, workspace: str = "output") -> Tuple[Path, st
         runtime_libraries.setup()
     except Exception:
         pass
-    from core.step1_ytdlp import sanitize_filename, write_input_manifest
+    from core.step1_input import sanitize_filename, write_input_manifest
 
     source = Path(source)
     work = Path(workspace)
@@ -104,7 +104,7 @@ def _burn_enabled() -> bool:
 
 def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     """按当前 config 拼步骤；函数在调用时才 import（避免 GUI 启动即加载 torch）。"""
-    import core.step2_whisperX as step2
+    import core.step2_asr as step2
     import core.step3_1_spacy_split as step3_1
     import core.step3_2_splitbymeaning as step3_2
     import core.step4_1_summarize as step4_1
@@ -221,8 +221,7 @@ def run_task(
                 progress(fraction, runner.current_label or "准备中")
                 last = fraction
             time.sleep(0.2)
-        if runner._thread is not None:
-            runner._thread.join(timeout=5)
+        runner.wait(timeout=5)
 
         if runner.state == "completed":
             result.ok = True

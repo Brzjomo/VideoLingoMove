@@ -32,7 +32,7 @@
 * `HF_ENDPOINT` 只在 **huggingface_hub import 时**读一次
   （`huggingface_hub/constants.py`：`ENDPOINT = os.getenv("HF_ENDPOINT", …)`，实测
   0.36.2）。所以**运行期**改 `os.environ['HF_ENDPOINT']` 是无效的 ——
-  `core/step2_whisperX.py::check_hf_mirror()` 正是运行期赋值（镜像选择因此不生效，
+  `core/step2_asr.py::check_hf_mirror()` 正是运行期赋值（镜像选择因此不生效，
   详见 devdocs）。要在启动前设（`OneKeyStart.bat` / shell 里 `set HF_ENDPOINT=…`）
   才有效；本模块则改用 `snapshot_download(endpoint=…)` 逐次显式传，绕开这个坑。
 * **别迷信镜像**：0.36.2 + 本机代理下实测 `https://hf-mirror.com` 走 hub 下载会稳定
@@ -42,7 +42,7 @@
 
 为什么单独成模块
 ----------------
-`core/step2_whisperX.py` 顶层就 import whisperx（拖 torch/CUDA），而这里的逻辑
+`core/step2_asr.py` 顶层就 import whisperx（拖 torch/CUDA），而这里的逻辑
 （挑目录、挑端点、怎么提示）是纯逻辑且**可注入**，单独放着才能被
 `tests/test_align_model_fallback.py` 廉价覆盖（不联网、不 import torch）。
 """
@@ -146,7 +146,7 @@ def local_align_model_ready(path):
 
     要求 config.json / preprocessor_config.json 都在、且有一个非空权重文件 ——
     只判断目录存在会让"下到一半"的目录通过检查，之后 transformers 报的还是那句
-    难以定位的 "Can't load feature extractor"（同 `step2_whisperX` 里
+    难以定位的 "Can't load feature extractor"（同 `step2_asr` 里
     `_complete_model_directory` 的思路）。
     """
     path = Path(path)
@@ -269,7 +269,7 @@ def _import_whisperx():
 def load_align_model(language_code, device, model_dir, log=None, whisperx_module=None):
     """加载对齐模型：本地目录 → 缓存/多端点下载 → 明确的报错。
 
-    这是 `core/step2_whisperX.py` 应该调用的入口（替代直接调
+    这是 `core/step2_asr.py` 应该调用的入口（替代直接调
     `whisperx.load_align_model`）：上游遇到网络问题只会抛那句误导性的
     "could not be found in huggingface"，而且只试一个端点。
     """

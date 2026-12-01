@@ -1,7 +1,7 @@
 import os, subprocess, time, sys, shutil
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.config_utils import load_key
-from core.step1_ytdlp import find_media_file, is_audio_placeholder
+from core.step1_input import find_media_file, is_audio_placeholder
 from rich import print as rprint
 import platform
 
@@ -71,7 +71,7 @@ def merge_subtitles_to_video():
 
     # resolution 为 0x0 等价于侧边栏的「烧录字幕（压进成片）」开关处于关闭状态：
     # 只出字幕、不做压制，静默跳过（不打印提示）。侧边栏那个 toggle 就是通过
-    # 把 resolution 写成 '0x0' / 具体值来表达开关的，见 st_components/sidebar_setting.py。
+    # 由 output.burn_subtitles 或 resolution（0x0 表示不压制）表达开关。
     if RESOLUTION == '0x0':
         if is_audio_placeholder(video_file):
             # 兼容旧产物：早期"上传音频"会把它包成 black_screen.mp4
@@ -141,7 +141,7 @@ def merge_subtitles_to_video():
 
 if __name__ == "__main__":
     # Windows 控制台默认是 GBK，本模块会打印 emoji 与中文，直接运行会抛
-    # UnicodeEncodeError（实测 `python -m core.step2_whisperX` 会崩）。
+    # UnicodeEncodeError（实测 `python -m core.step2_asr` 会崩）。
     # rich 的终端编码是首次打印时才决定的，因此在入口处补一次即可修复。
     try:
         import easy_util as _eu

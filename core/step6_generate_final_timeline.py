@@ -353,20 +353,22 @@ def align_timestamp_main():
     console.print(Panel("[bold green]🎉📝 Subtitles generation completed! Please check in the `output` folder 👀[/bold green]"))
 
     record_summary_info()
-    # 有真实台账时用台账金额（比旧的按字数估算准）；否则退回旧估算
+    # 只认真实台账（token 与金额同源），不再维护第二套按字数估算
+    tokens_in = tokens_out = 0
+    cost_text = "0.0000 CNY"
     try:
         from core import pricing
 
         _ledger = pricing.active_ledger(create=False)
         if _ledger is not None and _ledger.entries:
-            cost_text = f"{_ledger.amount:.4f} {_ledger.currency}"
-        else:
-            cost_text = eu.get_formated_estimated_cost()
+            _tokens = _ledger.summary()["tokens"]
+            tokens_in = _tokens["input_cache_hit"] + _tokens["input_cache_miss"]
+            tokens_out = _tokens["output"]
+            cost_text = f"{_ledger.amount:.4f} {_ledger.pricing.get('currency', 'CNY')}"
     except Exception:
-        cost_text = eu.get_formated_estimated_cost()
-    console.print(Panel("[bold green]处理完成，耗时：{}\n消耗prompt tokens: {}\n消耗completion tokens: {}\n共消耗tokens: {}\n预计花费: {}[/bold green]"
-                        .format(eu.convert_seconds(eu.time_duration), eu.prompt_tokens, eu.completion_tokens,
-                                eu.get_total_tokens(), cost_text)))
+        pass
+    console.print(Panel("[bold green]处理完成，耗时：{}\n输入 tokens: {}\n输出 tokens: {}\n总费用: {}[/bold green]"
+                        .format(eu.convert_seconds(eu.time_duration), tokens_in, tokens_out, cost_text)))
     eu.record_messages()
     # 价格台账的人读报表（按阶段、缓存命中率、峰/谷）；本地 ASR 等耗时为 0 元
     try:
@@ -391,7 +393,6 @@ def record_summary_info():
         else:
             eu.time_duration = eu.end_time - eu.start_time
         eu.total_time_duration += eu.time_duration
-        eu.estimated_total_cost += eu.get_estimated_cost()
 
 def read_time_duration():
     return eu.convert_seconds(eu.time_duration)
@@ -413,7 +414,7 @@ def send_notification(title, message):
 
 if __name__ == '__main__':
     # Windows 控制台默认是 GBK，本模块会打印 emoji 与中文，直接运行会抛
-    # UnicodeEncodeError（实测 `python -m core.step2_whisperX` 会崩）。
+    # UnicodeEncodeError（实测 `python -m core.step2_asr` 会崩）。
     # rich 的终端编码是首次打印时才决定的，因此在入口处补一次即可修复。
     try:
         import easy_util as _eu

@@ -205,7 +205,7 @@ class Target:
 
 
 # ---------------------------------------------------------------- 模型归属判定
-# 旧版项目**从不设置 HF_HOME / TORCH_HOME**（已核对 da3a432 的 core/step2_whisperX.py，
+# 旧版项目**从不设置 HF_HOME / TORCH_HOME**（已核对 da3a432 的 core/step2_asr.py，
 # 只有 `os.environ['HF_ENDPOINT']`），所以除 Whisper 主模型外的模型都落在
 # HuggingFace / torch 的**默认缓存**里，也就是 C 盘的 `%USERPROFILE%\.cache`：
 #   * Whisper 识别模型 → 项目内 `_model_cache/`（load_model(download_root=MODEL_DIR)）
@@ -215,7 +215,7 @@ class Target:
 # 默认缓存是**全机共用**的，别的项目（本机的 aisummary 等）也会往里放东西。
 # 所以不能整目录删，要按模型名把"确定属于 VideoLingo"的挑出来。
 OWN_MODEL_PATTERNS = (
-    # 中文默认识别模型（core/step2_whisperX.py: load_whisper_model_name）
+    # 中文默认识别模型（core/step2_asr.py: load_whisper_model_name）
     "belle-whisper",
     # whisper 全系列（large-v3 / medium / base / tiny / large-v2 …），
     # 但要排除别的项目的 distil-whisper

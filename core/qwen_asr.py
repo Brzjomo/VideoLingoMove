@@ -273,7 +273,7 @@ def iso_language(name):
 def load_audio_segment(path, start, end):
     """Decode [start, end) to 16 kHz mono float32 with the FFmpeg CLI.
 
-    librosa.load deadlocks inside Streamlit's ScriptRunner thread (see whisperX_local).
+    librosa.load 在某些 GUI 主线程里会死锁（见 whisperX_local）。
     """
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path),
            "-t", str(end - start), "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1"]

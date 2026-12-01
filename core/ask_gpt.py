@@ -102,15 +102,6 @@ def check_ask_gpt_history(prompt, model, log_title, allow_cache=True):
     return None
 
 
-def increase_prompt_tokens(value):
-    with eu.lock:
-        eu.prompt_tokens += value
-
-
-def increase_completion_tokens(value):
-    with eu.lock:
-        eu.completion_tokens += value
-
 
 def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use_cache=True,
             bypass_cache=False, extra_body=None):
@@ -192,13 +183,6 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
                 time.sleep(delay)
                 continue
             raise Exception(f"Still failed after {max_retries} attempts: {e}") from e
-
-        # token 只在真正拿到响应时统计一次（重试不再重复累加）
-        try:
-            increase_prompt_tokens(int(response.usage.prompt_tokens))
-            increase_completion_tokens(int(response.usage.completion_tokens))
-        except Exception:
-            pass
 
         # 真实 usage 记进计价台账（含缓存命中/未命中）；失败不影响翻译
         try:

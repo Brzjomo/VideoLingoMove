@@ -93,8 +93,9 @@ def mute_windows_asyncio_reset_noise():
     ConnectionResetError。这个回调是 loop 自己 `call_soon` 排的，异常没人接，于是走
     asyncio 的 `default_exception_handler` → `logging.getLogger('asyncio')` 打 ERROR。
 
-    为什么控制台里既没有时间戳、也没有 "ERROR asyncio:" 前缀：Streamlit 只配置自己的
-    logger（`streamlit/logger.py` 只把 `streamlit*` / uvicorn 那几个设成 propagate=False），
+
+
+    上游框架的 logger 只把少数前缀设成 propagate=False，
     `asyncio` logger 没有 handler 且 propagate=True，root 也没有 handler —— 最后落到
     `logging.lastResort`，只打消息本身。
 
@@ -117,23 +118,6 @@ end_time = 0
 time_duration = 0
 total_time_duration = 0
 
-# token记录
-prompt_tokens = 0
-completion_tokens = 0
-total_tokens = 0
-
-# 预估单价（每百万）
-price_input_uncached = 1
-price_input_cached = 0.02
-price_output = 2
-
-# 命中缓存的token比例
-cached_token_rate = 0.3
-
-# 预估花费
-estimated_cost = 0
-estimated_total_cost = 0
-
 # 文件名
 original_name = ""
 
@@ -141,9 +125,6 @@ original_name = ""
 current_progress = 0
 processing = False
 
-# 在文件开头添加新的变量
-total_prompt_tokens = 0
-total_completion_tokens = 0
 
 # 方法
 def convert_seconds(seconds):
@@ -158,27 +139,8 @@ def convert_seconds(seconds):
     else:
         return f"{seconds}秒"
 
-def get_total_tokens():
-    return prompt_tokens + completion_tokens
-
-def get_estimated_cost():
-    cost_input_uncached = prompt_tokens / 1000000 * (1 - cached_token_rate) * price_input_uncached
-    cost_input_cached = prompt_tokens / 1000000 * cached_token_rate * price_input_cached
-    cost_output = completion_tokens / 1000000 * price_output
-    total_cost = cost_input_uncached + cost_input_cached + cost_output
-    return total_cost
-
-def get_total_estimated_cost():
-    return estimated_total_cost
-
-def get_formated_estimated_cost():
-    return "{:.5f}".format(get_estimated_cost()) + "元"
-
-def get_formated_total_estimated_cost():
-    return "{:.5f}".format(get_total_estimated_cost()) + "元"
-
 def record_messages():
-    # 有真实台账时写详细报表（按阶段/缓存命中率/峰谷）；否则退回旧的估算文本
+    """写 output/cost.txt：有真实台账就写明细报表，否则只记录耗时。"""
     try:
         from core import pricing
 
@@ -193,10 +155,7 @@ def record_messages():
         pass
 
     output = "消耗时长: " + convert_seconds(time_duration)
-    output += "\n" + "消耗 prompt tokens: " + str(prompt_tokens)
-    output += "\n" + "消耗 completion tokens: " + str(completion_tokens)
-    output += "\n" + "共消耗tokens: " + str(get_total_tokens())
-    output += "\n" + "预计花费: " + get_formated_estimated_cost()
+    output += "\n" + "本次没有 LLM 调用，未产生费用"
     with open("output/cost.txt", "w", encoding="utf-8") as f:
         f.write(str(output))
 
@@ -219,12 +178,7 @@ def set_processing(status: bool):
 def is_processing():
     return processing
 
-# 添加新的方法
-def add_to_total_tokens():
-    """将当前视频的token添加到总计中"""
-    global total_prompt_tokens, total_completion_tokens
-    total_prompt_tokens += prompt_tokens
-    total_completion_tokens += completion_tokens
+
 
 def add_to_total_time():
     """将当前视频的处理时间添加到总计中。
@@ -334,7 +288,7 @@ def get_safe_filename(filename: str, max_length: int = 100) -> str:
 def check_cancel():
     """协作式取消钩子，供 core 里的长循环调用。
 
-    用惰性导入避免 core 反过来依赖 Streamlit 侧模块；没有活跃任务时
+    用惰性导入避免 core 反过来依赖界面模块；没有活跃任务时
     （直接命令行跑脚本）是空操作。放在 easy_util 而不是新建 core/utils 包，
     是因为 dev 已经有这个跨模块工具模块，且 core/ask_gpt.py 等已在用它。
 

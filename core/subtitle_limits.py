@@ -39,7 +39,7 @@
   * **关闭**：完全保留旧行为——单一 `max_length`，源文按字符数、译文按宽度 × multiplier。
 
 批处理为什么也吃这套：`batch_processor` 是**逐行**把该行的 Source/Target Language 写进
-config 再跑流水线（`batch/utils/batch_processor.py`），所以按"当前语言现算"天然逐行生效。
+config 再跑流水线，所以按"当前语言现算"天然逐行生效。
 """
 
 from __future__ import annotations

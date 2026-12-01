@@ -74,7 +74,7 @@ class TestPackageVersion(unittest.TestCase):
         """
         import ast as _ast
 
-        src = pathlib.Path("core/step2_whisperX.py").read_text(encoding="utf-8")
+        src = pathlib.Path("core/step2_asr.py").read_text(encoding="utf-8")
         for node in _ast.walk(_ast.parse(src)):
             if not isinstance(node, _ast.Call):
                 continue
@@ -86,7 +86,7 @@ class TestPackageVersion(unittest.TestCase):
             self.assertNotIn("getattr(whisperx", segment,
                              "上游 whisperx 没有 __version__ 属性，getattr 一定拿不到")
             return
-        self.fail("core/step2_whisperX.py 里找不到那行 🔧 whisperx 日志")
+        self.fail("core/step2_asr.py 里找不到那行 🔧 whisperx 日志")
 
 
 class TestParseFfmpegVersion(unittest.TestCase):

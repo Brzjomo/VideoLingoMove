@@ -11,7 +11,7 @@ import unittest
 
 
 def make_patch(torch_module):
-    """与 core/step2_whisperX.py 中 _patch_torch_load_weights_only() 同构。"""
+    """与 core/step2_asr.py 中 _patch_torch_load_weights_only() 同构。"""
 
     def _patch():
         original = torch_module.load

@@ -4,7 +4,7 @@
 三处必要调整：
 
 1) 身份里加入 asr_engine 及其相关设置。
-   上游只有 local/elevenlabs 两种运行时，而 dev 是 whisper/volcano；两者的
+   上游只有 local/elevenlabs 两种运行时，而 v4 是 whisper/qwen；两者的
    分段命名完全相同（都是 f"{start}_{end}"），且都从 (0, duration) 起步，
    不区分引擎就会把火山的结果喂给 Whisper 流程、反之亦然。火山那十几个参数
    （标点、ITN、DDC、模型版本……）都会实质改变识别结果，也必须参与身份。

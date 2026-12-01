@@ -185,7 +185,7 @@ def register_nltk_data() -> str | None:
     这里负责让运行期的 nltk 找得到它。
 
     同时设 `NLTK_DATA` 环境变量：nltk 只在首次 import 时读它，而子进程
-    （streamlit）需要自己那份，所以两边都要有。
+    （app/main.py）需要自己那份，所以两边都要有。
     """
     target = _PROJECT_ROOT / "_model_cache" / "nltk_data"
     if not (target / "tokenizers" / "punkt_tab").is_dir():
