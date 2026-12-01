@@ -192,6 +192,18 @@ def split_sentences_mechanically(sentences, max_length):
     return result
 
 
+
+def presplit_overlong(sentences, max_chars, factor=3):
+    """把异常长的“一句”（如无标点 ASR 整段）先按标点预切，避免 LLM 输出爆 tokens。"""
+    limit = max(120, int(max_chars or 70) * factor)
+    result = []
+    for sentence in sentences:
+        if len(sentence) > limit:
+            result.extend(split_by_punctuation(sentence, max(40, int(max_chars or 70))))
+        else:
+            result.append(sentence)
+    return result
+
 def split_sentences_by_meaning():
     """The main function to split sentences by meaning.
 
@@ -222,6 +234,12 @@ def split_sentences_by_meaning():
     # 见 core/subtitle_limits.py。这里打印出来，出问题时第一眼就能看到生效值。
     limits = resolve_limits()
     console.print(f"[cyan]📐 字幕长度档位：[/cyan]{limits.label}")
+    # 韩语等 ASR 可能把整段塞进一个“句子”；直接送 LLM 会输出爆 8K tokens。
+    # 只对异常长的句子先按标点预切，正常句子不受影响。
+    before = len(sentences)
+    sentences = presplit_overlong(sentences, limits.src_char_cap or limits.src_limit or 70)
+    if len(sentences) != before:
+        console.print(f"[cyan]🧩 预切超长句：{before} → {len(sentences)} 句[/cyan]")
     # 🔄 process sentences multiple times to ensure all are split
     for retry_attempt in range(3):
         sentences = parallel_split_sentences(sentences, max_length=limits.max_split_length, max_workers=api_workers(), nlp=nlp, retry_attempt=retry_attempt)

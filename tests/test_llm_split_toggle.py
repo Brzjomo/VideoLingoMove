@@ -42,5 +42,13 @@ class TestMechanicalSplit(unittest.TestCase):
         self.assertTrue(all(len(chunk) <= 70 for chunk in chunks))
         self.assertEqual("".join(chunks), text)
 
+    def test_presplit_overlong_uses_punctuation(self):
+        from core import step3_2_splitbymeaning as s3
+
+        text = ("가나다라마바사. " * 40).strip()
+        chunks = s3.presplit_overlong([text], 70)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 140 for chunk in chunks))
+
 if __name__ == "__main__":
     unittest.main()

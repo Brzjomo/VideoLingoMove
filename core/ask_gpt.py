@@ -197,6 +197,16 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
             pass
 
         raw_content = response.choices[0].message.content
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
+
+        if response_json and (not raw_content or not str(raw_content).strip()):
+            last_error = (f"模型返回空内容（finish_reason={finish_reason}，"
+                          f"可能输出被 max_tokens 截断）")
+            print(f"❎ {last_error}")
+            save_log(model, prompt, raw_content or "", log_title="error", message=last_error)
+            if attempt == max_retries - 1:
+                raise Exception(f"API returned empty content after {max_retries} attempts: {last_error}")
+            continue
 
         if not response_json:
             save_log(model, prompt, raw_content, log_title=log_title)
@@ -217,6 +227,18 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
             continue
 
         # ② 业务校验（与解析分开，错误信息才不会被误写成"解析失败"）
+        if response_json and not isinstance(response_data, dict):
+            last_error = (f"JSON 顶层不是对象（{type(response_data).__name__}，"
+                          f"finish_reason={finish_reason}）")
+            print(f"❎ {last_error}")
+            save_log(model, prompt, raw_content, log_title="error", message=last_error)
+            if attempt == max_retries - 1:
+                raise Exception(
+                    f"API response is not a JSON object after {max_retries} attempts: {last_error}\n"
+                    "See `output/gpt_log/error.json` for the raw response."
+                )
+            continue
+
         if valid_def:
             try:
                 valid_response = valid_def(response_data)
