@@ -38,10 +38,12 @@ except Exception:
 
 from PySide6.QtCore import QDir, QLockFile, QObject, Qt, QThread, QTimer, Signal  # noqa: E402
 
+from core.config_utils import load_key_or  # noqa: E402
+
 from app import __version__  # noqa: E402
 from PySide6.QtGui import QColor, QPainter, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -187,6 +189,16 @@ class MainWindow(QMainWindow):
                        self.btn_stop, self.btn_open, self.btn_models, self.btn_settings):
             buttons.addWidget(button)
         buttons.addStretch(1)
+        buttons.addWidget(QLabel("源语言"))
+        self.source_language = QComboBox()
+        from app.settings import LANGUAGES
+
+        for label, code in LANGUAGES:
+            self.source_language.addItem(label, code)
+        current_language = str(load_key_or("whisper.language", "auto") or "auto")
+        self.source_language.setCurrentIndex(
+            max(0, self.source_language.findData(current_language)))
+        buttons.addWidget(self.source_language)
         layout.addLayout(buttons)
 
         self.table = QTableWidget(0, 5)
@@ -212,6 +224,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.clicked.connect(self.toggle_pause)
         self.btn_stop.clicked.connect(self.stop_queue)
         self.btn_open.clicked.connect(self.open_results)
+        self.source_language.currentIndexChanged.connect(self.on_source_language_changed)
         self.btn_models.clicked.connect(self.open_models)
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_pause.setEnabled(False)
@@ -334,6 +347,15 @@ class MainWindow(QMainWindow):
             import subprocess
 
             subprocess.Popen(["xdg-open", str(directory)])
+
+    def on_source_language_changed(self, index: int) -> None:
+        code = self.source_language.itemData(index)
+        if not code:
+            return
+        from core.config_utils import update_key
+
+        update_key("whisper.language", code, add_missing=True)
+        self.append_log(f"源语言已设为：{self.source_language.itemText(index)}（{code}）")
 
     def open_models(self) -> None:
         from app.models_dialog import ModelsDialog

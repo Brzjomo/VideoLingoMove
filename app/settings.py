@@ -6,17 +6,23 @@
 
 from __future__ import annotations
 
+import json
+
 import subprocess
 import sys
 from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
+    QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox,
     QVBoxLayout,
 )
 
 from core.config_utils import load_key_or, update_key
+
+LANGUAGES = [("自动检测", "auto"), ("简体中文", "zh"), ("English", "en"), ("日本語", "ja"),
+             ("한국어", "ko"), ("Español", "es"), ("Русский", "ru"), ("Français", "fr"),
+             ("Deutsch", "de"), ("Português", "pt"), ("Italiano", "it")]
 
 
 class SettingsDialog(QDialog):
@@ -77,6 +83,14 @@ class SettingsDialog(QDialog):
         lang_form = QFormLayout(lang_box)
         self.target_language = QLineEdit(str(load_key_or("target_language", "简体中文")))
         lang_form.addRow("目标语言", self.target_language)
+
+        self.source_language = QComboBox()
+        for label, code in LANGUAGES:
+            self.source_language.addItem(label, code)
+        current_source = str(load_key_or("whisper.language", "auto") or "auto")
+        self.source_language.setCurrentIndex(max(0, self.source_language.findData(current_source)))
+        self.source_language.setToolTip("auto 时 Qwen 会先探测语言再决定 ASR 后端")
+        lang_form.addRow("源语言", self.source_language)
         self.source_hint = QLabel("源语言在侧边栏/运行前设置，自动识别时由 ASR 探测")
         self.source_hint.setStyleSheet("color: gray")
         lang_form.addRow("", self.source_hint)
@@ -117,6 +131,50 @@ class SettingsDialog(QDialog):
         api_form.addRow("翻译并发", self.api_workers)
         layout.addWidget(api_box)
 
+        price_box = QGroupBox("价格（元 / 百万 tokens，可自行修改）")
+        price_form = QFormLayout(price_box)
+        from core import pricing as _pricing
+
+        self.price_table = _pricing.load_pricing()
+        self.price_model = QComboBox()
+        for name in self.price_table["models"]:
+            self.price_model.addItem(name, name)
+        price_form.addRow("模型", self.price_model)
+
+        self.price_hit_peak = QDoubleSpinBox(); self.price_hit_off = QDoubleSpinBox()
+        self.price_miss_peak = QDoubleSpinBox(); self.price_miss_off = QDoubleSpinBox()
+        self.price_out_peak = QDoubleSpinBox(); self.price_out_off = QDoubleSpinBox()
+        for box in (self.price_hit_peak, self.price_hit_off, self.price_miss_peak,
+                    self.price_miss_off, self.price_out_peak, self.price_out_off):
+            box.setDecimals(3)
+            box.setRange(0, 10000)
+            box.setSingleStep(0.1)
+        hit_row = QHBoxLayout(); hit_row.addWidget(QLabel("高峰")); hit_row.addWidget(self.price_hit_peak)
+        hit_row.addWidget(QLabel("空闲")); hit_row.addWidget(self.price_hit_off)
+        price_form.addRow("缓存命中", hit_row)
+        miss_row = QHBoxLayout(); miss_row.addWidget(QLabel("高峰")); miss_row.addWidget(self.price_miss_peak)
+        miss_row.addWidget(QLabel("空闲")); miss_row.addWidget(self.price_miss_off)
+        price_form.addRow("缓存未命中", miss_row)
+        out_row = QHBoxLayout(); out_row.addWidget(QLabel("高峰")); out_row.addWidget(self.price_out_peak)
+        out_row.addWidget(QLabel("空闲")); out_row.addWidget(self.price_out_off)
+        price_form.addRow("输出", out_row)
+
+        self.price_windows = QLineEdit(", ".join(self.price_table["windows"]["peak"]))
+        self.price_windows.setToolTip("北京时间高峰时段，逗号分隔，例如 09:00-12:00, 14:00-18:00")
+        price_form.addRow("高峰时段", self.price_windows)
+        self.price_timezone = QLineEdit(str(self.price_table.get("timezone", "Asia/Shanghai")))
+        price_form.addRow("时区", self.price_timezone)
+
+        price_buttons = QHBoxLayout()
+        self.price_reset = QPushButton("恢复默认值")
+        self.price_reset.clicked.connect(self._reset_prices)
+        price_buttons.addWidget(self.price_reset)
+        price_buttons.addStretch(1)
+        price_form.addRow("", price_buttons)
+        layout.addWidget(price_box)
+
+        self.price_model.currentIndexChanged.connect(self._load_prices)
+        self._load_prices()
         result_box = QGroupBox("输出")
         result_form = QFormLayout(result_box)
         self.results_dir = QLineEdit(str(load_key_or("output.results_dir", "./results")))
@@ -180,12 +238,69 @@ class SettingsDialog(QDialog):
         if answer == QMessageBox.StandardButton.Yes:
             self._launch_tool(["--force", "--no-launch", "--no-shortcut"])
 
+    def _current_price_model(self) -> str:
+        return self.price_model.currentData() or self.price_model.currentText()
+
+    def _load_prices(self) -> None:
+        model = self._current_price_model()
+        entry = self.price_table["models"].get(model)
+        if not entry:
+            return
+        for box, kind, tier in (
+            (self.price_hit_peak, "input_cache_hit", "peak"),
+            (self.price_hit_off, "input_cache_hit", "off_peak"),
+            (self.price_miss_peak, "input_cache_miss", "peak"),
+            (self.price_miss_off, "input_cache_miss", "off_peak"),
+            (self.price_out_peak, "output", "peak"),
+            (self.price_out_off, "output", "off_peak"),
+        ):
+            box.setValue(float(entry.get(kind, {}).get(tier, 0)))
+
+    def _reset_prices(self) -> None:
+        from core import pricing as _pricing
+
+        model = self._current_price_model()
+        entry = _pricing.DEFAULT_PRICING["models"].get(model)
+        if not entry:
+            QMessageBox.information(self, "没有默认值", f"{model} 不在内置价目表里，请手动填写。")
+            return
+        self.price_table["models"][model] = json.loads(json.dumps(entry))
+        self._load_prices()
+
+    def _save_prices(self) -> bool:
+        from core import pricing as _pricing
+
+        windows = [part.strip() for part in self.price_windows.text().split(",") if part.strip()]
+        for window in windows:
+            try:
+                _pricing.parse_window(window)
+            except ValueError as error:
+                QMessageBox.warning(self, "高峰时段格式不对", f"{window}：{error}")
+                return False
+        if not windows:
+            QMessageBox.warning(self, "高峰时段为空", "至少填一个时段，例如 09:00-12:00")
+            return False
+        model = self._current_price_model()
+        values = {
+            f"pricing.models.{model}.input_cache_hit.peak": self.price_hit_peak.value(),
+            f"pricing.models.{model}.input_cache_hit.off_peak": self.price_hit_off.value(),
+            f"pricing.models.{model}.input_cache_miss.peak": self.price_miss_peak.value(),
+            f"pricing.models.{model}.input_cache_miss.off_peak": self.price_miss_off.value(),
+            f"pricing.models.{model}.output.peak": self.price_out_peak.value(),
+            f"pricing.models.{model}.output.off_peak": self.price_out_off.value(),
+            "pricing.windows.peak": windows,
+            "pricing.timezone": self.price_timezone.text().strip() or "Asia/Shanghai",
+        }
+        for key, value in values.items():
+            update_key(key, value, add_missing=True)
+        return True
     def _save(self) -> None:
         updates = {
             "asr.backend": self.backend.currentData(),
             "asr.qwen_model": self.qwen_size.currentData(),
             "asr.offline_dir": self.offline_dir.text().strip(),
             "target_language": self.target_language.text().strip() or "简体中文",
+            "whisper.language": self.source_language.currentData(),
             "transcription_only": self.transcription_only.isChecked(),
             "llm_sentence_split": self.llm_split.isChecked(),
             "subtitle.polish_translation": self.polish.isChecked(),
@@ -196,6 +311,8 @@ class SettingsDialog(QDialog):
             "api.max_workers": int(self.api_workers.value()),
             "output.results_dir": self.results_dir.text().strip() or "./results",
         }
+        if not self._save_prices():
+            return
         failures = []
         for key, value in updates.items():
             try:
