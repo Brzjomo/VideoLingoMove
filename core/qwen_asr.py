@@ -817,12 +817,10 @@ def detect_language(audio_file: str, seconds: float = 30.0):
     return iso_language(language)
 
 
-@except_handler("Qwen ASR processing error:")
-def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
+def _transcribe_once(raw_audio_file, vocal_audio_file, start, end, configured):
     engine = resolve_engine()
     size = model_size()
     models = MODELS[engine]
-    configured = load_key("whisper.language")
     forced = qwen_language(configured)
     rprint(f"[green]▶️ Qwen3-ASR {size} + ForcedAligner ({engine}) for segment {start:.2f}s to {end:.2f}s...[/green]")
 
@@ -890,3 +888,20 @@ def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
             segments.append({"text": text, "start": words[0]["start"],
                              "end": words[-1]["end"], "words": words})
     return {"language": detected, "segments": segments}
+
+
+@except_handler("Qwen ASR processing error:")
+def transcribe_audio(raw_audio_file, vocal_audio_file, start, end):
+    """指定语言但音频明显是另一种文字时，自动改用 Qwen 的语言检测重试一次。"""
+    configured = load_key("whisper.language")
+    try:
+        return _transcribe_once(raw_audio_file, vocal_audio_file, start, end, configured)
+    except ValueError as error:
+        if qwen_language(configured) and "may not match the audio" in str(error):
+            rprint("[yellow]⚠️ 选定的识别语言与音频文字不符，改用自动检测重试一次…[/yellow]")
+            from core.config_utils import update_key
+
+            update_key("whisper.language", "auto", add_missing=True)
+            rprint("[yellow]   已把识别语言改为 auto，避免后续视频继续用错语言。[/yellow]")
+            return _transcribe_once(raw_audio_file, vocal_audio_file, start, end, "auto")
+        raise

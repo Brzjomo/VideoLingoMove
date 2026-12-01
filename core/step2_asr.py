@@ -534,10 +534,11 @@ def transcribe():
         combined_result['segments'].extend(result['segments'])
 
     # 写"完整结果"条目。语言取各分段里第一个非空值。
+    language = next((r.get('language') for r in all_results if r.get('language')), None)
+    if language:
+        # Qwen 分支不会自己写 detected_language；下游 prompts 依赖它
+        save_language(language)
     if cache_key:
-        language = next(
-            (r.get('language') for r in all_results if r.get('language')), None
-        )
         transcription_cache.write_result(cache_key, "complete", combined_result, language)
 
     # step6 Process df
