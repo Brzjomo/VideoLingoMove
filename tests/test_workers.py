@@ -25,7 +25,9 @@ class TestApiWorkers(unittest.TestCase):
 
     def test_clamped_to_range(self):
         self.assertEqual(resolve({"api.max_workers": 0}, workers.api_workers), 8)
-        self.assertEqual(resolve({"api.max_workers": 999}, workers.api_workers), 32)
+        self.assertEqual(resolve({"api.max_workers": 999}, workers.api_workers), 999)
+        self.assertEqual(resolve({"api.max_workers": 99_999}, workers.api_workers), 2500)
+        self.assertEqual(resolve({"api.max_workers": 2500}, workers.api_workers), 2500)
 
     def test_explicit_wins(self):
         self.assertEqual(resolve({"api.max_workers": 3}, workers.api_workers, explicit=6), 6)
