@@ -51,9 +51,9 @@ demucs: false
 whisper:
   # ["medium", "large-v3", "large-v3-turbo"]. Note: for zh model will force to use Belle/large-v3
   model: 'large-v3'
-  # Whisper specified recognition language [en, zh, ...] (empty or 'auto' for automatic detection)
-  language: 'zh'
-  detected_language: 'zh'
+  # 识别语言：默认 auto（自动检测）；也可写 zh/en/ja/ko…
+  language: 'auto'
+  detected_language: ''
   # 留空 = 按语种自动给一句**中性**、带标点的示例（ja「こんにちは。今日はいい天気ですね。」等）。
   # 目的只是让 Whisper 输出**带标点**：实测留空时日语 6 分钟只出 27 个「。」，
   # 下游断句没有边界可用 → 只能按宽度硬切，一句话被劈成两条（见 core/subtitle_split.py）。
