@@ -63,6 +63,12 @@ def main() -> int:
 
         dialog = ModelsDialog()
         assert dialog.table.rowCount() >= 7
+        dialog.table.selectRow(0)
+        from unittest import mock
+
+        with mock.patch("app.models_dialog.os.startfile") as start:
+            dialog.open_selected_dir()
+        assert start.call_count == 1, "打开目录不能静默返回"
         dialog.close()
 
     def settings_case():

@@ -154,6 +154,8 @@ class ModelsDialog(QDialog):
             f"下载缺失项（{len(action_keys)}）" if action_keys else "当前配置已齐全"
         )
         self.setWindowTitle(f"模型管理 — 档位 {active}｜{'可用' if ready else '缺模型'}")
+        if self.table.rowCount() and self.table.currentRow() < 0:
+            self.table.selectRow(0)
 
     # ------------------------------------------------------------ 下载 ----
 
@@ -180,7 +182,11 @@ class ModelsDialog(QDialog):
 
     def delete_selected(self) -> None:
         key = self._selected_key()
-        if not key or self.worker is not None:
+        if not key:
+            self._append_log("请先在表格里选一个模型，再点「删除选中」。")
+            return
+        if self.worker is not None:
+            self._append_log("下载进行中，结束或取消后再删除模型。")
             return
         answer = QMessageBox.question(self, "删除模型", f"确定删除 {key}？下次使用时需要重新下载。")
         if answer != QMessageBox.StandardButton.Yes:
@@ -196,18 +202,30 @@ class ModelsDialog(QDialog):
     def open_selected_dir(self) -> None:
         key = self._selected_key()
         if not key:
+            keys = getattr(self, "_download_keys", [])
+            key = keys[0] if keys else None
+        if not key:
+            # 至少给一个明确的落点，绝不静默返回
+            path = asr_models.model_root()
+            self._append_log(f"未选中模型，打开模型根目录：{path}")
+            self._open_path(path)
             return
         spec = asr_models.MODELS[key]
         path = asr_models.model_path(spec) or asr_models.download_target(spec)
+        self._append_log(f"打开模型目录：{path}")
+        self._open_path(path)
+
+    def _open_path(self, path) -> None:
         try:
             path.mkdir(parents=True, exist_ok=True)
             if sys.platform == "win32":
-                os.startfile(str(path))
+                os.startfile(str(path))  # noqa: S606
             else:
                 import subprocess
+
                 subprocess.Popen(["xdg-open", str(path)])
         except Exception as error:  # noqa: BLE001
-            QMessageBox.warning(self, "打开失败", str(error))
+            QMessageBox.warning(self, "打开失败", f"{path}\n{error}")
 
     def download_missing(self) -> None:
         keys = self._default_keys()
@@ -228,6 +246,7 @@ class ModelsDialog(QDialog):
         self.log_view.clear()
         self.log_view.setVisible(True)
         self.progress.setVisible(True)
+        self._download_keys = list(keys)
         self.worker = DownloadWorker(keys, parent=self)
         self.worker.log.connect(self._append_log)
         self.worker.one_done.connect(self._one_done)
