@@ -101,6 +101,7 @@ class SettingsDialog(QDialog):
 
         self.llm_split = QCheckBox("LLM 断句优化（关闭后零 LLM，断行略生硬）")
         self.llm_split.setChecked(bool(load_key_or("llm_sentence_split", True)))
+        self.llm_split.setToolTip("关闭后 step3/step5 都不再调用 LLM，断行会略生硬，但断句费用为 0")
         lang_form.addRow("", self.llm_split)
 
         self.polish = QCheckBox("字幕润色（逐行润色译文，额外消耗 token）")

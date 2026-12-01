@@ -196,8 +196,7 @@ def split_sentences_by_meaning():
     """The main function to split sentences by meaning.
 
     是否调 LLM 由 `core.config_utils.use_llm_sentence_split()` 统一判定：
-      - 正常翻译模式：强制使用 LLM（保证按意群断句）
-      - 仅转录模式  ：受 `llm_sentence_split` 控制，可关闭以省 token
+      - 两种模式都受 `llm_sentence_split` 控制；关闭后零 LLM 调用
     """
     # read input sentences
     with open('output/log/sentence_splitbynlp.txt', 'r', encoding='utf-8') as f:

@@ -209,7 +209,7 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
     # 此时 align_subs 等于"让 LLM 把一段文本与它自己对- 齐"，结果必然等于输入。
     # 直接按行数机械切分即可，省掉每条超长字幕的一次 LLM 调用（见 devdocs R16）。
     identical_src_trans = src_lines == tr_lines
-    # 是否用 LLM 切分由 use_llm_sentence_split() 统一判定（翻译模式强制开启）
+    # 是否用 LLM 切分由 use_llm_sentence_split() 统一判定（关闭则机械切分）
     use_llm = use_llm_sentence_split()
 
     to_split = []
