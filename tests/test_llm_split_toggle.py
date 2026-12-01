@@ -32,5 +32,15 @@ class TestLlmSplitToggle(unittest.TestCase):
             self.assertTrue(config_utils.use_llm_sentence_split())
 
 
+class TestMechanicalSplit(unittest.TestCase):
+    def test_long_unpunctuated_text_is_cut(self):
+        from core import step3_2_splitbymeaning as s3
+
+        text = "가" * 300
+        chunks = s3.split_sentences_mechanically([text], 70)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 70 for chunk in chunks))
+        self.assertEqual("".join(chunks), text)
+
 if __name__ == "__main__":
     unittest.main()

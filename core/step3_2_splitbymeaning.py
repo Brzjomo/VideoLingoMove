@@ -203,7 +203,15 @@ def split_sentences_by_meaning():
         sentences = [line.strip() for line in f.readlines() if line.strip()]
 
     if not use_llm_sentence_split():
-        console.print('[yellow]⏭️ 已关闭 LLM 断句优化：直接使用 spaCy 切分结果（零 LLM 调用）[/yellow]')
+        limits = resolve_limits()
+        console.print(f"[cyan]📐 字幕长度档位：[/cyan]{limits.label}")
+        # 韩语/日语的 ASR 可能整段没有标点，spaCy 只会给出 1 个超长句；
+        # 关闭 LLM 时仍必须按字幕宽度机械切开，否则翻译/对齐都会拿到一整行。
+        before = len(sentences)
+        sentences = split_sentences_mechanically(
+            sentences, max(8, int(limits.src_char_cap or limits.src_limit or 70)))
+        console.print(f'[yellow]⏭️ 已关闭 LLM 断句优化：spaCy 切分后再做机械断句'
+                      f'（{before} → {len(sentences)} 句，零 LLM 调用）[/yellow]')
         with open('output/log/sentence_splitbymeaning.txt', 'w', encoding='utf-8') as f:
             f.write('\n'.join(sentences))
         console.print(f'[green]✅ 已写出 {len(sentences)} 句（未经 LLM 优化）[/green]')
