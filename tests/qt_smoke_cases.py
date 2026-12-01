@@ -34,7 +34,7 @@ def main() -> int:
     ok = True
 
     def window_case():
-        import app.queue as queue_mod
+        import app.task_queue as queue_mod
         from app.main import MainWindow
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -89,7 +89,7 @@ def main() -> int:
         gc.collect()
 
     def queue_case():
-        import app.queue as queue_mod
+        import app.task_queue as queue_mod
         from app.main import MainWindow
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

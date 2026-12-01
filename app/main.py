@@ -275,7 +275,7 @@ class MainWindow(QMainWindow):
             self.add_paths([directory])
 
     def add_paths(self, paths) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
         from app.ingest import expand_paths
 
         found = expand_paths(paths)
@@ -297,7 +297,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 队列表格 ----
 
     def restore_queue(self) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         try:
             restored = queue_mod.load_queue()
@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
             self.append_log(f"已恢复上次队列：{len(restored)} 个任务（不会自动开始）")
 
     def persist_queue(self) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         try:
             queue_mod.save_queue(self.items)
@@ -317,7 +317,7 @@ class MainWindow(QMainWindow):
             self.append_log(f"⚠️ 队列保存失败：{type(error).__name__}: {error}")
 
     def _append_row(self, item) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         row = self.table.rowCount()
         self.table.insertRow(row)
@@ -360,7 +360,7 @@ class MainWindow(QMainWindow):
         self.persist_queue()
 
     def clear_finished(self) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, "正在处理", "先停止当前任务再修改队列。")
@@ -372,7 +372,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已清空 {before - len(self.items)} 个已完成任务")
 
     def retry_failed(self) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         retried = 0
         for item in self.items:
@@ -454,7 +454,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 运行 ----
 
     def start_queue(self) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         if self.worker is not None and self.worker.isRunning():
             return
@@ -475,7 +475,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setText("暂停")
 
     def on_task_update(self, index: int, data: dict) -> None:
-        from app import queue as queue_mod
+        from app import task_queue as queue_mod
 
         if index < 0 or index >= len(self.items) or index >= self.table.rowCount():
             return

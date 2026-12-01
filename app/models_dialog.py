@@ -79,7 +79,7 @@ class ModelsDialog(QDialog):
 
         self.include_whisper = QCheckBox(
             "同时准备日/韩 Whisper（large-v3 + 两个对齐模型，约 5.5GB）")
-        self.include_whisper.setChecked(bool(startup))
+        self.include_whisper.setChecked(True)  # 默认把日/韩 Whisper 也算作“缺失项”，避免按钮无反应
         self.include_whisper.setToolTip("auto 路由下日语/韩语走 Whisper；不装的话首次跑日/韩会在后台从 HF 下载")
         layout.addWidget(self.include_whisper)
 
@@ -146,11 +146,12 @@ class ModelsDialog(QDialog):
         active = str(asr_models._config("asr.qwen_model", "1.7b"))
         ready = asr_models.ready_for(active)
         missing = [key for key, item in state.items() if item["state"] != "ok"]
-        self.btn_missing.setEnabled(bool(missing) and self.worker is None)
+        action_keys = self._default_keys()
+        self.btn_missing.setEnabled(bool(action_keys) and self.worker is None)
         self.btn_all.setEnabled(bool(missing) and self.worker is None)
         self.btn_refresh.setEnabled(self.worker is None)
         self.btn_missing.setText(
-            f"下载缺失项（{len(missing)}）" if missing else "模型已齐全"
+            f"下载缺失项（{len(action_keys)}）" if action_keys else "当前配置已齐全"
         )
         self.setWindowTitle(f"模型管理 — 档位 {active}｜{'可用' if ready else '缺模型'}")
 
@@ -210,8 +211,10 @@ class ModelsDialog(QDialog):
 
     def download_missing(self) -> None:
         keys = self._default_keys()
-        if keys:
-            self.start_download(keys)
+        if not keys:
+            self._append_log("当前配置所需模型已齐全；可选模型请用「下载全部」。")
+            return
+        self.start_download(keys)
 
     def download_all(self) -> None:
         state = asr_models.status()
