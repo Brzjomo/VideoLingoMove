@@ -56,7 +56,7 @@ ASR 词级时间戳
 ASR cleaned_chunks（词 + start/end）
         │
         ▼
-[U1] utterance 分组（静音间隔 + 最大时长/字符）
+[U1] utterance 分组（ASR segment/VAD 边界）
         │  output/log/utterances.json
         ▼
 [U2] 整段翻译（一个 utterance 一次，纯译文输出）
@@ -79,32 +79,28 @@ ASR cleaned_chunks（词 + start/end）
 
 ## 四、utterance 分组（U1）
 
-输入：`output/log/cleaned_chunks.xlsx`（列 `text/start/end`，单词级）。
+输入：ASR 结果里的 **segment**（带 text/start/end/word 范围），而不是仅用词表自己猜停顿。
 
-规则：
+原则：
 
-1. 相邻词 `gap = next.start - prev.end`；
-2. `gap >= translation.utterance_gap`（默认 0.6s）→ 切断；
-3. 单段达到上限也切断：
-   - `utterance_max_seconds` 默认 15s；
-   - `utterance_max_chars` 默认 240（按源文显示宽或字符数，取先到者）；
-4. 过短段（< `utterance_min_seconds`，默认 0.8s）优先并入前一段（若合并后不超上限）；
-5. 段内停顿**不剔除**，整段 `start=first.start`、`end=last.end`，停顿计入时长；
-6. 没有任何词/时间戳异常时，退化为按 ASR 段落或固定窗口分组，并记录告警。
+1. **以 ASR 自己的 VAD/segment 边界为准**：Qwen/Whisper 怎么切段就用什么，不再额外设
+   0.6s 静音阈值；
+2. **一个 ASR segment = 一个 utterance**；不限制单段时长/字数，让说话人把话说完；
+3. 段内停顿保留在 utterance 内，`start=first_word.start`、`end=last_word.end`；
+4. 不在正常路径上按 15s/240 字硬切；只有 ASR segment 大到超过模型安全上下文/输出
+   （例如 >2000 字）时，才在该段内部最大停顿或词边界处强制拆一次，标记 `forced_split`；
+5. 若 ASR 结果没有 segment 信息（老缓存/异常），才退回按词间停顿分组，并在日志告警；
+6. step2 需要把 ASR segment 边界写入新产物 `output/log/asr_segments.json`（或
+   在 `cleaned_chunks.xlsx` 增加 `segment_id` 列），供 U1 使用。
 
-产物 `utterances.json`：
+产物：
 
 ```json
 {
   "utterances": [
-    {
-      "id": 0,
-      "start": 12.34,
-      "end": 27.89,
-      "text": "完整原文，含段内停顿处的空格/标点原样",
-      "word_start": 120,
-      "word_end": 168
-    }
+    {"id": 0, "start": 12.34, "end": 27.89,
+     "text": "完整原文（含段内停顿）", "segment_id": 3,
+     "word_start": 120, "word_end": 168, "forced_split": false}
   ]
 }
 ```
@@ -115,7 +111,7 @@ ASR cleaned_chunks（词 + start/end）
 - 输出纯译文文本（不是逐行 JSON），显著降低输出 token；
 - 上下文：可选上一段译文摘要、术语表、目标语言；不传整片；
 - 并发：按 `api.max_workers` 并行，但保持结果按 `id` 排序；
-- 超长 utterance：由 U1 的 15s/240 字上限控制；仍超模型限制时按上限再切，
+- 超长 utterance：仅当 ASR segment 超过 `utterance_safety_chars` 时 forced split；正常段落不设固定上限，
   但不切在词中（按词边界）；
 - 失败重试：沿用 `ask_gpt` 的 3 次重试；仍失败则该 utterance 走**逐句回退**
   （用现有 step3/4 对该段原文切句翻译），并记录 `fallback=true`；
@@ -136,19 +132,23 @@ ASR cleaned_chunks（词 + start/end）
 
 优先级从高到低：
 
-1. **语义完整**：首版不额外调用 LLM；若后续开启 `utterance.semantic_split`，
-   只对超过目标宽度 1.5 倍的句子调用一次轻量切分；
+1. **语义切分（必须）**：对“多句或超宽”的整段译文调用一次 LLM，要求只按语义切成
+   若干完整行，不许改写/增删；输出 JSON 行数组；
 2. **句末标点**：`。！？!?`（含右引号/右括号归属上一句）；
 3. **逗号/分号/顿号/冒号**：`，,、；;：:`；
 4. **目标宽度**：`core/subtitle_limits.resolve_limits()` 的译文上限；
-5. 以上都切不开时按字符硬切，但记录 `hard_split` 计数。
+5. 都切不开时按字符硬切，记录 `hard_split` 计数。
 
-规则：
+语义切分的约束：
 
-- 一个译文句 ≤ 目标宽度 → 一行；
-- 多个短句可合并到一行，只要总宽不超上限；
-- 单句 > 目标宽度 → 先按逗号/分句，再按宽度；
-- 不按原文宽度反向压缩译文；原文只做后续映射。
+- 输入：整段译文 + 目标宽度；输出：`{"lines": ["第一行", "第二行", ...]}`；
+- 校验：`"".join(lines)` 与原文译文在去空白/标点后必须一致；任一行不得为空；
+- 每行尽量 ≤ 目标宽度；若模型给出超宽行，进入第 2–4 级本地切分；
+- 单行短于约 6 显示宽（3–4 个汉字）视为碎片，合并到相邻行或重试；
+- 失败/超时 → 回退第 2–4 级本地切分，不阻塞整条视频；
+- 只有“单句且 ≤ 目标宽度”的译文可以跳过语义切分，直接一行。
+
+不按原文宽度反向压缩译文；原文只做后续映射。
 
 ## 七、原文映射（U4a）
 
@@ -171,17 +171,23 @@ ASR cleaned_chunks（词 + start/end）
 
 - utterance 总时长 `T = end - start`（含段内停顿）；
 - 第 i 行基础时长 `d_i = T * w_i / sum(w)`；
-- 起点/终点按累计 `d_i` 递推，保证单调、无重叠、总长不变。
+- 起点/终点按累计 `d_i` 递推，保证单调、不重叠、总长不变。
 
-词级微调（可选，但建议首版就做）：
+长停顿归属：
 
-1. 对每个行边界，找到最近的原文词边界时间
-   （词 start/end，限制在 utterance 内）；
-2. 边界时间向该词边界移动，但保持单调，前后至少留 1 帧/10ms；
+- 段内明显停顿**不切分 utterance**：大概率是话没说完，仍整体翻译；
+- 时间分配时，停顿归**后一行**（继续说话的那一行）：
+  该行起点提前到停顿开始，终点仍在它最后一个词；
+- 若停顿落在最后一行之后（后面没有内容），归前一行；
+- 少数“语气词/改口/不说了”的停顿，交给语义切行判断；即使切成两行，停顿仍归后一行，
+  总时长不丢。
+
+词级微调：
+
+1. 每个行边界找最近的原文词边界时间（词 start/end，限制在 utterance 内）；
+2. 边界向词边界移动，但保持单调，前后至少留 10ms；
 3. 首行 start=utterance.start，末行 end=utterance.end；
-4. 段内长停顿自然落在某行时长里，不单独挖掉；若停顿正好在行边界，
-   归前一行（或按配置归后一行），不改变总时长；
-5. 无词级时间戳时只用比例分配，仍可产出及格时间轴。
+4. 无词级时间戳时只用比例分配，仍可产出及格时间轴。
 
 验收：所有 cue 的 `start/end` 单调、不重叠、总覆盖 utterance；
 不要求每条与原文逐词对齐。
@@ -200,18 +206,16 @@ ASR cleaned_chunks（词 + start/end）
 
 ```yaml
 translation:
-  utterance_mode: false          # 首版默认关，验收后再考虑默认
-  utterance_gap: 0.6
-  utterance_max_seconds: 15
-  utterance_max_chars: 240
-  utterance_min_seconds: 0.8
-  # utterance_semantic_split: false  # 后续可选的 LLM 语义切行
+  utterance_mode: false        # 首版默认关，验收后再考虑默认
+  utterance_semantic_split: true   # U3 的 LLM 语义切行
+  # 仅模型安全阈值，不是正常分段规则；超过才 forced split
+  utterance_safety_chars: 2000
 ```
 
 回退策略：
 
 1. 单个 utterance 翻译失败 → 该 utterance 用现有逐句链路翻译，标记 fallback；
-2. U3/U4 映射失败 → 该 utterance 内按纯比例切/分配，仍产出字幕；
+2. 语义切行失败 → 该 utterance 回退句末标点 → 逗号 → 宽度；
 3. 整个新链路异常 → 任务失败并归档 `run.log`，不静默产出错位字幕；
 4. 开关关闭 → 完全走现有 step3/4/5/6，行为不变。
 
@@ -221,14 +225,14 @@ translation:
 - 纯译文输出（无逐行 JSON）显著小于当前 expressiveness JSON；
 - 6 分钟视频译文约 1–2K 输出 token，8192 上限足够；
 - 上下文窗口（如 128K/384K）是输入+输出总量，不等于单次 `max_tokens`；
-  首版仍按 15s/240 字切 utterance，避免单次输出接近上限；
+  正常段落不设固定 15s/240 字上限；只有超过 `utterance_safety_chars` 的安全阈值才 forced split；
 - 并发按 `api.max_workers`，结果按 id 排序；停止/暂停仍用 `eu.check_cancel`。
 
 ## 十二、测试与验收
 
 ### 单元测试
 
-- utterance 分组：静音、最长 15s、240 字、短段并入、无词/异常时间；
+- utterance 分组：ASR segment 边界、forced_split、无 segment 回退、短段/异常时间；
 - 译文切行：句末标点优先、逗号次之、宽度、单句超宽；
 - 原文映射：比例、词边界吸附、空区间/重叠回退；
 - 时间分配：总长不变、单调、不重叠、长停顿、无词时间；
@@ -252,10 +256,17 @@ translation:
 4. 同一视频的翻译费用不高于现模式 1.5 倍，耗时不超过 2 倍；
 5. 开关关闭时现有测试与行为不变。
 
-## 十三、待确认
+## 十三、已确认与剩余决策
 
-- 静音阈值 0.6s、最长 15s/240 字是否合适；
-- 长停顿归前一行还是后一行；
-- 首版是否做 `utterance_semantic_split`（会增加一次 LLM 调用）；
-- 原文行允许的最大显示宽度（C 方案已放宽，本模式需定一个上限）；
-- 是否需要 GUI 开关（首版可只写配置）。
+已确认：
+
+- 以 ASR 自己的 VAD/segment 为 utterance 边界，不额外设静音阈值；
+- 正常路径不限制单段时长/字数，让说话人说完；
+- 段内长停顿不切段，归后一行；
+- 必须做语义切分。
+
+实现时自行确定、记录在实现日志：
+
+- 语义切分的 batch/并发与 max_tokens；
+- forced_split 的安全阈值（默认 2000 字，可按上下文调整）；
+- 原文行允许的最大显示宽度（用于断言，不反向压缩译文）。
