@@ -10,6 +10,7 @@ from core.subtitle_trim import check_len_then_trim
 from core.step6_generate_final_timeline import align_timestamp
 from core.config_utils import load_key
 from core.workers import api_workers
+from core.task_runner import StopTask
 import easy_util as eu
 from rich.console import Console
 from rich.panel import Panel
@@ -53,12 +54,36 @@ def get_previous_content(chunks, chunk_index):
 def get_after_content(chunks, chunk_index):
     return None if chunk_index == len(chunks) - 1 else chunks[chunk_index + 1].split('\n')[:2] # Get first 2 lines
 
+def _translate_lines_resilient(text, previous, after, things, theme, index, depth=0):
+    """先整块翻；输出被截断/漏行时把块对半拆开再翻（最多两层）。"""
+    try:
+        return translate_lines(text, previous, after, things, theme, index)
+    except StopTask:
+        raise
+    except Exception as error:  # noqa: BLE001 - 只有可拆分的块才值得重试
+        rows = text.split('\n')
+        if depth >= 2 or len(rows) < 2:
+            raise
+        mid = len(rows) // 2
+        console.print(f"[yellow]⚠️ 第 {index} 块翻译失败（{type(error).__name__}），"
+                      f"拆成 {len(rows[:mid])}+{len(rows[mid:])} 行重试…[/yellow]")
+        translated, english = [], []
+        for part in ("\n".join(rows[:mid]), "\n".join(rows[mid:])):
+            t, e = _translate_lines_resilient(part, previous, after, things, theme,
+                                              index, depth + 1)
+            translated.append(t)
+            english.append(e)
+        return "\n".join(translated), "\n".join(english)
+
+
 # 🔍 Translate a single chunk
 def translate_chunk(chunk, chunks, theme_prompt, i):
     things_to_note_prompt = search_things_to_note_in_prompt(chunk)
     previous_content_prompt = get_previous_content(chunks, i)
     after_content_prompt = get_after_content(chunks, i)
-    translation, english_result = translate_lines(chunk, previous_content_prompt, after_content_prompt, things_to_note_prompt, theme_prompt, i)
+    translation, english_result = _translate_lines_resilient(
+        chunk, previous_content_prompt, after_content_prompt,
+        things_to_note_prompt, theme_prompt, i)
     return i, english_result, translation
 
 # Add similarity calculation function

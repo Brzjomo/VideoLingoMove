@@ -32,11 +32,22 @@ def translate_lines(lines, previous_content_prompt, after_cotent_prompt, things_
     shared_prompt = generate_shared_prompt(previous_content_prompt, after_cotent_prompt, summary_prompt, things_to_note_prompt)
 
     # Retry translation if the length of the original text and the translated text are not the same, or if the specified key is missing
+    expected = len(lines.split('\n'))
+
     def retry_translation(prompt, step_name):
+        def check_count(response_data, result):
+            if result.get("status") == "success" and len(response_data) != expected:
+                return {"status": "error",
+                        "message": f"expected exactly {expected} entries (one per id), got {len(response_data)}; "
+                                   f"do not merge, drop or add lines"}
+            return result
+
         def valid_faith(response_data):
-            return valid_translate_result(response_data, ['1'], ['direct'])
+            return check_count(response_data,
+                               valid_translate_result(response_data, ['1'], ['direct']))
         def valid_express(response_data):
-            return valid_translate_result(response_data, ['1'], ['free'])
+            return check_count(response_data,
+                               valid_translate_result(response_data, ['1'], ['free']))
         valid_def = valid_faith if step_name == 'faithfulness' else valid_express
         for retry in range(3):
             # 第 2 次起 bypass_cache：此前用 `prompt + retry * " "` 加空格改 prompt 来绕过缓存，

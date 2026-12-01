@@ -6,7 +6,7 @@ from openai import OpenAI
 import time
 import easy_util as eu
 from requests.exceptions import RequestException
-from core.config_utils import load_key
+from core.config_utils import load_key, load_key_or
 
 LOG_FOLDER = 'output/gpt_log'
 LOCK = Lock()
@@ -161,6 +161,10 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
             ]
         try:
             completion_args = {"model": model, "messages": messages, "timeout": REQUEST_TIMEOUT}
+            # DeepSeek 默认输出上限 4096；两段式翻译的 expressiveness JSON 很容易被截断
+            max_tokens = load_key_or("api.max_tokens", 8192)
+            if max_tokens:
+                completion_args["max_tokens"] = int(max_tokens)
             if response_format is not None:
                 completion_args["response_format"] = response_format
             if extra_body:
