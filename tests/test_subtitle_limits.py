@@ -329,6 +329,23 @@ class TestApplyLanguageProfile(unittest.TestCase):
         self.assertEqual(written, expected)
         self.assertEqual(changed, written)
 
+    def test_auto_language_uses_detected_language(self):
+        config = {
+            "subtitle.auto_length_by_language": True,
+            "transcription_only": False,
+            "subtitle.length_profiles": {},
+            "whisper.language": "auto",
+            "whisper.detected_language": "ko",
+            "target_language": "简体中文",
+            "subtitle.max_length": 75,
+            "max_split_length": 20,
+            "subtitle.target_multiplier": 1.2,
+        }
+        with mock.patch("core.config_utils.load_key_or",
+                        side_effect=lambda key, default=None: config.get(key, default)):
+            limits = sl.resolve_limits()
+        self.assertEqual(limits.source_code, "ko")
+        self.assertEqual(limits.target_code, "zh")
     def test_auto_off_writes_nothing(self):
         _, changed, written = self._apply(auto=False)
         self.assertEqual(written, {})

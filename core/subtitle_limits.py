@@ -302,7 +302,12 @@ def resolve_limits(source_language=None, target_language=None, transcription_onl
         if overrides is None:
             overrides = _get("subtitle.length_profiles", {}) or {}
         if source_language is None:
-            source_language = _get("whisper.language") or _get("whisper.detected_language") or ""
+            # `whisper.language` 改成默认 auto 后，不能把字面量 "auto" 当语言代码，
+            # 否则日志会显示“源 未知”并退到兜底档；应回退到 ASR 写入的 detected_language。
+            configured = str(_get("whisper.language") or "").strip()
+            if configured in ("", "auto"):
+                configured = str(_get("whisper.detected_language") or "").strip()
+            source_language = configured
         if target_language is None:
             target_language = _get("target_language") or ""
         if manual is None:
