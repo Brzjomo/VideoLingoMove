@@ -15,10 +15,16 @@ source_files:
  - core/config_utils.py
  - config.yaml
 status: verified
-last_verified: 2026-09-21
+last_verified: 2026-12-02
 ---
 
 # step3 句子切分（spaCy 规则切分 + LLM 语义切分）
+
+> **v4.1.1 现状（以此为准）**
+> - `llm_sentence_split` 对**翻译/仅转录两种模式都生效**；关闭后 step3_2 会先按字幕宽度机械切分（`split_sentences_mechanically`），不再把整段 spaCy 输出直接当一行。
+> - 开启时先对异常长句按标点预切（`presplit_overlong`，阈值约 3× 字幕宽度），避免单句塞满 8192 输出 tokens 后返回空内容。
+> - `api.max_workers` 默认 8、最大 2500；旧 `max_workers` 已彻底移除。`api.max_tokens` 默认 8192。
+> 下方历史内容中「翻译模式强制开启」「关闭时直接复制 spaCy 结果」「max_workers=1000」等描述已过时。
 
 ## 一、职责与边界
 
@@ -169,7 +175,7 @@ flowchart TD
 | --- | --- |
 | 签名 | `split_sentences_by_meaning` → `None` |
 | 输入 | `output/log/sentence_splitbynlp.txt` 的每一行（-，`line.strip` 后丢弃空行） |
-| LLM 开关 | `core.config_utils.use_llm_sentence_split`（`core/config_utils.py`）：翻译模式强制 `True`；仅转录模式读 `llm_sentence_split`。为假时把 spaCy 结果原样写出并 `return`（，**零 LLM 调用**） |
+| LLM 开关 | `core.config_utils.use_llm_sentence_split`（`core/config_utils.py`）：两种模式都读 `llm_sentence_split`。为假时先按字幕宽度机械切分再写出（**零 LLM 调用**） |
 | 模型 | `nlp = init_nlp`——**本阶段第二次加载 spaCy 模型**（阶段一已加载过一次） |
 | 主循环 | `limits = resolve_limits()`（`core/subtitle_limits.py`）→ 打印 `📐 字幕长度档位：…` → `for retry_attempt in range(3):`→ `parallel_split_sentences(sentences, max_length=limits.max_split_length, max_workers=load_key("max_workers"), nlp=nlp, retry_attempt=retry_attempt)`。**2026-09-20 起**：粗切上限不再直接读 `max_split_length`，而是按语言档位解析（关闭"按语言自动设置"时才是 config 里的手填值） |
 | 出口守卫 | **仅 LLM 分支**（关掉 LLM 断句的那条会提前 `return`，不走守卫）：`subtitle.merge_broken_lines` 为真时 `merge_broken_cuts(sentences, lambda text: spaCy_boundaries(nlp, text))`，行数变了就打印 `🧩 合并被切在词中的行：before → after`。这里用 `load_key` 读键、**只吞 `KeyError`**（旧 `config.yaml` 缺这个键时不炸，只是不合并） |
@@ -189,7 +195,7 @@ flowchart TD
 | 签名 | `parallel_split_sentences(sentences, max_length, max_workers, nlp, retry_attempt=0)` → `list[str]` |
 | 结果容器 | `new_sentences = [None] * len(sentences)`，按原索引回填，保证输出顺序与输入一致 |
 | 取消响应 | 提交前逐句 `eu.check_cancel`；收集结果时再查一次；一旦抛出 `BaseException`（`StopTask`）就把所有未开始的 future `cancel` 后重抛，否则 `with` 退出时的 `shutdown(wait=True)` 会等排队任务跑完 |
-| 线程池 | `concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)`，`max_workers` 来自 `config.yaml`，当前值 **1000** |
+| 线程池 | `concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)`，`max_workers` 来自 `config.yaml`，默认 **8（1–2500）** |
 | 计数 | `tokens = tokenize_sentence(sentence, nlp)`→ `num_parts = math.ceil(len(tokens) / max_length)` |
 | 提交条件 | **只有** `len(tokens) > max_length` 才 `executor.submit(split_sentence, sentence, num_parts, max_length, index=index, retry_attempt=retry_attempt)` |
 | 短路路径 | 否则 `new_sentences[index] = [sentence]`，原句原样保留，**不产生任何 LLM 调用与 token 消耗** |
@@ -198,7 +204,7 @@ flowchart TD
 
 `len(tokens)` 是 **spaCy 的 token 数（≈词数）**，不是字符数：`tokenize_sentence` 返回 `[token.text for token in doc]`。因此上限对中文是"约 N 个词"，对英文就是 N 个词。**2026-09-20 起**这个 N 由 `core/subtitle_limits.py` 按语言给出：中日 30 / 韩 28 / 拉丁 26 / 泰 20（兜底 26）；只有关闭「按语言自动设置」时才用 `config.yaml` 里的 `max_split_length`（历史默认 20）。
 
-`max_workers: 1000` 意味着一个视频里所有超长句会在同一瞬间被并发提交给 LLM API（的 `for` 循环不阻塞地连续 submit）。用本地 LLM 时必须把它设为 1，`config.yaml` 的注释即为此意。
+`api.max_workers`（默认 8，最大 2500）意味着一个视频里所有超长句会在同一瞬间被并发提交给 LLM API（的 `for` 循环不阻塞地连续 submit）。用本地 LLM 时必须把它设为 1，`config.yaml` 的注释即为此意。
 
 ### 5.4 `split_sentence` —— 提示词、校验与字符级插入
 
@@ -257,9 +263,9 @@ flowchart TD
 | `whisper.language` | | `'zh'` | 语言来源之一；等于 `'auto'` 时才改用 `detected_language`（判定集中在 `core/config_utils.py` `get_source_language`） |
 | `whisper.detected_language` | | `'zh'` | 由 step2 写入（`core/step2_whisperX.py` / → `save_language` → `update_key`，`core/all_whisper_methods/whisperX_utils.py`）；决定 joiner、spaCy 模型、提示词语言 |
 | `max_split_length` | | 自动档位（中日 30 / 韩 28 / 拉丁 26；关闭自动时为 config 值，历史默认 20） | 阶段二的目标句长（spaCy token 数）；也是 `num_parts = math.ceil(len(tokens)/max_length)` 的分母；同时也是传给 LLM 的 `word_limit`。取值来源见 `core/subtitle_limits.py` |
-| `max_workers` | | `1000` | `ThreadPoolExecutor(max_workers=...)`；被 step4/step5 共用同一个键 |
+| `api.max_workers` | | `8`（最大 2500） | `ThreadPoolExecutor(max_workers=...)`；被 step4/step5 共用同一个键 |
 | `subtitle.merge_broken_lines` | | `true` | **2026-09-20 新增**：step3_1 / step3_2 出口守卫的开关（`load_key_or` / `load_key` 读）。为 `false` 时不做"切点落在词中"的合并，`フィギュアとし \| て` 这类坏切点会原样进入 step4 并放大成重复译文（见七.15） |
-| `llm_sentence_split` | | `true` | 只在 `transcription_only: true` 时生效（`core/config_utils.py`）；为 `false` 时阶段二直接复制 spaCy 结果，零 LLM 调用 |
+| `llm_sentence_split` | | `true` | 两种模式都生效；为 `false` 时阶段二先机械切分再写出，零 LLM 调用 |
 | `spacy_model_map` | - | 10 种语言 → `*_core_news_md` / `en_core_web_md` / `zh_core_web_md` | 语言 → 模型名映射，见 `03-subsystems/04-NLP切分工具.md` |
 | `language_split_with_space` | - | en, es, fr, de, it, ru, ko, pt | joiner = `" "` |
 | `language_split_without_space` | - | zh, ja | joiner = `""` |
@@ -298,7 +304,7 @@ flowchart TD
 | 让 LLM 切分更守规矩（减少三轮重试） | `core/prompts_storage.py`- `get_split_prompt` | 不要改动 JSON 键名 `split1`/`split2`/`choice` 与 `[br]` 约定，二者是 `valid_split`（`step3_2_splitbymeaning.py`）与 `find_split_positions` 的硬契约；改动后要同步 `tests/test_prompt_contract.py` |
 | 降低 0.9 的误报 / 提高映射可靠性 | `core/step3_2_splitbymeaning.py` 阈值、 的归一化方式 | 阈值只影响告警文案，不改切点；真正能减少漂移的是改 的归一化（例如保留空格差异、或改用 token 级对齐） |
 | 控制并发 / 成本 | `config.yaml` `max_workers` | 本地 LLM 设为 1；该键被 step4/step5 共用 |
-| 只转录时省掉全部断句 token | `config.yaml` `llm_sentence_split: false` | 只在 `transcription_only: true` 下生效（`core/config_utils.py`）；此时用 `split_by_punctuation`（`step3_2_splitbymeaning.py`）按标点就近断开 |
+| 只转录时省掉全部断句 token | `config.yaml` `llm_sentence_split: false` | 两种模式都生效；此时先 `split_sentences_mechanically` 按字幕宽度机械切分（无标点长段也能切开） |
 | 关掉"不许把词切开"的出口守卫 | `config.yaml` `subtitle.merge_broken_lines: false` | 只在排查"是不是守卫并错了行"时临时关掉；关掉后坏切点会进 step4 被翻译成重复内容（见七.15）。守卫本体是 `core/subtitle_split.merge_broken_cuts`，改判定要同步 `tests/` |
 | 断点续跑优化 | `core/step3_1_spacy_split.py`、`core/spacy_utils/*.py` 中 3 处 `os.remove` | 现状是"消费即删除"，若想去掉 `os.remove` 让中间产物留存，注意 `split_by_comma_main` 等函数是覆盖写（`w` 模式），重复执行会得到同内容文件 |
 | 减少一次模型加载 | `core/step3_2_splitbymeaning.py` | 可由 `st.py`- 的调用方把 step3_1 的 `nlp` 传进来，或给 `init_nlp` 加缓存（`core/spacy_utils/load_nlp_model.py`） |

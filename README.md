@@ -136,15 +136,18 @@ asr:
 
 whisper:
   model: large-v3
-  language: zh            # auto 时自动探测
+  language: auto          # 默认自动探测；也可 zh/ja/ko…
 
-transcription_only: false # true = 只出原文字幕，零 LLM
+transcription_only: false # true = 只出原文字幕，不做翻译
 llm_sentence_split: true  # 断句优化
 subtitle:
   polish_translation: false
+  merge_translation_fragments: true   # 按译文合并被源文断词切碎的相邻行
+  copy_to_source_dir: false           # 输出后把双语字幕复制回视频目录
+  copy_to_source_which: trans_src     # trans_src=译文在上 / src_trans=原文在上
 
 pricing: { ... }          # 价目表（峰谷/节假日/模型单价）
-api: { base_url, key, model, max_workers }
+api: { base_url, key, model, max_workers: 8, max_tokens: 8192 }
 ```
 
 设置页（窗口右上「设置…」）覆盖高频项：ASR 后端/档位、离线模型目录、源/目标语言、仅转录、断句优化、润色、压制、**双语字幕复制回视频目录**、API、翻译并发、**价目表编辑（6 个价格 + 峰谷时段）**、结果目录、体检/修复入口。
@@ -168,7 +171,7 @@ api: { base_url, key, model, max_workers }
 ## ⚠️ 已知限制
 
 - 只支持本地文件/文件夹拖入，**不支持 URL 下载**（yt-dlp 已移除）；
-- 仅转录 + 关闭 LLM 断句时，字幕条可能偏长（按标点/宽度切分），翻译模式或开启断句优化后正常；
+- 仅转录 + 关闭 LLM 断句时，字幕按 spaCy 结果 + 字幕宽度机械切分，断行会比 LLM 语义切分生硬（但时间轴正常）；
 - 单文件打包未做：程序、`.venv` 与模型都在项目目录内，整个目录拷走即可便携使用；
 - 价目表未内置的模型名会按同表唯一模型计费并打印提示，请在 `pricing.models` 补价格。
 
