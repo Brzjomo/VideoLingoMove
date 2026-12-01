@@ -9,7 +9,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.step3_2_splitbymeaning import split_sentence
 from core.ask_gpt import ask_gpt
 from core.prompts_storage import get_align_prompt
-from core.config_utils import load_key, get_joiner, get_source_language, use_llm_sentence_split
+from core.config_utils import load_key, load_key_or, get_joiner, get_source_language, use_llm_sentence_split
 from core import config_utils
 from core import subtitle_limits
 from core import subtitle_split
@@ -343,6 +343,55 @@ def merge_short_cues_in_place(sources, translations, timestamps, limits):
     return [row["source"] for row in merged], [row["translation"] for row in merged]
 
 
+
+# 译文里这些开头通常是被切断的后半截（量词/趋向补语/助词），不该单独成句
+_CONTINUATION_STARTS = (
+    "件", "们", "者", "性", "化", "进去", "出来", "起来", "下去", "下来",
+    "上来", "的话",
+)
+_SENTENCE_ENDS = ("。", "！", "？", "!", "?", "…", ".")
+_CLAUSE_ENDS = ("，", ",", "、", "；", ";", "：", ":")
+
+
+def _is_cjk(ch: str) -> bool:
+    return bool(ch) and ("\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff"
+                         or "\uac00" <= ch <= "\ud7af")
+
+
+def _join_fragment(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+    if _is_cjk(left[-1]) and _is_cjk(right[0]):
+        return left + right
+    return left + " " + right
+
+
+def merge_translation_fragments(sources, translations):
+    """按**译文**把明显被切断的相邻碎片并回一句。
+
+    只看译文：上一句没有句末标点，且（以逗号/分号结尾 或 下一句以量词、
+    趋向补语、助词等开头）→ 合并。用于修复"出力 / 品"、"差し / 込ん" 这类
+    源文断词导致的字幕碎片；合并后 step5 会按译文重新切到合适宽度。
+    """
+    merged_src, merged_tr = [], []
+    for src, tr in zip(sources, translations):
+        src, tr = str(src or ""), str(tr or "")
+        if merged_tr:
+            prev_tr = merged_tr[-1].rstrip()
+            prev_src = merged_src[-1].rstrip()
+            if (prev_tr and not prev_tr.endswith(_SENTENCE_ENDS)
+                    and not prev_src.endswith(_SENTENCE_ENDS)
+                    and (prev_tr.endswith(_CLAUSE_ENDS)
+                         or tr.lstrip().startswith(_CONTINUATION_STARTS))):
+                merged_src[-1] = _join_fragment(merged_src[-1], src)
+                merged_tr[-1] = _join_fragment(merged_tr[-1], tr)
+                continue
+        merged_src.append(src)
+        merged_tr.append(tr)
+    return merged_src, merged_tr
+
 def split_for_sub_main():
     console.print("[bold green]🚀 Start splitting subtitles...[/bold green]")
 
@@ -351,6 +400,12 @@ def split_for_sub_main():
     trans = df['Translation'].tolist()
 
     limits = resolve_limits()
+    if (not load_key("transcription_only")
+            and bool(load_key_or("subtitle.merge_translation_fragments", True))):
+        before = len(src)
+        src, trans = merge_translation_fragments(src, trans)
+        if len(src) != before:
+            console.print(f"[cyan]🧩 按译文合并碎片：{before} → {len(src)} 条[/cyan]")
     console.print(f"[cyan]📐 字幕长度档位：[/cyan]{limits.label}")
     reset_align_stats()
 
