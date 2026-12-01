@@ -384,7 +384,7 @@ def align_timestamp_main():
 
 def record_summary_info():
         eu.end_time = time.time()
-        # eu.start_time 由入口（st.py / batch 的 record_start_time）设置。
+        # eu.start_time 由入口（app/engine.py）设置。
         # 单步运行本模块时它是 0，直接相减会得到"从 1970 年至今"的巨大耗时，
         # 因此这里做一次兜底：未设置起始时间就只把本轮当作 0 秒，
         # 避免日志与批次统计出现 49 万小时这种荒谬数字。
