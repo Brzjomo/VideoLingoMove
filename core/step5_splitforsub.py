@@ -409,7 +409,7 @@ def split_for_sub_main():
     console.print(f"[cyan]📐 字幕长度档位：[/cyan]{limits.label}")
     reset_align_stats()
 
-    MAX_SPLIT_ATTEMPTS = 3
+    MAX_SPLIT_ATTEMPTS = 5
     for attempt in range(MAX_SPLIT_ATTEMPTS):  # 固定的 3 轮：每轮只把超长行再切一次
         console.print(Panel(f"🔄 Split attempt {attempt + 1}/{MAX_SPLIT_ATTEMPTS}", expand=False))
         split_src, split_trans, remerged = split_align_subs(src.copy(), trans, limits)
@@ -428,6 +428,11 @@ def split_for_sub_main():
         raise ValueError(
             f"源文/译文行数不一致（{len(split_src)} vs {len(split_trans)}），"
             f"拒绝写出，以免字幕整体错位")
+
+    over = [(i, round(calc_len(t), 1)) for i, (s, t) in enumerate(zip(split_src, split_trans))
+            if row_overflows(s, t, limits)]
+    if over:
+        console.print(f"[yellow]⚠️ 切分后仍有 {len(over)} 条超长（未继续切）：{over[:8]}…[/yellow]")
 
     # 极短字幕并入相邻条（"哦/是的/原来如此"一闪而过，看不清）
     stamps = df['timestamp'].tolist() if 'timestamp' in df.columns else None
