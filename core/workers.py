@@ -10,8 +10,8 @@ step5（本地切分）读取。1000 个线程并发打同一家 API，既容易
 * `api.max_workers`：LLM 调用并发，默认 8（可 1–2500；DeepSeek 并发上限已到 2500）；
 * `local.max_workers`：本地 CPU 并发，默认 `min(8, CPU 核数)`。
 
-为兼容老配置：只写了 `max_workers` 且数值 ≤ 上限时，仍按它生效；写成 1000 这类
-明显不合理的值则忽略（回落到默认），避免把限流问题再带回来。
+旧键 `max_workers` 已彻底移除：v4 的配置模板只写 `api.max_workers` /
+`local.max_workers`，残留的旧键不会再被读取（避免 1000 这类值悄悄生效）。
 """
 
 from __future__ import annotations
@@ -21,9 +21,8 @@ import os
 from core.config_utils import load_key_or
 
 DEFAULT_API_WORKERS = 8
-#: DeepSeek 并发上限已开放到 2500；旧的单一 max_workers 仍只按 32 兜底识别
+#: DeepSeek 并发上限已开放到 2500
 MAX_API_WORKERS = 2500
-LEGACY_MAX_WORKERS = 32
 MAX_LOCAL_WORKERS = 64
 
 
@@ -42,21 +41,12 @@ def _clamp(value, low, high, default):
     return max(low, min(high, number))
 
 
-def _legacy():
-    """老键 `max_workers`；只在数值合理时采用。"""
-    number = _positive_int(load_key_or("max_workers"))
-    if number is not None and number <= LEGACY_MAX_WORKERS:
-        return number
-    return None
-
 
 def api_workers(explicit=None) -> int:
     """LLM 调用并发数（翻译/润色/LLM 断句）。"""
     if explicit is not None:
         return _clamp(explicit, 1, MAX_API_WORKERS, DEFAULT_API_WORKERS)
     value = load_key_or("api.max_workers")
-    if value is None:
-        value = _legacy()
     return _clamp(value, 1, MAX_API_WORKERS, DEFAULT_API_WORKERS)
 
 
@@ -66,6 +56,4 @@ def local_workers(explicit=None) -> int:
     if explicit is not None:
         return _clamp(explicit, 1, MAX_LOCAL_WORKERS, default)
     value = load_key_or("local.max_workers")
-    if value is None:
-        value = _legacy()
     return _clamp(value, 1, MAX_LOCAL_WORKERS, default)

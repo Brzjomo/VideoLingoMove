@@ -32,15 +32,9 @@ class TestApiWorkers(unittest.TestCase):
     def test_explicit_wins(self):
         self.assertEqual(resolve({"api.max_workers": 3}, workers.api_workers, explicit=6), 6)
 
-    def test_legacy_reasonable_value(self):
-        self.assertEqual(resolve({"max_workers": 4}, workers.api_workers), 4)
-
-    def test_legacy_1000_is_ignored(self):
+    def test_legacy_key_is_ignored(self):
+        self.assertEqual(resolve({"max_workers": 4}, workers.api_workers), 8)
         self.assertEqual(resolve({"max_workers": 1000}, workers.api_workers), 8)
-
-    def test_new_key_wins_over_legacy(self):
-        values = {"api.max_workers": 2, "max_workers": 4}
-        self.assertEqual(resolve(values, workers.api_workers), 2)
 
     def test_bad_value_falls_back(self):
         self.assertEqual(resolve({"api.max_workers": "abc"}, workers.api_workers), 8)
