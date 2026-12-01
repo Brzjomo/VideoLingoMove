@@ -1,0 +1,101 @@
+# 更新日志
+
+## v4.1.0 — 2026-12-01
+
+以“能稳定跑完、结果可交付”为主的更新，集中在模型下载、字幕切分/对齐与结果目录。
+
+### 新增
+
+- **结果目录分层**：`results/<视频名>/` 顶层只放与视频同名的双语字幕（译文在上、原文在下），
+  其余 srt/xlsx/成片/台账/日志/task.json 全部收进 `details/`。
+- **字幕回送**：设置里可勾选把双语字幕复制回视频原目录（同名 `.srt`，可选译文/原文在上）。
+- **模型下载进度**：确定进度条 + 已下载/总大小、百分比、实时速度、ETA；慢速时每 5 秒心跳日志；
+  下载中可取消，对话框关闭有保护，不再出现 QThread 崩溃。
+- **并发上限**：`api.max_workers` 可设到 2500（DeepSeek 新并发限制）；旧 `max_workers` 彻底移除。
+
+### 修复
+
+- **源视频零拷贝**：`input_manifest.json` 直接指向源文件，跨盘不再复制整个视频；
+  仅源在 `output/` 内时临时硬链接。
+- **语种不符自动恢复**：选成中文但音频是韩语时，Qwen 自动改用语言检测重试，并写回 auto。
+- **字幕档位识别**：`whisper.language=auto` 时回退到 `detected_language`，不再显示“源 未知/兜底档”。
+- **关闭 LLM 断句真正生效**：翻译模式也尊重开关；无标点长段先机械切分，修复字幕时间戳全部相同。
+- **翻译抗截断**：`api.max_tokens` 默认 8192；条数校验；仍失败时按块对半拆开重译，不再整片失败。
+- **超长句预切**：开启 LLM 断句时也先按标点预切异常长句，避免 8K 输出耗尽导致空响应。
+- **模型管理**：修复 `app/queue.py` 与标准库重名导致的下载报错；打开目录不再静默无反应。
+
+### 变更
+
+- 启动/安装入口收敛为 `Install.bat` + `run_native*.bat` + `installer.py` +
+  `scripts/setup_env.py`；删除 `OneKeyStart.bat`、`install.py`、`launch.py`、
+  `Cleanup.bat`/`cleanup.py` 与遗留 `batch/`。
+- 默认识别语言改为 **auto**，默认只开启 **LLM 断句优化**（仅转录/润色/压制默认关）。
+- 测试增至 445 例。
+
+---
+## v4.0.0 — 2026-11-30
+
+原生桌面版。相对 v3.0.4（fork 基线）是一次方向性重构：去掉浏览器与云端 ASR，
+把 ASR 全部放到本地，并用原生窗口取代 Streamlit。
+
+### 新增
+
+- **原生窗口（PySide6）**：拖拽文件/多文件/目录、任务队列、逐行进度/耗时/费用、
+  日志面板、暂停/停止、结果目录、设置页。
+- **本地 ASR 双后端 + 语言分流**：Qwen3-ASR（1.7B/0.6B）用于中文等；
+  Whisper large-v3 用于日语/韩语（实测 CER 更低）；可强制指定。
+- **语言自动探测**：`asr.backend: auto` 且语言为 auto 时，先探测一次再选后端。
+- **模型管理器**：`core/asr_models.py` + `python -m app.models`
+  （list/download/switch/remove/offline/verify），魔搭优先、断点续传、
+  按 `model.safetensors.index.json` 校验分片；首次启动窗口内向导下载。
+- **费用台账与报表**：读取 API 真实 usage（缓存命中/未命中/输出），按北京时间
+  峰谷自动计价；逐次写入 `output/log/cost_ledger.json`，出片时输出
+  `cost_report.txt` 与窗口费用面板；价目表可在 `config.yaml` 编辑。
+- **防破坏**：`config.yaml` 原子写 + `.bak`；单实例锁；安装器自动建桌面快捷方式；
+  设置页「体检/修复」入口。
+- **队列可编辑且持久化**：删除/清空已完成/重试失败/上移下移，`.state/queue.json` 重开恢复；
+  失败任务也归档（`_failed` + `run.log`）；双击行打开结果，右键打开成片/字幕。
+- **模型下载可取消**：取消后保留 `.part`，下次续传。
+- **下载进度可视化**：确定进度条 + 已下载/总大小、百分比、实时速度、ETA；慢速时每 5 秒心跳日志。
+- **不再复制源视频**：`input_manifest.json` 直接指向源文件，跨盘也零拷贝；源在 `output/` 内时才临时硬链接到 `.input_staging/`。
+- 清理入口统一到「设置 → 清理」（转录缓存 / 结果目录）；删除独立的 `Cleanup.bat` / `cleanup.py`。
+- 测试从 398 增至 449（ASR 路由、模型管理、计价、原生窗口、原子写等）。
+
+### 变更
+
+- 入口统一为 `run_native.bat` / `run_native.bat` / `python app/main.py`；
+  `app/main.py` 改为预检 + 启动原生窗口 + 日志 tee。
+- `TaskRunner` 从 `st_components` 移到 `core/task_runner.py`（网页版垫片随后删除）。
+- `step1_ytdlp.py → step1_input.py`、`step2_whisperX.py → step2_asr.py`（旧名保留兼容垫片）。
+- 计费只保留 `pricing` 台账：删除 `easy_util` 里的 token 计数与按字数估算。
+- 音频抽取只生成 `raw.mp3`（不再生成火山专用 `raw.wav`）。
+- ASR 缓存键加入后端与模型，切换后端不再误命中旧缓存。
+
+### 移除
+
+- Streamlit 界面（`st.py`、`st_components/`）与 `AudioExtract/`；
+- 批处理（`batch/`），由窗口队列取代；
+- 火山引擎 ASR 与 TOS 上传（`volcano_asr.py`、`tos_service.py`）；
+- yt-dlp URL 下载；
+- 配置项 `asr_engine` / `volcano_asr` / `tos` / `youtube` / `ytb_resolution`。
+
+### 修复
+
+- Qwen 强制对齐在长片段上出现「一个词占几十秒」：移植上游分窗（180s）+
+  `speech_edges` 语音边界裁剪 + 对齐时间夹紧。
+- 半截模型目录被误判为可用（只有 `config.json` 也算完整）：改为逐分片校验。
+- 切换 ASR 后端/档位后仍复用旧字幕：缓存键纳入后端与模型。
+- 手动改识别语言后提示词/断句仍用旧语种：统一 `get_source_language()` 解析。
+
+### 已知限制
+
+- 仅 Windows 为主要支持平台；没有 PyInstaller 单文件包（便携=整个项目目录）。
+- 仅转录 + 关闭 LLM 断句时字幕条可能偏长。
+- 价目表默认按 `deepseek-flash` 计价（当前 DeepSeek 只提供 flash）；换用其他模型名且未收录时
+  会打印提示，请在 `pricing.models` 补价格。
+
+---
+
+## v3.0.4 及更早
+
+见 Git 历史与上游 [Huanshere/VideoLingo](https://github.com/Huanshere/VideoLingo)。

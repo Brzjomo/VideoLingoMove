@@ -211,6 +211,8 @@ ffmpeg-master-latest-win64-gpl/
 
 # 文档默认不入库，但工程文档 devdocs/ 必须有例外（顺序不能颠倒）
 *.md
+!README.md
+!CHANGELOG.md
 !devdocs/
 !devdocs/**/*.md
 # ASR 基准输出（scripts/bench_*.py）
