@@ -376,6 +376,21 @@ class TestMergeBrokenCuts(unittest.TestCase):
                                       join_leading_particles=False)
         self.assertEqual(len(merged), 2)
 
+    def test_japanese_word_suffix_is_merged(self):
+        """可能|性、出力|品 这类复合词中间，即使 spaCy 认为是 token 边界也要并回。"""
+        lines = ["実際に製作する場合だったら僕はもうこの黒のまま採用している可能",
+                 "性も十分ありますね。"]
+        merged = ss.merge_broken_cuts(lines, lambda text: set(range(len(text) + 1)),
+                                      language="ja")
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0], lines[0] + lines[1])
+
+    def test_japanese_suffix_rule_does_not_apply_to_chinese(self):
+        lines = ["采用这个黑色的可能", "性也很大。"]
+        merged = ss.merge_broken_cuts(lines, lambda text: set(range(len(text) + 1)),
+                                      language="zh")
+        self.assertEqual(len(merged), 2)
+
     def test_blank_lines_are_skipped(self):
         merged = ss.merge_broken_cuts(["A文です。", "  ", "B文です。"],
                                       lambda text: set(range(len(text) + 1)))

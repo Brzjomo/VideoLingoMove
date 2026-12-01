@@ -580,7 +580,8 @@ def strip_terminal_punctuation(text) -> str:
 
 
 def merge_broken_cuts(lines: Iterable[str], boundary_offsets, *,
-                      join_leading_particles: bool = True) -> List[str]:
+                      join_leading_particles: bool = True,
+                      language: Optional[str] = None) -> List[str]:
     """把"切在词中"的相邻行并回去（2026-09-20 实测事故的**治本**守卫）。
 
     事故链条：`step3_1`（纯规则切分，**没有提示词可管**）把
@@ -594,6 +595,12 @@ def merge_broken_cuts(lines: Iterable[str], boundary_offsets, *,
     辅助信号：下一行以日语助词/接续（`て/で/に/を/は/が/と/も/…`）开头时，即使
     看似在 token 边界上也判为坏切点（"…とし | て…" 这种正是如此）。
     """
+    if language is None:
+        try:
+            from core.config_utils import get_source_language
+            language = get_source_language()
+        except Exception:
+            language = ""
     result: List[str] = []
     for raw in lines:
         line = str(raw).strip()
@@ -611,6 +618,11 @@ def merge_broken_cuts(lines: Iterable[str], boundary_offsets, *,
             ok = True                       # 拿不到边界信息就不动（宁可少并）
         if ok and join_leading_particles and _starts_with_particle(line):
             ok = False
+        if (ok and language == "ja" and line[:1] in _JAPANESE_WORD_SUFFIXES
+                and previous[-1:] and chr(0x4E00) <= previous[-1] <= chr(0x9FFF)):
+            # 可能|性、出力|品 这类切在复合词中间：spaCy 也常把两个汉字当独立 token，
+            # 单靠边界集合拦不住，用日语后缀字再兜一层。
+            ok = False
         if ok:
             result.append(line)
         else:
@@ -620,6 +632,7 @@ def merge_broken_cuts(lines: Iterable[str], boundary_offsets, *,
 
 #: 日语里"以此开头的行 = 从词中间被劈开"的字符（助词/接续/促音/长音/小假名）
 _LEADING_PARTICLES = set("てでにをはがともへのやかねよなずせさりっーゃゅょぁぃぅぇぉ")
+_JAPANESE_WORD_SUFFIXES = set("性品化者的")
 
 
 def _starts_with_particle(line: str) -> bool:
