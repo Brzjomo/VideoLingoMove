@@ -24,14 +24,25 @@ class TestPrepareWorkspace(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_copies_input_and_writes_manifest(self):
+    def test_uses_source_in_place_and_writes_manifest(self):
         target, media_type = engine.prepare_workspace(self.video, workspace=str(self.workspace))
         self.assertEqual(media_type, "video")
+        self.assertEqual(target, self.video.resolve(), "跨盘/同盘都不应复制源文件")
         self.assertTrue(target.is_file())
         self.assertEqual(target.read_bytes(), b"video-bytes")
         manifest = json.loads((self.workspace / "input_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["type"], "video")
-        self.assertIn("clip one.mp4", str(manifest["path"]).replace("\\", "/"))
+        self.assertEqual(Path(manifest["path"]), self.video.resolve())
+
+    def test_source_inside_workspace_is_staged_before_clearing(self):
+        nested = self.workspace / "nested" / "clip.mp4"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"nested-bytes")
+        target, _ = engine.prepare_workspace(nested, workspace=str(self.workspace))
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.read_bytes(), b"nested-bytes")
+        self.assertIn(".input_staging", target.parts)
+        self.assertFalse(nested.exists(), "工作区应被清空")
 
     def test_clears_previous_workspace(self):
         stale = self.workspace / "old.srt"

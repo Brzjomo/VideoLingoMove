@@ -234,3 +234,5 @@ config.yaml.*.tmp
 /.state/
 
 /dist/
+
+/.input_staging/

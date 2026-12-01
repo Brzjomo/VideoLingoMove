@@ -68,31 +68,57 @@ def _materialize(source: Path, target: Path) -> None:
         shutil.copy2(source, target)
 
 
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
 def prepare_workspace(source: Path, workspace: str = "output") -> Tuple[Path, str]:
-    """清空工作区并把输入放进去；返回 (工作区内的媒体路径, video/audio)。"""
+    """清空工作区，并让清单直接指向源文件（跨盘不再复制整个视频）。
+
+    返回 (供下游读取的媒体路径, video/audio)。只有源文件本身就在 `output/` 内时，
+    才先硬链接到 `.input_staging/`（否则清空工作区会把源删掉）。
+    """
     try:  # 无头运行（命令行/测试）也要拿到项目内 ffmpeg 与缓存目录
         import runtime_libraries
 
         runtime_libraries.setup()
     except Exception:
         pass
-    from core.step1_input import sanitize_filename, write_input_manifest
+    from core.step1_input import write_input_manifest
 
-    source = Path(source)
+    source = Path(source).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"源文件不存在：{source}")
     work = Path(workspace)
+    work_abs = work.resolve()
+
+    if _is_within(source, work_abs):
+        staging = work_abs.parent / ".input_staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        media_for_manifest = staging / source.name
+        _materialize(source, media_for_manifest)
+    else:
+        media_for_manifest = source
+
     if work.exists():
         shutil.rmtree(work, ignore_errors=True)
     (work / "audio").mkdir(parents=True, exist_ok=True)
     (work / "log").mkdir(parents=True, exist_ok=True)
 
-    name = sanitize_filename(source.name)
-    target = work / name
-    _materialize(source, target)
-
     audio_formats = {str(item).lower() for item in (load_key_or("allowed_audio_formats", []) or [])}
     media_type = "audio" if source.suffix.lower().lstrip(".") in audio_formats else "video"
-    write_input_manifest(str(target), media_type, save_path=str(work))
-    return target, media_type
+    write_input_manifest(str(media_for_manifest), media_type, save_path=str(work))
+    return media_for_manifest, media_type
+
+
+def _cleanup_staging(workspace: str = "output") -> None:
+    """删除 prepare_workspace 为“源在 output 内”准备的临时硬链接。"""
+    staging = Path(workspace).resolve().parent / ".input_staging"
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 def _burn_enabled() -> bool:
@@ -261,4 +287,5 @@ def run_task(
         log(f"完成：{source.name}（{result.seconds:.0f}s，约 {result.amount:.3f} 元）")
     else:
         log(f"失败：{source.name}：{result.error}")
+    _cleanup_staging(workspace)
     return result
