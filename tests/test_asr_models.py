@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -301,11 +302,14 @@ class TestWhisperDownloads(unittest.TestCase):
             values = {"asr.model_dir": str(Path(tmp) / "qwen"), "model_dir": str(base),
                       "asr.offline_dir": ""}
 
-            def fake_modelscope(spec, target, log, cancel=None):
+            def fake_modelscope(spec, target, log, cancel=None, state=None):
                 target.mkdir(parents=True, exist_ok=True)
                 for name in ("config.json", "preprocessor_config.json"):
                     (target / name).write_bytes(b"{}")
                 (target / "pytorch_model.bin").write_bytes(b"w")
+                if state is not None:
+                    state["total"] = 100
+                    state["file"] = "pytorch_model.bin"
 
             with TempConfig(values), \
                     mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]), \
@@ -314,6 +318,29 @@ class TestWhisperDownloads(unittest.TestCase):
             self.assertEqual(path, base / "align" / "ja")
             self.assertTrue(asr_models.align_ready("ja"))
 
+    def test_download_reports_progress_and_heartbeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            values = {"asr.model_dir": str(Path(tmp) / "qwen"), "model_dir": str(Path(tmp) / "base"),
+                      "asr.offline_dir": ""}
+            events, logs = [], []
+
+            def fake_modelscope(spec, target, log, cancel=None, state=None):
+                state["total"] = 1000
+                state["file"] = "model.bin"
+                (target / "config.json").write_bytes(b"{}")
+                (target / "preprocessor_config.json").write_bytes(b"{}")
+                time.sleep(1.2)
+                (target / "pytorch_model.bin").write_bytes(b"x" * 1000)
+
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]), \
+                    mock.patch.object(asr_models, "_download_modelscope", side_effect=fake_modelscope):
+                asr_models.download("align-ja", source="modelscope",
+                                    log=logs.append,
+                                    progress=lambda d, t, n, s: events.append((d, t, n, s)))
+            self.assertTrue(events)
+            self.assertTrue(any(total == 1000 for _, total, _, _ in events))
+            self.assertTrue(any(line.startswith("[download]") for line in logs), logs)
     def test_download_skips_when_hf_snapshot_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             hf = Path(tmp) / "hf"

@@ -22,9 +22,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -290,7 +292,8 @@ def required_ready() -> bool:
 
 
 def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], None],
-                        cancel: Optional[Callable[[], bool]] = None) -> None:
+                        cancel: Optional[Callable[[], bool]] = None,
+                        state: Optional[dict] = None) -> None:
     import requests
 
     response = requests.get(MODELSCOPE_FILES_API.format(repo=spec.repo), timeout=30)
@@ -303,12 +306,16 @@ def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], Non
         files = [item for item in files
                  if not any(token in str(item["Path"]) for token in ignored)]
     total = sum(int(item.get("Size") or 0) for item in files)
+    if state is not None:
+        state["total"] = total
     log(f"[modelscope] {spec.repo}：{len(files)} 个文件，共 {total / 1e9:.2f} GB")
 
     for item in files:
         if cancel is not None and cancel():
             raise DownloadCancelled("下载已取消")
         path = str(item["Path"])
+        if state is not None:
+            state["file"] = path
         size = int(item.get("Size") or 0)
         destination = target / path
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -352,10 +359,108 @@ def download_target(spec: ModelSpec) -> Path:
     return model_root() / spec.folder
 
 
-def _download_huggingface(spec: ModelSpec, target: Path, log: Callable[[str], None]) -> None:
+
+
+def _human_bytes(value: float) -> str:
+    value = float(value or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def _human_eta(seconds: float) -> str:
+    seconds = max(float(seconds or 0), 0)
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f}m"
+    return f"{seconds / 3600:.1f}h"
+
+
+def _newest_name(target: Path) -> str:
+    newest, newest_mtime = "", -1.0
+    try:
+        for item in target.rglob("*"):
+            try:
+                if item.is_file():
+                    mtime = item.stat().st_mtime
+                    if mtime > newest_mtime:
+                        newest, newest_mtime = item.name, mtime
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return newest
+
+
+def _format_download_line(done: int, total: int, speed: float, current: str) -> str:
+    text = f"[download] {_human_bytes(done)}"
+    if total:
+        text += f" / {_human_bytes(total)}（{done / total * 100:.1f}%）"
+    text += f" · {_human_bytes(speed)}/s"
+    if total and speed > 0:
+        text += f" · 剩 {_human_eta((total - done) / speed)}"
+    if current:
+        text += f" · {Path(current).name}"
+    return text
+
+
+def _progress_monitor(target: Path, state: dict, progress, log,
+                      stop: threading.Event) -> None:
+    """每秒汇报已下载字节/速度；慢速或卡住时也有心跳日志。"""
+    last_done, last_time = 0, time.monotonic()
+    speed, last_log = 0.0, 0.0
+    while not stop.wait(1.0):
+        done = _dir_size(target)
+        now = time.monotonic()
+        instant = max(done - last_done, 0) / max(now - last_time, 1e-6)
+        speed = instant if speed == 0 else speed * 0.7 + instant * 0.3
+        total = int(state.get("total") or 0)
+        current = state.get("file") or _newest_name(target)
+        try:
+            if progress is not None:
+                progress(done, total, current, speed)
+        except Exception:
+            pass
+        if now - last_log >= 5:
+            try:
+                log(_format_download_line(done, total, speed, current))
+            except Exception:
+                pass
+            last_log = now
+        last_done, last_time = done, now
+    try:
+        if progress is not None:
+            progress(_dir_size(target), int(state.get("total") or 0),
+                     state.get("file", ""), 0.0)
+    except Exception:
+        pass
+
+def _download_huggingface(spec: ModelSpec, target: Path, log: Callable[[str], None],
+                           state: Optional[dict] = None) -> None:
     from huggingface_hub import snapshot_download
 
     log(f"[huggingface] {spec.repo}（国内可能很慢，可先试 --source modelscope）")
+    if state is not None:
+        state["file"] = "HuggingFace"
+        try:
+            from huggingface_hub import HfApi
+
+            info = HfApi().model_info(spec.repo, files_metadata=True)
+            ignored = (["flax_model*", "tf_model*", "*.msgpack", "*.h5", "*.ot", "*.onnx"]
+                       if spec.kind == "align" else [])
+            total = 0
+            for item in (info.siblings or []):
+                name = str(getattr(item, "rfilename", "") or "")
+                if any(fnmatch.fnmatch(name, pattern) for pattern in ignored):
+                    continue
+                total += int(getattr(item, "size", 0) or 0)
+            if total:
+                state["total"] = total
+        except Exception:
+            pass
     kwargs = dict(repo_id=spec.repo, local_dir=str(target))
     if spec.kind == "align":
         # 对齐仓库里常带 1.27GB 的 flax 权重，PyTorch 用不上
@@ -367,8 +472,13 @@ def _download_huggingface(spec: ModelSpec, target: Path, log: Callable[[str], No
 
 
 def download(key: str, source: str = "auto", log: Callable[[str], None] = print,
-             cancel: Optional[Callable[[], bool]] = None) -> Path:
-    """下载/续传一个模型，返回其目录。`source`：auto/modelscope/hf。"""
+             cancel: Optional[Callable[[], bool]] = None,
+             progress: Optional[Callable[[int, int, str, float], None]] = None) -> Path:
+    """下载/续传一个模型，返回其目录。
+
+    `progress(done, total, current_file, bytes_per_second)` 每秒回调一次；
+    `total` 未知时为 0。慢速/卡住时也会通过 log 每 5 秒发一次心跳。
+    """
     spec = MODELS.get(key)
     if spec is None:
         raise KeyError(f"未知模型 {key!r}，可选：{sorted(MODELS)}")
@@ -376,6 +486,9 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print,
     existing = model_path(spec)
     if existing is not None:
         log(f"[skip] {key} 已就绪：{existing}")
+        if progress is not None:
+            size = _dir_size(existing)
+            progress(size, size, existing.name, 0.0)
         return existing
     if cancel is not None and cancel():
         raise DownloadCancelled("下载已取消")
@@ -385,22 +498,39 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print,
         log(f"[resume] 发现未完成的目录，续传：{target}")
     target.mkdir(parents=True, exist_ok=True)
 
-    if source in ("auto", "modelscope"):
-        try:
-            _download_modelscope(spec, target, log, cancel)
-        except DownloadCancelled:
-            raise
-        except Exception as error:
-            if source == "modelscope":
+    state: dict = {"total": 0, "file": ""}
+    stop = threading.Event()
+    monitor = None
+    if progress is not None:
+        monitor = threading.Thread(target=_progress_monitor,
+                                   args=(target, state, progress, log, stop), daemon=True)
+        monitor.start()
+    try:
+        if source in ("auto", "modelscope"):
+            try:
+                _download_modelscope(spec, target, log, cancel, state=state)
+            except DownloadCancelled:
                 raise
-            log(f"[warn] 魔搭下载失败（{type(error).__name__}: {error}），回退 HuggingFace")
-            _download_huggingface(spec, target, log)
-    elif source == "hf":
-        if cancel is not None and cancel():
-            raise DownloadCancelled("下载已取消")
-        _download_huggingface(spec, target, log)
-    else:
-        raise ValueError(f"source 只能是 auto/modelscope/hf，收到 {source!r}")
+            except Exception as error:
+                if source == "modelscope":
+                    raise
+                log(f"[warn] 魔搭下载失败（{type(error).__name__}: {error}），回退 HuggingFace")
+                _download_huggingface(spec, target, log, state=state)
+        elif source == "hf":
+            if cancel is not None and cancel():
+                raise DownloadCancelled("下载已取消")
+            _download_huggingface(spec, target, log, state=state)
+        else:
+            raise ValueError(f"source 只能是 auto/modelscope/hf，收到 {source!r}")
+    finally:
+        stop.set()
+        if monitor is not None:
+            monitor.join(timeout=2)
+        if progress is not None:
+            try:
+                progress(_dir_size(target), int(state.get("total") or 0), "", 0.0)
+            except Exception:
+                pass
 
     if not is_complete_model(spec, target):
         raise RuntimeError(

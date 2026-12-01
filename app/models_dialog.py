@@ -1,7 +1,7 @@
 """模型管理对话框：看状态、下载缺失模型、首次启动引导。
 
 下载走 `core.asr_models`（魔搭优先、断点续传、分片校验），在 QThread 里跑，
-进度通过 `download(log=...)` 的日志回调显示；不阻塞 UI。
+进度通过 `download(progress=...)` 每秒回调显示（字节/速度/ETA），不阻塞 UI。
 """
 
 from __future__ import annotations
@@ -21,10 +21,28 @@ from core import asr_models
 from core.config_utils import update_key
 
 
+def _human_bytes(value: float) -> str:
+    value = float(value or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def _human_eta(seconds: float) -> str:
+    seconds = max(float(seconds or 0), 0)
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f}m"
+    return f"{seconds / 3600:.1f}h"
+
 class DownloadWorker(QThread):
     log = Signal(str)
     one_done = Signal(str, bool, str)
     all_done = Signal(bool)
+    progress = Signal(float, float, str, float)
 
     def __init__(self, keys, source="auto", parent=None):
         super().__init__(parent)
@@ -43,8 +61,11 @@ class DownloadWorker(QThread):
                 ok_all = False
                 break
             try:
-                asr_models.download(key, source=self.source, log=self.log.emit,
-                                    cancel=self._cancel.is_set)
+                asr_models.download(
+                    key, source=self.source, log=self.log.emit,
+                    cancel=self._cancel.is_set,
+                    progress=lambda done, total, name, speed: self.progress.emit(
+                        float(done), float(total), str(name), float(speed)))
                 self.one_done.emit(key, True, "")
             except asr_models.DownloadCancelled:
                 ok_all = False
@@ -90,9 +111,14 @@ class ModelsDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         self.progress = QProgressBar()
-        self.progress.setRange(0, 0)  # 不确定进度：下载日志按 512MB 报一次
+        self.progress.setRange(0, 0)
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
+
+        self.download_label = QLabel("")
+        self.download_label.setWordWrap(True)
+        self.download_label.setVisible(False)
+        layout.addWidget(self.download_label)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -246,11 +272,15 @@ class ModelsDialog(QDialog):
         self.log_view.clear()
         self.log_view.setVisible(True)
         self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.download_label.setText("准备下载…")
+        self.download_label.setVisible(True)
         self._download_keys = list(keys)
         self.worker = DownloadWorker(keys, parent=self)
         self.worker.log.connect(self._append_log)
         self.worker.one_done.connect(self._one_done)
         self.worker.all_done.connect(self._all_done)
+        self.worker.progress.connect(self._on_download_progress)
         self.worker.start()
         self.btn_missing.setEnabled(False)
         self.btn_all.setEnabled(False)
@@ -262,6 +292,24 @@ class ModelsDialog(QDialog):
             if line.strip():
                 self.log_view.appendPlainText(line.rstrip())
 
+
+    def _on_download_progress(self, done: float, total: float, current: str,
+                              speed: float) -> None:
+        done, total, speed = int(done), int(total), float(speed)
+        if total > 0:
+            self.progress.setRange(0, 1000)
+            self.progress.setValue(min(1000, int(done / total * 1000)))
+            text = f"{_human_bytes(done)} / {_human_bytes(total)}（{done / total * 100:.1f}%）"
+            if speed > 0:
+                text += f" · {_human_bytes(speed)}/s · 剩 {_human_eta((total - done) / speed)}"
+        else:
+            self.progress.setRange(0, 0)
+            text = f"已下载 {_human_bytes(done)}"
+            if speed > 0:
+                text += f" · {_human_bytes(speed)}/s"
+        if current:
+            text += f" · {os.path.basename(current)}"
+        self.download_label.setText(text)
     def _one_done(self, key: str, ok: bool, error: str) -> None:
         label = asr_models.MODELS[key].label if key in asr_models.MODELS else key
         self._append_log(("✅ " if ok else "❌ ") + label + ("" if ok else f"：{error}"))
@@ -276,6 +324,7 @@ class ModelsDialog(QDialog):
     def _all_done(self, ok: bool) -> None:
         self.worker = None
         self.progress.setVisible(False)
+        self.download_label.setVisible(False)
         self.btn_cancel_download.setEnabled(False)
         self.refresh()
         if ok:

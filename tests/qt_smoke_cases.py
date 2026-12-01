@@ -64,6 +64,9 @@ def main() -> int:
         dialog = ModelsDialog()
         assert dialog.table.rowCount() >= 7
         dialog.table.selectRow(0)
+        dialog._on_download_progress(1.5e9, 3e9, "model.bin", 10e6)
+        assert dialog.progress.value() == 500, dialog.progress.value()
+        assert "MB/s" in dialog.download_label.text()
         from unittest import mock
 
         with mock.patch("app.models_dialog.os.startfile") as start:
