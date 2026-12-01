@@ -177,6 +177,17 @@ def resolve_whisper_model(model_name: str, model_dir: str) -> str:
     优先用本地已下载且**完整**的目录（避免重复联网 / 避免半成品目录），
     否则返回原始名字，由 whisperx 下载到 model_dir。
     """
+    # 先看模型管理器登记过的本地副本（含 HF 缓存里的 snapshot）
+    try:
+        from core.asr_models import local_whisper_path
+
+        managed = local_whisper_path(model_name)
+        if managed is not None:
+            rprint(f"[green]📥 Loading local WHISPER model (managed):[/green] {managed} ...")
+            return str(managed)
+    except Exception:
+        pass
+
     candidates = []
     if os.path.isdir(model_name):
         candidates.append(model_name)  # 调用方直接给了路径

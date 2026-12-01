@@ -208,3 +208,147 @@ class TestActions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestWhisperAndAlign(unittest.TestCase):
+    """Whisper 权重（faster-whisper）与 wav2vec2 对齐模型的发现/完整性。"""
+
+    def _whisper_dir(self, root: Path, name="whisper-large-v3"):
+        folder = root / name
+        folder.mkdir(parents=True)
+        for filename in ("config.json", "model.bin", "tokenizer.json"):
+            (folder / filename).write_bytes(b"x" * 16)
+        return folder
+
+    def _align_dir(self, base: Path, lang="ja"):
+        folder = base / "align" / lang
+        folder.mkdir(parents=True)
+        for filename in ("config.json", "preprocessor_config.json"):
+            (folder / filename).write_bytes(b"{}")
+        (folder / "pytorch_model.bin").write_bytes(b"w" * 16)
+        return folder
+
+    def test_whisper_local_folder_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            folder = self._whisper_dir(root)
+            values = {"asr.model_dir": str(root), "model_dir": str(Path(tmp) / "base"), "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]):
+                self.assertEqual(asr_models.model_path(asr_models.MODELS["whisper-large-v3"]), folder)
+                self.assertTrue(asr_models.whisper_ready("ja"))
+
+    def test_whisper_hf_snapshot_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hf = Path(tmp) / "hf"
+            snap = hf / "models--Systran--faster-whisper-large-v3" / "snapshots" / "abc"
+            snap.mkdir(parents=True)
+            for filename in ("config.json", "model.bin", "tokenizer.json"):
+                (snap / filename).write_bytes(b"x")
+            values = {"asr.model_dir": str(Path(tmp) / "models"), "model_dir": "", "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[hf]):
+                self.assertEqual(asr_models.model_path(asr_models.MODELS["whisper-large-v3"]), snap)
+
+    def test_whisper_incomplete_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            folder = root / "whisper-large-v3"
+            folder.mkdir(parents=True)
+            (folder / "config.json").write_bytes(b"{}")
+            values = {"asr.model_dir": str(root), "model_dir": "", "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]):
+                self.assertIsNone(asr_models.model_path(asr_models.MODELS["whisper-large-v3"]))
+
+    def test_align_uses_model_dir_align_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            folder = self._align_dir(base, "ja")
+            values = {"asr.model_dir": str(Path(tmp) / "qwen"), "model_dir": str(base), "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]):
+                spec = asr_models.MODELS["align-ja"]
+                self.assertEqual(asr_models.candidate_dirs(spec)[0], folder)
+                self.assertEqual(asr_models.model_path(spec), folder)
+                self.assertTrue(asr_models.align_ready("ja"))
+                self.assertFalse(asr_models.align_ready("ko"))
+
+    def test_local_whisper_path_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "models"
+            folder = self._whisper_dir(root)
+            values = {"asr.model_dir": str(root), "model_dir": "", "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]):
+                for alias in ("large-v3", "whisper-large-v3", "Systran/faster-whisper-large-v3"):
+                    self.assertEqual(asr_models.local_whisper_path(alias), folder)
+                self.assertIsNone(asr_models.local_whisper_path("medium"))
+
+    def test_download_target_for_align(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            values = {"asr.model_dir": str(Path(tmp) / "qwen"), "model_dir": str(base), "asr.offline_dir": ""}
+            with TempConfig(values):
+                self.assertEqual(
+                    asr_models.download_target(asr_models.MODELS["align-ko"]),
+                    base / "align" / "ko",
+                )
+
+class TestWhisperDownloads(unittest.TestCase):
+    def test_download_align_writes_expected_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            values = {"asr.model_dir": str(Path(tmp) / "qwen"), "model_dir": str(base),
+                      "asr.offline_dir": ""}
+
+            def fake_modelscope(spec, target, log):
+                target.mkdir(parents=True, exist_ok=True)
+                for name in ("config.json", "preprocessor_config.json"):
+                    (target / name).write_bytes(b"{}")
+                (target / "pytorch_model.bin").write_bytes(b"w")
+
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]), \
+                    mock.patch.object(asr_models, "_download_modelscope", side_effect=fake_modelscope):
+                path = asr_models.download("align-ja", source="modelscope")
+            self.assertEqual(path, base / "align" / "ja")
+            self.assertTrue(asr_models.align_ready("ja"))
+
+    def test_download_skips_when_hf_snapshot_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hf = Path(tmp) / "hf"
+            snap = hf / "models--Systran--faster-whisper-large-v3" / "snapshots" / "abc"
+            snap.mkdir(parents=True)
+            for name in ("config.json", "model.bin", "tokenizer.json"):
+                (snap / name).write_bytes(b"x")
+            values = {"asr.model_dir": str(Path(tmp) / "models"), "model_dir": "",
+                      "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[hf]), \
+                    mock.patch.object(asr_models, "_download_modelscope") as ms, \
+                    mock.patch.object(asr_models, "_download_huggingface") as hf_dl:
+                path = asr_models.download("whisper-large-v3")
+            self.assertEqual(path, snap)
+            ms.assert_not_called()
+            hf_dl.assert_not_called()
+
+    def test_remove_whisper_cleans_hf_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hf = Path(tmp) / "hf"
+            cache = hf / "models--Systran--faster-whisper-large-v3"
+            (cache / "snapshots" / "abc").mkdir(parents=True)
+            (cache / "snapshots" / "abc" / "model.bin").write_bytes(b"x")
+            values = {"asr.model_dir": str(Path(tmp) / "models"), "model_dir": "",
+                      "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[hf]):
+                self.assertTrue(asr_models.remove("whisper-large-v3"))
+            self.assertFalse(cache.exists())
+
+
+class TestStatusIncludesWhisper(unittest.TestCase):
+    def test_registry_has_all_kinds(self):
+        kinds = {spec.kind for spec in asr_models.MODELS.values()}
+        self.assertEqual(kinds, {"qwen", "whisper", "align"})
+        self.assertIn("whisper-large-v3", asr_models.MODELS)
+        self.assertIn("align-ja", asr_models.MODELS)

@@ -345,14 +345,24 @@ class MainWindow(QMainWindow):
         try:
             from core import asr_models
 
+            backend = str(asr_models._config("asr.backend", "auto")).lower()
+            language = str(asr_models._config("whisper.language", "")).lower()
             active = str(asr_models._config("asr.qwen_model", "1.7b"))
-            if asr_models.ready_for(active):
+            missing = []
+            if backend in ("auto", "qwen") and not asr_models.ready_for(active):
+                missing.append("Qwen3-ASR")
+            if backend == "whisper" or (backend == "auto" and language[:2] in ("ja", "ko")):
+                if not asr_models.whisper_ready(language):
+                    missing.append("Whisper")
+                elif not asr_models.align_ready(language):
+                    missing.append("Whisper 对齐模型")
+            if not missing:
                 return
         except Exception:
             return
         from app.models_dialog import ModelsDialog
 
-        self.append_log("检测到本地 ASR 模型缺失，已打开模型下载向导。")
+        self.append_log(f"检测到本地 ASR 模型缺失（{'、'.join(missing)}），已打开模型下载向导。")
         ModelsDialog(self, startup=True).exec()
 
     def open_settings(self) -> None:

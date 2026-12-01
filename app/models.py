@@ -76,9 +76,11 @@ def cmd_list(args) -> int:
 
 def cmd_download(args) -> int:
     keys = list(args.keys)
-    if not keys or keys == ["all"]:
-        keys = [key for key, spec in asr_models.MODELS.items() if not spec.required]
-        keys.append("aligner")
+    if not keys:
+        active = str(asr_models._config("asr.qwen_model", "1.7b"))
+        keys = [active, "aligner"]
+    elif keys == ["all"]:
+        keys = [key for key, item in asr_models.status().items() if item["state"] != "ok"]
     failures = []
     for key in keys:
         try:

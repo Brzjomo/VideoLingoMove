@@ -46,6 +46,12 @@ class ModelSpec:
     approx_gb: float
     required: bool
     label: str
+    #: qwen（默认，Qwen3-ASR/对齐）/ whisper（faster-whisper 权重）/ align（wav2vec2 对齐）
+    kind: str = "qwen"
+    #: align 专用：ISO 语言码，决定 `<model_dir>/align/<lang>/` 落点
+    language: Optional[str] = None
+    #: 用户可能用这些名字引用同一个模型（如 whisper.model=large-v3）
+    aliases: tuple = ()
 
 
 MODELS.update({
@@ -55,6 +61,21 @@ MODELS.update({
                       "Qwen3-ASR 0.6B（省显存，约 2.5GB）"),
     "aligner": ModelSpec("aligner", "Qwen/Qwen3-ForcedAligner-0.6B", "Qwen3-ForcedAligner-0.6B",
                          1.84, True, "Qwen3-ForcedAligner 0.6B（时间轴对齐，必装）"),
+    # 日/韩默认走 Whisper：不预取的话，新机第一次会静默从 HF 拉 3GB。
+    "whisper-large-v3": ModelSpec(
+        "whisper-large-v3", "Systran/faster-whisper-large-v3", "whisper-large-v3",
+        3.10, False, "Whisper large-v3（日/韩识别，约 3.1GB）",
+        kind="whisper", aliases=("large-v3", "faster-whisper-large-v3")),
+    "whisper-zh-punct": ModelSpec(
+        "whisper-zh-punct", "Huan69/Belle-whisper-large-v3-zh-punct-fasterwhisper",
+        "whisper-zh-punct", 3.10, False, "Whisper 中文标点版（强制 whisper 跑中文时用，约 3.1GB）",
+        kind="whisper", aliases=("Belle-whisper-large-v3-zh-punct-fasterwhisper",)),
+    "align-ja": ModelSpec(
+        "align-ja", "jonatasgrosman/wav2vec2-large-xlsr-53-japanese", "", 1.20, False,
+        "日语对齐模型 wav2vec2（约 1.2GB）", kind="align", language="ja"),
+    "align-ko": ModelSpec(
+        "align-ko", "kresnik/wav2vec2-large-xlsr-korean", "", 1.20, False,
+        "韩语对齐模型 wav2vec2（约 1.2GB）", kind="align", language="ko"),
 })
 
 
@@ -93,17 +114,84 @@ def legacy_roots() -> list:
     ]
 
 
+def align_root() -> Path:
+    """wav2vec2 对齐模型的落点：`<model_dir>/align/<lang>/`（whisperx 约定）。"""
+    return Path(str(_config("model_dir", "./_model_cache"))).expanduser() / "align"
+
+
+def hf_cache_roots() -> list:
+    """HuggingFace 缓存根（whisper 权重通常已经在这里）。"""
+    roots = []
+    env = os.environ.get("HF_HOME")
+    if env:
+        roots.append(Path(env).expanduser())
+    roots.append(Path(str(_config("model_dir", "./_model_cache"))).expanduser())
+    roots.append(Path("_model_cache"))
+    seen = []
+    for root in roots:
+        if root not in seen:
+            seen.append(root)
+    return seen
+
+
+def _hf_snapshot(spec: ModelSpec) -> Optional[Path]:
+    """HF 缓存里该仓库的一个完整 snapshot（`models--org--name/snapshots/<hash>`）。"""
+    cache_name = "models--" + spec.repo.replace("/", "--")
+    for root in hf_cache_roots():
+        snapshots = root / cache_name / "snapshots"
+        if not snapshots.is_dir():
+            continue
+        for snapshot in sorted(snapshots.iterdir(), reverse=True):
+            if snapshot.is_dir() and _files_ok(spec, snapshot):
+                return snapshot
+    return None
+
+
+def _files_ok(spec: ModelSpec, path: Path) -> bool:
+    """按模型类型校验关键文件是否非空。"""
+    path = Path(path)
+    if spec.kind == "whisper":
+        required = ("config.json", "model.bin", "tokenizer.json")
+    elif spec.kind == "align":
+        required = ("config.json", "preprocessor_config.json")
+    else:
+        return is_complete(path)
+    if not all((path / name).is_file() and (path / name).stat().st_size > 0 for name in required):
+        return False
+    if spec.kind == "align":
+        weights = ("pytorch_model.bin", "model.safetensors")
+        return any((path / name).is_file() and (path / name).stat().st_size > 0 for name in weights)
+    if any(path.rglob("*.part")):
+        return False
+    return True
+
+
+def is_complete_model(spec: ModelSpec, path: Path) -> bool:
+    """类型感知的完整性判断（qwen 用分片校验，whisper/align 看关键文件）。"""
+    path = Path(path)
+    if spec.kind == "qwen":
+        return is_complete(path)
+    return _files_ok(spec, path)
+
+
 def candidate_dirs(spec: ModelSpec) -> list:
     """按优先级返回所有可能存放该模型的位置（不保证存在）。"""
-    roots = []
-    offline = offline_root()
-    if offline is not None:
-        roots.append(offline)
-    roots.append(model_root())
-    roots.extend(legacy_roots())
+    if spec.kind == "align":
+        roots = [align_root()]
+        offline = offline_root()
+        if offline is not None:
+            roots.insert(0, offline / "align")
+        paths = [root / (spec.language or "") for root in roots]
+    else:
+        roots = []
+        offline = offline_root()
+        if offline is not None:
+            roots.append(offline)
+        roots.append(model_root())
+        roots.extend(legacy_roots())
+        paths = [root / spec.folder for root in roots]
     seen, result = set(), []
-    for root in roots:
-        path = (root / spec.folder)
+    for path in paths:
         key = str(path.resolve()) if path.exists() else str(path)
         if key in seen:
             continue
@@ -113,10 +201,12 @@ def candidate_dirs(spec: ModelSpec) -> list:
 
 
 def model_path(spec: ModelSpec) -> Optional[Path]:
-    """返回第一个"完整"的模型目录；都没有则 None。"""
+    """返回第一个"完整"的模型目录；都没有则 None（whisper 会额外查 HF 缓存）。"""
     for path in candidate_dirs(spec):
-        if is_complete(path):
+        if is_complete_model(spec, path):
             return path
+    if spec.kind == "whisper":
+        return _hf_snapshot(spec)
     return None
 
 
@@ -167,20 +257,19 @@ def status() -> Dict[str, dict]:
     """每个模型的状态：ok / partial / missing，字节数、路径与标签。"""
     result = {}
     for key, spec in MODELS.items():
-        found = None
-        for path in candidate_dirs(spec):
-            if is_complete(path):
-                found = path
-                break
+        found = model_path(spec)
         if found is not None:
             state, path = "ok", found
         else:
-            existing = next((p for p in candidate_dirs(spec) if p.is_dir()), None)
+            existing = next(
+                (p for p in candidate_dirs(spec) if p.is_dir() and any(p.iterdir())), None
+            )
             state, path = ("partial" if existing else "missing"), existing
         result[key] = {
             "key": key,
             "label": spec.label,
             "repo": spec.repo,
+            "kind": spec.kind,
             "required": spec.required,
             "approx_gb": spec.approx_gb,
             "state": state,
@@ -203,6 +292,11 @@ def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], Non
     response.raise_for_status()
     files = (response.json().get("Data") or {}).get("Files") or []
     files = [item for item in files if item.get("Type") != "tree" and item.get("Path")]
+    if spec.kind == "align":
+        # 对齐仓库普遍带 1.27GB 的 flax 权重与 tf/onnx 导出，PyTorch 完全用不上
+        ignored = ("flax_model", "tf_model", ".msgpack", ".h5", ".ot", ".onnx")
+        files = [item for item in files
+                 if not any(token in str(item["Path"]) for token in ignored)]
     total = sum(int(item.get("Size") or 0) for item in files)
     log(f"[modelscope] {spec.repo}：{len(files)} 个文件，共 {total / 1e9:.2f} GB")
 
@@ -242,11 +336,21 @@ def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], Non
         log(f"  [ok] {path}（{size / 1e9:.2f} GB，{time.time() - started:.1f}s）")
 
 
+def download_target(spec: ModelSpec) -> Path:
+    """该模型的下载落点（qwen/whisper 在 model_root，align 在 <model_dir>/align/<lang>）。"""
+    if spec.kind == "align":
+        return align_root() / (spec.language or "")
+    return model_root() / spec.folder
+
+
 def _download_huggingface(spec: ModelSpec, target: Path, log: Callable[[str], None]) -> None:
     from huggingface_hub import snapshot_download
 
     log(f"[huggingface] {spec.repo}（国内可能很慢，可先试 --source modelscope）")
     kwargs = dict(repo_id=spec.repo, local_dir=str(target))
+    if spec.kind == "align":
+        # 对齐仓库里常带 1.27GB 的 flax 权重，PyTorch 用不上
+        kwargs["ignore_patterns"] = ["flax_model*", "tf_model*", "*.msgpack", "*.h5", "*.ot", "*.onnx"]
     try:
         snapshot_download(**kwargs)
     except TypeError:  # 旧版 huggingface_hub
@@ -264,8 +368,8 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print)
         log(f"[skip] {key} 已就绪：{existing}")
         return existing
 
-    target = model_root() / spec.folder
-    if target.exists() and not is_complete(target):
+    target = download_target(spec)
+    if target.exists() and not is_complete_model(spec, target):
         log(f"[resume] 发现未完成的目录，续传：{target}")
     target.mkdir(parents=True, exist_ok=True)
 
@@ -282,7 +386,7 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print)
     else:
         raise ValueError(f"source 只能是 auto/modelscope/hf，收到 {source!r}")
 
-    if not is_complete(target):
+    if not is_complete_model(spec, target):
         raise RuntimeError(
             f"模型仍不完整：{target}。删除该目录后重试，或换 --source hf / --source modelscope。"
         )
@@ -290,15 +394,23 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print)
 
 
 def remove(key: str) -> bool:
-    """删除某个模型目录（只删本项目 model_root 下的，不动离线目录）。"""
+    """删除某个模型（本项目目录 + whisper 的 HF 缓存），不动离线目录。"""
     spec = MODELS.get(key)
     if spec is None:
         raise KeyError(f"未知模型 {key!r}，可选：{sorted(MODELS)}")
-    target = model_root() / spec.folder
-    if not target.exists():
-        return False
-    shutil.rmtree(target)
-    return True
+    removed = False
+    target = download_target(spec)
+    if target.exists():
+        shutil.rmtree(target)
+        removed = True
+    if spec.kind == "whisper":
+        cache_name = "models--" + spec.repo.replace("/", "--")
+        for root in hf_cache_roots():
+            cache = root / cache_name
+            if cache.exists():
+                shutil.rmtree(cache)
+                removed = True
+    return removed
 
 
 def set_active(size: str) -> None:
@@ -318,3 +430,29 @@ def ready_for(size: str) -> bool:
         model_path(MODELS[size]) is not None
         and model_path(MODELS["aligner"]) is not None
     )
+
+def local_whisper_path(name) -> Optional[Path]:
+    """把 `whisper.model` 的别名（large-v3 / repo / 目录名）解析成本地完整目录。"""
+    text = str(name or "")
+    for spec in MODELS.values():
+        if spec.kind != "whisper":
+            continue
+        known = {spec.repo, spec.folder, spec.key, Path(spec.repo).name, *spec.aliases}
+        if text in known:
+            return model_path(spec)
+    return None
+
+
+def whisper_ready(language) -> bool:
+    """指定语言的 Whisper 模型是否就绪（中文强制用带标点的 Belle）。"""
+    key = "whisper-zh-punct" if str(language or "").lower().startswith("zh") else "whisper-large-v3"
+    return model_path(MODELS[key]) is not None
+
+
+def align_ready(language) -> bool:
+    """指定语言的 wav2vec2 对齐模型是否就绪。"""
+    code = str(language or "").lower()
+    for spec in MODELS.values():
+        if spec.kind == "align" and spec.language == code:
+            return model_path(spec) is not None
+    return False

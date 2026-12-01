@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QThread, Signal
+import os
+import sys
+
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar,
+    QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
@@ -59,6 +62,12 @@ class ModelsDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        self.include_whisper = QCheckBox(
+            "同时准备日/韩 Whisper（large-v3 + 两个对齐模型，约 5.5GB）")
+        self.include_whisper.setChecked(bool(startup))
+        self.include_whisper.setToolTip("auto 路由下日语/韩语走 Whisper；不装的话首次跑日/韩会在后台从 HF 下载")
+        layout.addWidget(self.include_whisper)
+
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["模型", "状态", "占用", "路径"])
         self.table.verticalHeader().setVisible(False)
@@ -80,9 +89,11 @@ class ModelsDialog(QDialog):
         self.btn_missing = QPushButton("下载缺失项")
         self.btn_all = QPushButton("下载全部")
         self.btn_refresh = QPushButton("刷新")
-        buttons.addWidget(self.btn_missing)
-        buttons.addWidget(self.btn_all)
-        buttons.addWidget(self.btn_refresh)
+        self.btn_delete = QPushButton("删除选中")
+        self.btn_open = QPushButton("打开目录")
+        for button in (self.btn_missing, self.btn_all, self.btn_refresh,
+                       self.btn_delete, self.btn_open):
+            buttons.addWidget(button)
         buttons.addStretch(1)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.buttons.rejected.connect(self.reject)
@@ -93,6 +104,8 @@ class ModelsDialog(QDialog):
         self.btn_missing.clicked.connect(self.download_missing)
         self.btn_all.clicked.connect(self.download_all)
         self.btn_refresh.clicked.connect(self.refresh)
+        self.btn_delete.clicked.connect(self.delete_selected)
+        self.btn_open.clicked.connect(self.open_selected_dir)
         self.refresh()
 
     # ------------------------------------------------------------ 展示 ----
@@ -101,7 +114,10 @@ class ModelsDialog(QDialog):
         state = asr_models.status()
         self.table.setRowCount(len(state))
         for row, (key, item) in enumerate(state.items()):
-            self.table.setItem(row, 0, QTableWidgetItem(item["label"]))
+            label_item = QTableWidgetItem(item["label"])
+            label_item.setData(Qt.ItemDataRole.UserRole, key)
+            label_item.setToolTip(item.get("repo", ""))
+            self.table.setItem(row, 0, label_item)
             state_text = {"ok": "已就绪", "partial": "未下完", "missing": "未下载"}[item["state"]]
             self.table.setItem(row, 1, QTableWidgetItem(state_text))
             self.table.setItem(row, 2, QTableWidgetItem(f"{item['bytes'] / 1e9:.2f} GB"))
@@ -130,7 +146,49 @@ class ModelsDialog(QDialog):
             keys.append(active)
         if state["aligner"]["state"] != "ok":
             keys.append("aligner")
+        if self.include_whisper.isChecked():
+            for key in ("whisper-large-v3", "align-ja", "align-ko"):
+                if state.get(key, {}).get("state") != "ok":
+                    keys.append(key)
         return keys
+
+    def _selected_key(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def delete_selected(self) -> None:
+        key = self._selected_key()
+        if not key or self.worker is not None:
+            return
+        answer = QMessageBox.question(self, "删除模型", f"确定删除 {key}？下次使用时需要重新下载。")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            removed = asr_models.remove(key)
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.warning(self, "删除失败", str(error))
+            return
+        self._append_log(("✅ 已删除 " if removed else "ℹ️ 未找到 ") + key)
+        self.refresh()
+
+    def open_selected_dir(self) -> None:
+        key = self._selected_key()
+        if not key:
+            return
+        spec = asr_models.MODELS[key]
+        path = asr_models.model_path(spec) or asr_models.download_target(spec)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(path))
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.warning(self, "打开失败", str(error))
 
     def download_missing(self) -> None:
         keys = self._default_keys()

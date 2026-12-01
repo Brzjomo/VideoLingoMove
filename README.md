@@ -42,7 +42,9 @@ run_native.bat
 
 ```powershell
 python -m app.models list              # 看模型状态/占用/路径
-python -m app.models download all      # 下载缺失模型（--source hf 可换线路）
+python -m app.models download all      # 下载缺失模型（含日/韩 Whisper，约 5.5GB）
+python -m app.models download whisper-large-v3   # 只装日/韩识别
+python -m app.models download align-ja          # 日语对齐（~1.2GB）
 python -m app.models switch 0.6b       # 切换默认档位（写回 asr.qwen_model）
 python -m app.models offline "D:\models"   # 指定离线模型目录
 python -m app.models verify            # 校验 Qwen 是否可直接运行

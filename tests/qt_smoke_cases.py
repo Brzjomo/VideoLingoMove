@@ -56,7 +56,7 @@ def main() -> int:
         from app.models_dialog import ModelsDialog
 
         dialog = ModelsDialog()
-        assert dialog.table.rowCount() == 3
+        assert dialog.table.rowCount() >= 7
         dialog.close()
 
     def settings_case():
