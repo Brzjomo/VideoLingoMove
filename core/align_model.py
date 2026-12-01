@@ -33,7 +33,7 @@
   （`huggingface_hub/constants.py`：`ENDPOINT = os.getenv("HF_ENDPOINT", …)`，实测
   0.36.2）。所以**运行期**改 `os.environ['HF_ENDPOINT']` 是无效的 ——
   `core/step2_asr.py::check_hf_mirror()` 正是运行期赋值（镜像选择因此不生效，
-  详见 devdocs）。要在启动前设（`OneKeyStart.bat` / shell 里 `set HF_ENDPOINT=…`）
+  详见 devdocs）。要在启动前设（`run_native.bat` / shell 里 `set HF_ENDPOINT=…`）
   才有效；本模块则改用 `snapshot_download(endpoint=…)` 逐次显式传，绕开这个坑。
 * **别迷信镜像**：0.36.2 + 本机代理下实测 `https://hf-mirror.com` 走 hub 下载会稳定
   失败（`FileMetadataError: Distant resource does not seem to be on huggingface.co`，

@@ -135,8 +135,8 @@ def apply_cache_env(mkdir: bool = True) -> dict:
 
     为什么必须有这一步（2026-09-19 实测 bug）：
     `setup_env.py` 虽然设了 `HF_HOME` / `TORCH_HOME`，但它是在**自己的子进程**里
-    `os.environ.update(...)` —— 变量不会回流到父 shell；而运行期的 `launch.py` /
-    `OneKeyStart.bat` / `st.py` / 批量模式都不设它们。于是运行期出现：
+    `os.environ.update(...)` —— 变量不会回流到父 shell；运行期的启动脚本也不设它们。
+    于是运行期出现：
 
         Downloading: ".../wav2vec2_fairseq_base_ls960_asr_ls960.pth"
           to C:\\Users\\<你>/.cache/torch/hub/checkpoints/...

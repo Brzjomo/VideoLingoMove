@@ -433,10 +433,10 @@ def build_targets(extra_models=True):
                purge_cmd=[uv, "cache", "clean"] if uv else None,
                                   size_of=size_of),
         Target("pip_project", "项目内 pip 缓存", PROJECT / ".pip-cache", "safe",
-               "setup_env.py 指向项目内的 pip 缓存",
+               "scripts/setup_env.py 指向项目内的 pip 缓存",
                                   size_of=size_of),
         Target("uv_project", "项目内 uv 缓存", PROJECT / ".uv-cache", "safe",
-               "setup_env.py 指向项目内的 uv 缓存",
+               "scripts/setup_env.py 指向项目内的 uv 缓存",
                                   size_of=size_of),
 
         # --- 需确认档：可能与别的项目共用 ---

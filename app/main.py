@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-# 把项目内 ffmpeg / 缓存目录接进本进程（与 launch.py 一致，幂等）
+# 把项目内 ffmpeg / 缓存目录接进本进程（幂等）
 try:
     import runtime_libraries
 

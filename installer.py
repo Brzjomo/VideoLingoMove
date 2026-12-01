@@ -27,7 +27,6 @@
 
 用法：
     python installer.py                        # 只安装/体检，不自动启动
-    python install.py                          # 兼容入口 = installer.py --launch
     python installer.py --check                # 只体检，退出码 1 表示有错误
     python installer.py --check --smoke        # 体检 + 逐个 import 关键包
     python installer.py --torch-backend auto   # 按显卡自动选 CUDA 轮子（默认）
@@ -369,7 +368,7 @@ def explain_missing_pip():
         "❌ 当前环境既没有 pip，也无法自动引导。\n\n"
         "这通常是因为虚拟环境由 uv 创建且未包含 pip。任选一种修复方式：\n"
         f"  1) 删掉环境重建（推荐，会重新装依赖）：\n"
-        f"       python setup_env.py --recreate\n"
+        f"       python scripts\\setup_env.py --recreate\n"
         f"     手工等价做法：`uv venv` 的 `--python` 必须给**项目内**那个解释器\n"
         f"     （`<项目>\\.python\\cpython-3.11*\\python.exe`，写完整路径），否则\n"
         f"     venv 会绑到别的项目的 Python 上：\n"
@@ -2112,7 +2111,7 @@ def main(argv=None):
         target = _resolve_python(args.python)
         if target is None:
             panel(f"❌ 找不到解释器：{args.python}\n"
-                  f"（可以先跑 python setup_env.py 建项目内 .venv，"
+                  f"（可以先跑 python scripts\\setup_env.py 建项目内 .venv，"
                   f"或直接给出完整路径）", style="red")
             return 1
         if target != Path(sys.executable).resolve():
@@ -2190,7 +2189,7 @@ __     ___     _            _     _
         panel(f"❌ Python {platform.python_version()} 不受支持。\n"
               f"请使用 {_python_version_label()}"
               f"（推荐 {PYTHON_RECOMMENDED[0]}.{PYTHON_RECOMMENDED[1]}）。\n"
-              f"最省事的方式：python setup_env.py --python "
+              f"最省事的方式：python scripts\\setup_env.py --python "
               f"{PYTHON_RECOMMENDED[0]}.{PYTHON_RECOMMENDED[1]}", style="red")
         return 1
 
@@ -2260,8 +2259,8 @@ __     ___     _            _     _
         return 1
 
     panel("✅ 安装完成", style="bold green")
-    info("启动应用：[bold cyan]python launch.py[/bold cyan] 或 "
-         "[bold cyan]run_native.bat[/bold cyan]")
+    info("启动应用：[bold cyan]run_native.bat[/bold cyan]（日常）或 "
+         "[bold cyan]run_native_debug.bat[/bold cyan]（带环境检查）")
 
     if not getattr(args, "no_shortcut", False):
         try:
@@ -2277,9 +2276,7 @@ __     ___     _            _     _
 
 
 def launch():
-    launch_py = Path("launch.py")
-    if launch_py.exists():
-        return subprocess.run([sys.executable, str(launch_py)]).returncode
+    """装完启动原生窗口（不再经过已删除的 launch.py）。"""
     return subprocess.run([sys.executable, "app/main.py"]).returncode
 
 

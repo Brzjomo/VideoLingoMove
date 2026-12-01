@@ -462,7 +462,7 @@ openrouter_api:
 ```bat
 cd /d E:\VideoLingo\VideoLingoMove
 set "PY=.venv\Scripts\python.exe"
-%PY% launch.py
+%PY% app/main.py
 :: 或 %PY% -m streamlit run st.py；http://localhost:8501
 ```
 

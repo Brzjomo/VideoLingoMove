@@ -5,7 +5,7 @@
 
 - 项目：VideoLingo（视频翻译 / 本地化字幕工具），配置版本 `3.0.4`
 - 技术栈：Python 3.10–3.13（推荐 3.11）+ torch 2.8.0 + WhisperX 3.8.6 + Streamlit ≥1.49 + spaCy 3.8 + OpenAI 兼容 LLM API + FFmpeg 4–7（共享库构建）
-- 环境：**uv 建的项目内 `.venv`**（不再用 conda；`Install.bat` 一键装，`OneKeyStart.bat` 启动）
+- 环境：**uv 建的项目内 `.venv`**（不再用 conda；`Install.bat` 一键装，`run_native.bat` 启动）
 - 流水线：**单阶段字幕链路** step1 → step7（配音链路早在重构 Round 1 中整体删除，本次清理已把相关文档一并移除）
 - 文档基准：源码 `E:\VideoLingo\VideoLingoMove`，`upgrade/env-torch28` 分支；各文档 front-matter 的 `last_verified` 为准
 
@@ -170,7 +170,7 @@ devdocs/
 | 文档 | 规模 | 内容 |
 | --- | --- | --- |
 | [`01-批量音频提取工具.md`](06-batch-and-tools/01-批量音频提取工具.md) | ~16K | `AudioExtract/` 独立工具（ffmpeg 实现、串行、无跳过） |
-| [`02-安装脚本与依赖.md`](06-batch-and-tools/02-安装脚本与依赖.md) | ~64K | `Install.bat` / `setup_env.py` / `installer.py` 主流程、显卡算力→torch 后端矩阵、FFmpeg 闸门、大文件下载分离、`Cleanup.bat`、依赖逐行 |
+| [`02-安装脚本与依赖.md`](06-batch-and-tools/02-安装脚本与依赖.md) | ~64K | `Install.bat` / `scripts/setup_env.py` / `installer.py` 主流程、显卡算力→torch 后端矩阵、FFmpeg 闸门、大文件下载分离、`Cleanup.bat`、依赖逐行 |
 
 ---
 

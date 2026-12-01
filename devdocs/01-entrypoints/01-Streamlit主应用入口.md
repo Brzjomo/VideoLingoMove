@@ -7,7 +7,7 @@ source_files:
  - st_components/imports_and_utils.py
  - core/onekeycleanup.py
  - core/config_utils.py
- - OneKeyStart.bat
+ - run_native.bat
  - .streamlit/config.toml
 status: partially-obsolete
 last_verified: 2026-09-19
@@ -46,10 +46,10 @@ last_verified: 2026-09-19
 | `st_components/sidebar_setting.py` | ~19K | 侧边栏全部配置控件（详见同上文档） |
 | `core/onekeycleanup.py` | ~3K | `cleanup`：把 `output/` 全量归档到 `history/<video_name>/` |
 | `core/config_utils.py` | ~8K | `load_key / load_key_or / update_key / assign_key / get_joiner / get_source_language`，配置文件为根目录 `config.yaml` |
-| `OneKeyStart.bat` | ~3K | Windows 一键启动脚本（**纯 ASCII**）：`cd /d "%~dp0"` + `chcp 65001` + **解释器探测**（`.venv` → conda `videolingo` → PATH，含 `:run` 处二次校验）+ `installer.py --check --quiet` + `launch.py` |
-| `installer.py` | 1338+ | 安装与体检（`--check`）；`launch` 调用 `launch.py`。环境大升级后改为 uv 原生安装（`uv pip compile/sync`）+ 大文件下载分离，详见 [`../06-batch-and-tools/02-安装脚本与依赖.md`](../06-batch-and-tools/02-安装脚本与依赖.md) |
-| `launch.py` | ~4K | 启动预检（缺包 / 缺 ffmpeg / 端口占用）+ 写 `logs/videolingo_<时间戳>.log` 后拉起 `streamlit run st.py` |
-| `install.py` | ~1K | 向后兼容包装：转发到 `installer.main`，默认补 `--launch` |
+| `run_native.bat` | ~3K | Windows 一键启动脚本（**纯 ASCII**）：`cd /d "%~dp0"` + `chcp 65001` + **解释器探测**（`.venv` → conda `videolingo` → PATH，含 `:run` 处二次校验）+ `installer.py --check --quiet` + `app/main.py` |
+| `installer.py` | 1338+ | 安装与体检（`--check`）；`launch` 调用 `app/main.py`。环境大升级后改为 uv 原生安装（`uv pip compile/sync`）+ 大文件下载分离，详见 [`../06-batch-and-tools/02-安装脚本与依赖.md`](../06-batch-and-tools/02-安装脚本与依赖.md) |
+| `app/main.py` | ~4K | 启动预检（缺包 / 缺 ffmpeg / 端口占用）+ 写 `logs/videolingo_<时间戳>.log` 后拉起 `streamlit run st.py` |
+| `installer.py` | ~1K | 向后兼容包装：转发到 `installer.main`，默认补 `--launch` |
 | `.streamlit/config.toml` | 13 | `server.maxUploadSize = 4096` + `[client] toolbarMode = "viewer"`（隐藏 Deploy 菜单；**没有**设置 `fileWatcherType`） |
 
 ## 三、调用链与数据流
@@ -58,11 +58,11 @@ last_verified: 2026-09-19
 
 ```mermaid
 flowchart TD
- A["双击 OneKeyStart.bat"] --> B["chcp 65001 + cd /d %~dp0 + 校验 conda 环境<br/>OneKeyStart.bat"]
- B --> B2["python installer.py --check --quiet<br/>OneKeyStart.bat"]
- B2 --> C["python launch.py<br/>OneKeyStart.bat"]
- C --> C2["launch.preflight(8501) 预检<br/>launch.py"]
- C2 --> C3["subprocess: python -m streamlit run st.py --server.port 8501<br/>launch.py；输出同时写 logs/videolingo_&lt;时间戳&gt;.log（launch.py）"]
+ A["双击 run_native.bat"] --> B["chcp 65001 + cd /d %~dp0 + 校验 conda 环境<br/>run_native.bat"]
+ B --> B2["python installer.py --check --quiet<br/>run_native.bat"]
+ B2 --> C["python app/main.py<br/>run_native.bat"]
+ C --> C2["launch.preflight(8501) 预检<br/>app/main.py"]
+ C2 --> C3["subprocess: python -m streamlit run st.py --server.port 8501<br/>app/main.py；输出同时写 logs/videolingo_&lt;时间戳&gt;.log（app/main.py）"]
  C3 --> D["Streamlit 服务器进程<br/>cwd = 启动时目录（须为仓库根）"]
  D --> E["ScriptRunner._run_script_thread<br/>每次 rerun 重新执行 st.py"]
  E --> F["st.py import<br/>easy_util / st_components.imports_and_utils（星号导入）/ task_runner / load_key / STAGE_DONE_MARKER"]
@@ -78,7 +78,7 @@ flowchart TD
  M2 --> N
 ```
 
-`install.py` 另有等价入口：它转发给 `installer.main`，最终由 `installer.py` 的 `launch` 调 `launch.py`（`launch.py` 里才是 `streamlit run st.py`）。
+`installer.py` 另有等价入口：它转发给 `installer.main`，最终由 `installer.py` 的 `launch` 调 `app/main.py`（`app/main.py` 里才是 `streamlit run st.py`）。
 
 ### 3.2 为什么需要 `st.py` 的 PATH / sys.path 注入
 
@@ -249,7 +249,7 @@ stateDiagram-v2
 | `output/<video_name>.srt` | `st_components/imports_and_utils.py`（**下载按钮的副作用**，源文件由 `:59 pick_default_subtitle` 选出） | 用户 | 见 §7.6 |
 | `history/<video_name>/{,log,gpt_log}` | `core/onekeycleanup.py` 的 `cleanup` | 用户 | 归档后 `output/` 被清空。取名改用 `find_media_file`（`core/onekeycleanup.py`），因此音频输入也能归档 |
 | `.cache/asr/<key>/<part>.json` | `core/all_whisper_methods/transcription_cache.py` 的 `write_result`（目录常量 `CACHE_DIR = Path(".cache/asr")` 在） | `:98-113 read_result` ← `core/step2_whisperX.py/511` | 内容寻址的 ASR 缓存，**跨 `output/` 清理存活**；由 `st.py` 的按钮清空 |
-| `logs/videolingo_<时间戳>.log` | `launch.py`（路径由 `:34-36 log_path` 生成） | 人工查看 | 只在用 `python launch.py` 启动时产生 |
+| `logs/videolingo_<时间戳>.log` | `app/main.py`（路径由 `:34-36 log_path` 生成） | 人工查看 | 只在用 `python app/main.py` 启动时产生 |
 | `output/<video_name>_subtitles.zip` | 仅内存 `io.BytesIO`，通过 `st.download_button` 下发（`st_components/imports_and_utils.py`） | 用户 | 不落盘 |
 
 ### 4.3 `TaskRunner` 的状态字段（`st_components/task_runner.py`）
@@ -341,7 +341,7 @@ stateDiagram-v2
 | `ytb_resolution` | `st_components/download_video_section.py` | 下载区块的默认分辨率（`'360' / '1080' / 'best'`），UI 不回写该键 |
 | `whisper.cache` | `core/step2_whisperX.py`（`load_key_or(..., True)`） | 是否启用内容寻址的转录缓存；键缺失时默认 `true` |
 | `api.*` | 全流程 LLM 调用 | 见 [`../04-interfaces/02-Streamlit界面组件.md`](../04-interfaces/02-Streamlit界面组件.md) |
-| `server.maxUploadSize = 4096` / `[client] toolbarMode` | `.streamlit/config.toml` | 上传上限 4096 MB、隐藏 Deploy 菜单；配置文件中没有设置端口/地址，端口取 Streamlit 默认 `8501`（`launch.py` 的 `--port` 默认值） |
+| `server.maxUploadSize = 4096` / `[client] toolbarMode` | `.streamlit/config.toml` | 上传上限 4096 MB、隐藏 Deploy 菜单；配置文件中没有设置端口/地址，端口取 Streamlit 默认 `8501`（`app/main.py` 的 `--port` 默认值） |
 
 ## 七、技术要点与坑
 
@@ -455,7 +455,7 @@ stateDiagram-v2
 
 Streamlit 只在运行期把**脚本所在目录**插入 `sys.path`（`streamlit/vendor/ipython/modified_sys_path.py`，由 `streamlit/runtime/scriptrunner/script_runner.py` 使用），**不会 chdir**。因此 `output/...`、`config.yaml`、`assets/logo.png`、`assets/logo.svg` 全部相对「启动命令所在目录」解析（⚠️ 上面两处 streamlit 内部行号本次未复核）。
 
-启动脚本现在会主动把 cwd 归位：`OneKeyStart.bat` 的 `cd /d "%~dp0"`（合并时新增，此前从别的目录调用会因找不到 `st.py`/`config.yaml` 而失败），随后 `OneKeyStart.bat` 调 `python launch.py`，由 `launch.py` 起 `python -m streamlit run st.py --server.port 8501`（`launch.py` 自己不改 cwd，直接继承）。
+启动脚本现在会主动把 cwd 归位：`run_native.bat` 的 `cd /d "%~dp0"`（合并时新增，此前从别的目录调用会因找不到 `st.py`/`config.yaml` 而失败），随后 `run_native.bat` 调 `python app/main.py`，由 `app/main.py` 起 `python -m streamlit run st.py --server.port 8501`（`app/main.py` 自己不改 cwd，直接继承）。
 
 ### 7.14 `st.set_page_config` 的相对路径图标与 streamlit 版本
 
@@ -526,7 +526,7 @@ Streamlit 只在运行期把**脚本所在目录**插入 `sys.path`（`streamlit
 
 ## 九、验证方式
 
-环境：项目用**项目内 `.venv`**（由 `Install.bat` / `setup_env.py` 建出）；`OneKeyStart.bat` 会按
+环境：项目用**项目内 `.venv`**（由 `Install.bat` / `scripts/setup_env.py` 建出）；`run_native.bat` 会按
 `.venv` → conda 环境 `videolingo` → PATH 的顺序探测解释器。旧 conda 环境是升级前的老栈
 （streamlit 1.38），**不要**用它跑本分支的 `st.py`。下面的命令用 `.venv\Scripts\python.exe`。
 
@@ -535,7 +535,7 @@ Streamlit 只在运行期把**脚本所在目录**插入 `sys.path`（`streamlit
 cd /d E:\VideoLingo\VideoLingoMove
 set "PY=.venv\Scripts\python.exe"
 %PY% installer.py --check :: 体检：缺包/缺 ffmpeg/字体，退出码 1 表示有问题
-%PY% launch.py :: 预检 + 写 logs\videolingo_<时间戳>.log 后启动
+%PY% app/main.py :: 预检 + 写 logs\videolingo_<时间戳>.log 后启动
 :: 等价于 %PY% -m streamlit run st.py；浏览器打开 http://localhost:8501
 ```
 

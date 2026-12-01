@@ -11,7 +11,7 @@ rem    3. Creates .python (the interpreter) and .venv (the environment) inside
 rem       the project, and points every cache at the project too;
 rem    4. Installs dependencies. The torch wheels are chosen automatically
 rem       (cu126 / cu128 / cu129) from your GPU compute capability;
-rem    5. Runs the health check plus the unit tests, then prints how to start.
+rem    5. Runs the health check, then prints how to start (tests are separate).
 rem
 rem  Usage:
 rem    Install.bat                 normal install, safe to re-run
@@ -26,7 +26,7 @@ rem
 rem  NOTE: this file is intentionally ASCII-only. A .bat containing non-ASCII
 rem  text is parsed by cmd.exe BEFORE "chcp 65001" can take effect, which
 rem  breaks parsing on non-UTF-8 code pages. Chinese output lives in
-rem  setup_env.py / installer.py instead.
+rem  scripts\setup_env.py / installer.py instead.
 rem ============================================================================
 setlocal EnableExtensions
 cd /d "%~dp0"
@@ -39,7 +39,7 @@ chcp 65001 >nul
 
 rem Every Python that uv downloads must land INSIDE the project. Without this
 rem uv puts it in %LocalAppData%\uv\python, i.e. back on the C: drive -- which
-rem is exactly what this setup exists to avoid. setup_env.py sets the same
+rem is exactly what this setup exists to avoid. scripts\setup_env.py sets the same
 rem variable for the processes it spawns.
 set "UV_PYTHON_INSTALL_DIR=%~dp0.python"
 set "PYVER=3.11"
@@ -55,50 +55,30 @@ echo   Project: %~dp0
 echo ============================================================
 echo.
 
-echo [1/5] Checking uv ...
+echo [1/4] Checking uv ...
 call :ensure_uv
 echo.
 
-echo [2/5] Checking Python %PYVER% ...
+echo [2/4] Checking Python %PYVER% ...
 call :ensure_python
 if not defined PY goto :no_python
 echo       Using: %PY%
 echo.
 
-echo [3/5] Creating the project-local environment and installing deps ...
+echo [3/4] Creating the project-local environment and installing deps ...
 echo       Note: the torch wheel is 2.7-3.6 GB. On a slow connection run
 echo             Install.bat --download-only first, put the big files into
 echo             _downloads\, then re-run this script.
 echo.
-%PY% "%~dp0setup_env.py" --python %PYVER% %*
+%PY% "%~dp0scripts\setup_env.py" --python %PYVER% %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto :failed
 
 echo.
-echo [4/5] Running unit tests ...
-echo       (these tests only check the code; they delete nothing and change
-echo        nothing. Output goes to logs\unittest.log, shown only on failure)
-if not exist "%~dp0logs" mkdir "%~dp0logs"
-if exist "%VENV_PY%" (
-    "%VENV_PY%" -m unittest discover -s tests > "%~dp0logs\unittest.log" 2>&1
-) else (
-    %PY% -m unittest discover -s tests > "%~dp0logs\unittest.log" 2>&1
-)
-set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" (
-    echo.
-    echo [ERROR] Unit tests failed ^(exit code %RC%^). Full output:
-    echo.
-    type "%~dp0logs\unittest.log"
-    goto :failed
-)
-echo       ok - all tests passed ^(log: logs\unittest.log^)
-
+echo [4/4] Done.
 echo.
-echo [5/5] Done.
-echo.
-echo   Start the app:    OneKeyStart.bat
-echo   Start manually:   .venv\Scripts\python.exe launch.py
+echo   Start the app:    run_native.bat        (no console)
+echo   Debug start:      run_native_debug.bat  (console + env check)
 echo   Health check:     .venv\Scripts\python.exe installer.py --check --smoke
 echo   Big-file URLs:    .venv\Scripts\python.exe installer.py --download-only
 echo.
@@ -131,7 +111,7 @@ if not errorlevel 1 (
     echo       uv installed
     goto :eof
 )
-echo       [WARN] uv is unavailable. Setup continues, but setup_env.py will
+echo       [WARN] uv is unavailable. Setup continues, but scripts\setup_env.py will
 echo              fall back to the current interpreter (no Python download).
 goto :eof
 

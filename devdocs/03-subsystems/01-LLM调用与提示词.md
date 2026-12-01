@@ -391,7 +391,7 @@ response_format = {"type": "json_object"} if response_json and model in llm_supp
 
 | 项 | 事实 |
 | --- | --- |
-| 定位 | 独立运维脚本（`main`，`if __name__ == "__main__":`、`main`），与 LLM 调用层无耦合。唯一调用方是安装器：`installer.py`（`from core.pypi_autochoose import main as choose_mirror`），即**装依赖之前先切镜像**；`install.py` 已缩成 19 行的向后兼容入口 |
+| 定位 | 独立运维脚本（`main`，`if __name__ == "__main__":`、`main`），与 LLM 调用层无耦合。唯一调用方是安装器：`installer.py`（`from core.pypi_autochoose import main as choose_mirror`），即**装依赖之前先切镜像**；`installer.py` 已缩成 19 行的向后兼容入口 |
 | 数据源 | `MIRRORS`只有两项：清华 TUNA（`https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple`）与 PyPI 官方（`https://pypi.org/simple`） |
 | 测速方式 | `requests.get(url, timeout=5)` 单次 GET，返回耗时毫秒数；非 200 或 `RequestException` 记 `inf`。**测的是索引页一次响应时间，不是下载吞吐** |
 | 并发 | `ThreadPoolExecutor(max_workers=get_optimal_thread_count)`，线程数 = `max(cpu_count-1, 1)`，异常时退化为 2 |

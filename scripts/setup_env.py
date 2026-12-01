@@ -39,13 +39,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 try:
     from easy_util import ensure_utf8_console
     ensure_utf8_console()
 except Exception:
     pass
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PYTHON = "3.11"          # 与方案一致；3.10–3.13 都可用，见下
 SUPPORTED_PYTHONS = ("3.10", "3.11", "3.12", "3.13")
 UV_INSTALL_HINT = (
@@ -657,9 +659,9 @@ def print_next_steps(venv_dir, python_exe):
         f"环境：{venv_dir}\n"
         f"宿主 Python：{venv_base_python(venv_dir) or project_python_dir()}\n"
         f"缓存：{ROOT / '_model_cache'} / {ROOT / '.uv-cache'} / {ROOT / '.pip-cache'}\n\n"
-        f"启动：{python_exe} launch.py\n"
         f"体检：{python_exe} installer.py --check --smoke\n\n"
-        "（三个 .bat 会自动优先使用 .venv，检测不到才回退 conda）",
+        "启动：run_native.bat（日常）/ run_native_debug.bat（排错）\n"
+        "（两个 run_native*.bat 只使用项目内 .venv）",
         style="green")
 
 
