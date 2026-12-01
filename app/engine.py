@@ -136,16 +136,23 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
 
 
 ARTIFACT_PATTERNS = (
-    "*.srt", "*.ass", "*.mp4",
+    "*.srt", "*.ass", "*.mp4", "run.log",
     "log/*.json", "log/*.xlsx", "log/*.txt",
     "cost.txt",
 )
 
 
-def archive_results(source: Path, result: TaskResult, workspace: str = "output") -> Path:
-    """把 workdir 的产物复制到 `results/<视频名>/`，重名时加时间后缀。"""
+def archive_results(source: Path, result: TaskResult, workspace: str = "output",
+                    failed: bool = False) -> Path:
+    """把 workdir 的产物复制到 `results/<视频名>/`，重名时加时间后缀。
+
+    失败/停止的任务也归档（`_failed` 后缀），否则 output/ 会被下一条任务清空，
+    用户连排查用的 srt/xlsx/日志都拿不到。
+    """
     work = Path(workspace)
     base = sanitize_name(Path(source).stem)
+    if failed:
+        base += "_failed"
     target = results_root() / base
     if target.exists():
         target = results_root() / f"{base}_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -177,8 +184,17 @@ def run_task(
     source = Path(source)
     result = TaskResult(source=str(source), video=source.name)
     started = time.time()
+    _log_lines = []
+    _raw_log = log
+
+    def log(message):  # noqa: F811 - 同时落盘，供结果目录里的 run.log 使用
+        _raw_log(message)
+        _log_lines.append(str(message))
+
+    prepared = False
     try:
         media, media_type = prepare_workspace(source, workspace=workspace)
+        prepared = True
         result.video = Path(media).name
         pricing.start_video(Path(media).name)
         import easy_util as _eu
@@ -228,9 +244,16 @@ def run_task(
     except Exception:
         pass
 
-    if archive and (result.ok or result.error == "已停止"):
+    if prepared:
         try:
-            result.result_dir = str(archive_results(source, result, workspace=workspace))
+            (Path(workspace) / "run.log").write_text("\n".join(_log_lines), encoding="utf-8")
+        except OSError:
+            pass
+
+    if archive and prepared:
+        try:
+            result.result_dir = str(archive_results(source, result, workspace=workspace,
+                                                    failed=not result.ok))
             log(f"产物已归档：{result.result_dir}")
         except Exception as error:  # noqa: BLE001
             log(f"归档失败：{type(error).__name__}: {error}")

@@ -31,6 +31,10 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 MODELS: Dict[str, "ModelSpec"] = {}
+
+
+class DownloadCancelled(RuntimeError):
+    """用户取消下载（已下载部分保留 .part，可续传）。"""
 MODELSCOPE_FILES_API = (
     "https://modelscope.cn/api/v1/models/{repo}/repo/files?Revision=master&Recursive=true"
 )
@@ -285,7 +289,8 @@ def required_ready() -> bool:
     return model_path(spec) is not None
 
 
-def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], None]) -> None:
+def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], None],
+                        cancel: Optional[Callable[[], bool]] = None) -> None:
     import requests
 
     response = requests.get(MODELSCOPE_FILES_API.format(repo=spec.repo), timeout=30)
@@ -301,6 +306,8 @@ def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], Non
     log(f"[modelscope] {spec.repo}：{len(files)} 个文件，共 {total / 1e9:.2f} GB")
 
     for item in files:
+        if cancel is not None and cancel():
+            raise DownloadCancelled("下载已取消")
         path = str(item["Path"])
         size = int(item.get("Size") or 0)
         destination = target / path
@@ -325,6 +332,8 @@ def _download_modelscope(spec: ModelSpec, target: Path, log: Callable[[str], Non
             written = done
             with open(part, "ab" if done else "wb") as handle:
                 for chunk in stream.iter_content(1 << 20):
+                    if cancel is not None and cancel():
+                        raise DownloadCancelled("下载已取消")
                     handle.write(chunk)
                     written += len(chunk)
                     if size and written >= next_mark:
@@ -357,7 +366,8 @@ def _download_huggingface(spec: ModelSpec, target: Path, log: Callable[[str], No
         snapshot_download(**kwargs, local_dir_use_symlinks=False)
 
 
-def download(key: str, source: str = "auto", log: Callable[[str], None] = print) -> Path:
+def download(key: str, source: str = "auto", log: Callable[[str], None] = print,
+             cancel: Optional[Callable[[], bool]] = None) -> Path:
     """下载/续传一个模型，返回其目录。`source`：auto/modelscope/hf。"""
     spec = MODELS.get(key)
     if spec is None:
@@ -367,6 +377,8 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print)
     if existing is not None:
         log(f"[skip] {key} 已就绪：{existing}")
         return existing
+    if cancel is not None and cancel():
+        raise DownloadCancelled("下载已取消")
 
     target = download_target(spec)
     if target.exists() and not is_complete_model(spec, target):
@@ -375,13 +387,17 @@ def download(key: str, source: str = "auto", log: Callable[[str], None] = print)
 
     if source in ("auto", "modelscope"):
         try:
-            _download_modelscope(spec, target, log)
+            _download_modelscope(spec, target, log, cancel)
+        except DownloadCancelled:
+            raise
         except Exception as error:
             if source == "modelscope":
                 raise
             log(f"[warn] 魔搭下载失败（{type(error).__name__}: {error}），回退 HuggingFace")
             _download_huggingface(spec, target, log)
     elif source == "hf":
+        if cancel is not None and cancel():
+            raise DownloadCancelled("下载已取消")
         _download_huggingface(spec, target, log)
     else:
         raise ValueError(f"source 只能是 auto/modelscope/hf，收到 {source!r}")

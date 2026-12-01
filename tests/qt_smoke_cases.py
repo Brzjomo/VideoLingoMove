@@ -34,23 +34,29 @@ def main() -> int:
     ok = True
 
     def window_case():
+        import app.queue as queue_mod
         from app.main import MainWindow
 
-        window = MainWindow()
-        assert window.table.rowCount() == 0
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "one.mp4").write_bytes(b"x")
-            nested = root / "episodes"
-            nested.mkdir()
-            (nested / "02.mkv").write_bytes(b"x")
-            (nested / "01.mp4").write_bytes(b"x")
-            (nested / "readme.txt").write_text("x", encoding="utf-8")
-            window.add_paths([str(root)])
-            assert window.table.rowCount() == 3, window.table.rowCount()
-            window.add_paths([str(root / "one.mp4")])
-            assert window.table.rowCount() == 3, "重复路径不应新增行"
-        window.close()
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "queue.json")
+            try:
+                window = MainWindow()
+                assert window.table.rowCount() == 0
+                root = Path(tmp)
+                (root / "one.mp4").write_bytes(b"x")
+                nested = root / "episodes"
+                nested.mkdir()
+                (nested / "02.mkv").write_bytes(b"x")
+                (nested / "01.mp4").write_bytes(b"x")
+                (nested / "readme.txt").write_text("x", encoding="utf-8")
+                window.add_paths([str(root)])
+                assert window.table.rowCount() == 3, window.table.rowCount()
+                window.add_paths([str(root / "one.mp4")])
+                assert window.table.rowCount() == 3, "重复路径不应新增行"
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
 
     def models_case():
         from app.models_dialog import ModelsDialog
@@ -82,7 +88,38 @@ def main() -> int:
         del first, second
         gc.collect()
 
+    def queue_case():
+        import app.queue as queue_mod
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                (videos / "a.mp4").write_bytes(b"x")
+                (videos / "b.mkv").write_bytes(b"x")
+                window.add_paths([str(videos)])
+                assert window.table.rowCount() == 2, window.table.rowCount()
+                window.table.selectRow(0)
+                window.remove_selected()
+                assert window.table.rowCount() == 1
+                window.items[0].status = queue_mod.FAILED
+                window.items[0].error = "boom"
+                window.retry_failed()
+                assert window.items[0].status == queue_mod.PENDING
+                window.persist_queue()
+                second = MainWindow()
+                assert second.table.rowCount() == 1, second.table.rowCount()
+                second.close()
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     ok &= _check("window", window_case)
+    ok &= _check("queue", queue_case)
     ok &= _check("models", models_case)
     ok &= _check("settings", settings_case)
     ok &= _check("single-instance", lock_case)

@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import sys
 
+import threading
+
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -28,13 +30,26 @@ class DownloadWorker(QThread):
         super().__init__(parent)
         self.keys = list(keys)
         self.source = source
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self):  # noqa: D401 - QThread 入口
         ok_all = True
         for key in self.keys:
+            if self._cancel.is_set():
+                self.log.emit("下载已取消；已下载部分会保留，下次续传。")
+                ok_all = False
+                break
             try:
-                asr_models.download(key, source=self.source, log=self.log.emit)
+                asr_models.download(key, source=self.source, log=self.log.emit,
+                                    cancel=self._cancel.is_set)
                 self.one_done.emit(key, True, "")
+            except asr_models.DownloadCancelled:
+                ok_all = False
+                self.one_done.emit(key, False, "已取消")
+                break
             except Exception as error:  # noqa: BLE001 - 失败要显示在窗口里
                 ok_all = False
                 self.one_done.emit(key, False, f"{type(error).__name__}: {error}")
@@ -91,8 +106,10 @@ class ModelsDialog(QDialog):
         self.btn_refresh = QPushButton("刷新")
         self.btn_delete = QPushButton("删除选中")
         self.btn_open = QPushButton("打开目录")
+        self.btn_cancel_download = QPushButton("取消下载")
+        self.btn_cancel_download.setEnabled(False)
         for button in (self.btn_missing, self.btn_all, self.btn_refresh,
-                       self.btn_delete, self.btn_open):
+                       self.btn_delete, self.btn_open, self.btn_cancel_download):
             buttons.addWidget(button)
         buttons.addStretch(1)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -105,6 +122,7 @@ class ModelsDialog(QDialog):
         self.btn_all.clicked.connect(self.download_all)
         self.btn_refresh.clicked.connect(self.refresh)
         self.btn_delete.clicked.connect(self.delete_selected)
+        self.btn_cancel_download.clicked.connect(self.cancel_download)
         self.btn_open.clicked.connect(self.open_selected_dir)
         self.refresh()
 
@@ -215,6 +233,7 @@ class ModelsDialog(QDialog):
         self.btn_missing.setEnabled(False)
         self.btn_all.setEnabled(False)
         self.btn_refresh.setEnabled(False)
+        self.btn_cancel_download.setEnabled(True)
 
     def _append_log(self, text: str) -> None:
         for line in str(text).replace("\r", "\n").splitlines():
@@ -226,9 +245,16 @@ class ModelsDialog(QDialog):
         self._append_log(("✅ " if ok else "❌ ") + label + ("" if ok else f"：{error}"))
         self.refresh()
 
+    def cancel_download(self) -> None:
+        if self.worker is not None:
+            self.worker.cancel()
+            self._append_log("正在取消下载…（当前文件结束后停止，已下载部分保留）")
+            self.btn_cancel_download.setEnabled(False)
+
     def _all_done(self, ok: bool) -> None:
         self.worker = None
         self.progress.setVisible(False)
+        self.btn_cancel_download.setEnabled(False)
         self.refresh()
         if ok:
             # 下载完把默认档位写一遍，避免用户选了 0.6b 却只下了 1.7b 的情况

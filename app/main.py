@@ -41,9 +41,10 @@ from PySide6.QtCore import QDir, QLockFile, QObject, Qt, QThread, QTimer, Signal
 from core.config_utils import load_key_or  # noqa: E402
 
 from app import __version__  # noqa: E402
-from PySide6.QtGui import QColor, QPainter, QPen  # noqa: E402
+from PySide6.QtGui import QAction, QColor, QPainter, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+    QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -115,10 +116,10 @@ class QueueWorker(QThread):
         self._runner = None
 
     def run(self):  # noqa: D401 - QThread 入口
-        from app import engine
+        from app import engine, queue as queue_mod
 
-        for index, path in enumerate(self.items):
-            self.updated.emit(index, {"status": "运行中"})
+        for index, path in self.items:
+            self.updated.emit(index, {"status": queue_mod.RUNNING})
 
             def progress(fraction, label, _index=index):
                 self.updated.emit(_index, {"progress": fraction, "label": label})
@@ -127,8 +128,10 @@ class QueueWorker(QThread):
                 result = engine.run_task(
                     path, progress=progress, log=self.log.emit, on_runner=self._keep_runner
                 )
+                status = queue_mod.DONE if result.ok else (
+                    queue_mod.STOPPED if result.error == "已停止" else queue_mod.FAILED)
                 self.updated.emit(index, {
-                    "status": "完成" if result.ok else "失败",
+                    "status": status,
                     "elapsed": result.seconds,
                     "amount": result.amount,
                     "result_dir": result.result_dir,
@@ -137,7 +140,7 @@ class QueueWorker(QThread):
                 })
             except Exception as error:  # noqa: BLE001 - 单个任务失败不能拖垮队列
                 self.log.emit(f"任务异常：{type(error).__name__}: {error}")
-                self.updated.emit(index, {"status": "失败", "error": str(error)})
+                self.updated.emit(index, {"status": queue_mod.FAILED, "error": str(error)})
         self.done.emit()
 
     def _keep_runner(self, runner) -> None:
@@ -165,9 +168,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"VideoLingo {__version__}")
         self.resize(1040, 760)
-        self.tasks: list[Path] = []
+        self.items: list = []  # list[queue.QueueItem]
         self.worker: QueueWorker | None = None
-        self._rows: dict[int, dict] = {}
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -208,6 +210,20 @@ class MainWindow(QMainWindow):
             self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(lambda row, column: self.open_row_result(row))
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_row_menu)
+
+        queue_bar = QHBoxLayout()
+        self.btn_remove = QPushButton("删除选中")
+        self.btn_clear = QPushButton("清空已完成")
+        self.btn_retry = QPushButton("重试失败")
+        self.btn_up = QPushButton("上移")
+        self.btn_down = QPushButton("下移")
+        for button in (self.btn_remove, self.btn_clear, self.btn_retry, self.btn_up, self.btn_down):
+            queue_bar.addWidget(button)
+        queue_bar.addStretch(1)
+        layout.addLayout(queue_bar)
         layout.addWidget(self.table, 3)
 
         self.log_view = QPlainTextEdit()
@@ -227,8 +243,14 @@ class MainWindow(QMainWindow):
         self.source_language.currentIndexChanged.connect(self.on_source_language_changed)
         self.btn_models.clicked.connect(self.open_models)
         self.btn_settings.clicked.connect(self.open_settings)
+        self.btn_remove.clicked.connect(self.remove_selected)
+        self.btn_clear.clicked.connect(self.clear_finished)
+        self.btn_retry.clicked.connect(self.retry_failed)
+        self.btn_up.clicked.connect(lambda: self.move_selected(-1))
+        self.btn_down.clicked.connect(lambda: self.move_selected(1))
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
+        self.restore_queue()
 
     # ------------------------------------------------------------ 日志 ----
 
@@ -253,40 +275,196 @@ class MainWindow(QMainWindow):
             self.add_paths([directory])
 
     def add_paths(self, paths) -> None:
+        from app import queue as queue_mod
         from app.ingest import expand_paths
 
         found = expand_paths(paths)
         if not found:
             QMessageBox.information(self, "没有可处理的文件", "拖入的内容里没有受支持的视频/音频格式。")
             return
+        existing = {str(Path(item.path)) for item in self.items}
         added = 0
         for path in found:
-            if path in self.tasks:
+            if str(path) in existing:
                 continue
-            self.tasks.append(path)
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            self.table.setItem(row, 0, QTableWidgetItem(str(path)))
-            self.table.setItem(row, 1, QTableWidgetItem("排队中"))
-            bar = QProgressBar()
-            bar.setRange(0, 100)
-            bar.setValue(0)
-            self.table.setCellWidget(row, 2, bar)
-            self.table.setItem(row, 3, QTableWidgetItem("-"))
-            self.table.setItem(row, 4, QTableWidgetItem("-"))
+            self.items.append(queue_mod.QueueItem(path=str(path)))
+            existing.add(str(path))
             added += 1
-        self.statusBar().showMessage(f"已加入 {added} 个任务，共 {len(self.tasks)} 个")
+        self.rebuild_table()
+        self.persist_queue()
+        self.statusBar().showMessage(f"已加入 {added} 个任务，共 {len(self.items)} 个")
+
+    # ------------------------------------------------------------ 队列表格 ----
+
+    def restore_queue(self) -> None:
+        from app import queue as queue_mod
+
+        try:
+            restored = queue_mod.load_queue()
+        except Exception:
+            restored = []
+        if restored:
+            self.items = restored
+            self.rebuild_table()
+            self.append_log(f"已恢复上次队列：{len(restored)} 个任务（不会自动开始）")
+
+    def persist_queue(self) -> None:
+        from app import queue as queue_mod
+
+        try:
+            queue_mod.save_queue(self.items)
+        except Exception as error:  # noqa: BLE001 - 持久化失败不能影响处理
+            self.append_log(f"⚠️ 队列保存失败：{type(error).__name__}: {error}")
+
+    def _append_row(self, item) -> None:
+        from app import queue as queue_mod
+
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        name = Path(item.path).name or item.path
+        name_item = QTableWidgetItem(name)
+        name_item.setToolTip(item.path)
+        self.table.setItem(row, 0, name_item)
+        status_item = QTableWidgetItem(queue_mod.STATUS_LABELS.get(item.status, item.status))
+        if item.error:
+            status_item.setToolTip(item.error)
+        self.table.setItem(row, 1, status_item)
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(100 if item.status == queue_mod.DONE else 0)
+        self.table.setCellWidget(row, 2, bar)
+        self.table.setItem(row, 3, QTableWidgetItem(
+            f"{item.seconds:.0f}s" if item.seconds else "-"))
+        self.table.setItem(row, 4, QTableWidgetItem(
+            f"{item.amount:.3f} 元" if item.amount else "-"))
+        if item.result_dir:
+            status_item.setToolTip(f"{item.error}\n{item.result_dir}".strip())
+
+    def rebuild_table(self) -> None:
+        self.table.setRowCount(0)
+        for item in self.items:
+            self._append_row(item)
+
+    def _selected_row(self) -> int:
+        return self.table.currentRow()
+
+    def remove_selected(self) -> None:
+        row = self._selected_row()
+        if row < 0:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.information(self, "正在处理", "先停止当前任务再修改队列。")
+            return
+        del self.items[row]
+        self.rebuild_table()
+        self.persist_queue()
+
+    def clear_finished(self) -> None:
+        from app import queue as queue_mod
+
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.information(self, "正在处理", "先停止当前任务再修改队列。")
+            return
+        before = len(self.items)
+        self.items = [item for item in self.items if item.status != queue_mod.DONE]
+        self.rebuild_table()
+        self.persist_queue()
+        self.statusBar().showMessage(f"已清空 {before - len(self.items)} 个已完成任务")
+
+    def retry_failed(self) -> None:
+        from app import queue as queue_mod
+
+        retried = 0
+        for item in self.items:
+            if item.status in (queue_mod.FAILED, queue_mod.STOPPED):
+                item.status = queue_mod.PENDING
+                item.error = ""
+                retried += 1
+        if retried:
+            self.rebuild_table()
+            self.persist_queue()
+            self.statusBar().showMessage(f"已把 {retried} 个任务重新排队")
+
+    def move_selected(self, delta: int) -> None:
+        row = self._selected_row()
+        target = row + delta
+        if row < 0 or target < 0 or target >= len(self.items):
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self.items[row], self.items[target] = self.items[target], self.items[row]
+        self.rebuild_table()
+        self.table.selectRow(target)
+        self.persist_queue()
+
+    def show_row_menu(self, position) -> None:
+        row = self.table.rowAt(position.y())
+        if row < 0:
+            return
+        self.table.selectRow(row)
+        menu = QMenu(self)
+        open_dir = QAction("打开结果文件夹", self)
+        open_dir.triggered.connect(lambda: self.open_row_result(row))
+        open_video = QAction("打开成片", self)
+        open_video.triggered.connect(lambda: self.open_row_file(row, "output_sub.mp4"))
+        open_srt = QAction("打开字幕", self)
+        open_srt.triggered.connect(lambda: self.open_row_file(row, "trans.srt"))
+        remove = QAction("删除", self)
+        remove.triggered.connect(self.remove_selected)
+        retry = QAction("重试", self)
+        retry.triggered.connect(self.retry_failed)
+        up = QAction("上移", self)
+        up.triggered.connect(lambda: self.move_selected(-1))
+        down = QAction("下移", self)
+        down.triggered.connect(lambda: self.move_selected(1))
+        for action in (open_dir, open_video, open_srt, remove, retry, up, down):
+            menu.addAction(action)
+        menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def open_row_result(self, row) -> None:
+        if row < 0 or row >= len(self.items):
+            return
+        item = self.items[row]
+        if item.result_dir and Path(item.result_dir).is_dir():
+            self._open_path(Path(item.result_dir))
+            return
+        self._open_path(Path(item.path).parent)
+
+    def open_row_file(self, row, filename: str) -> None:
+        if row < 0 or row >= len(self.items):
+            return
+        item = self.items[row]
+        candidate = Path(item.result_dir) / filename if item.result_dir else None
+        if candidate and candidate.is_file():
+            self._open_path(candidate)
+        else:
+            self.statusBar().showMessage(f"还没有 {filename}（任务未完成或未归档）")
+
+    def _open_path(self, path: Path) -> None:
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))  # noqa: S606
+            else:
+                import subprocess
+
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.warning(self, "打开失败", str(error))
 
     # ------------------------------------------------------------ 运行 ----
 
     def start_queue(self) -> None:
+        from app import queue as queue_mod
+
         if self.worker is not None and self.worker.isRunning():
             return
-        if not self.tasks:
-            QMessageBox.information(self, "队列为空", "先把视频或文件夹拖进来。")
+        runnable = [(index, item.path) for index, item in enumerate(self.items)
+                    if item.status == queue_mod.PENDING]
+        if not runnable:
+            QMessageBox.information(self, "没有待处理任务", "队列里只有已完成/失败任务；可先「重试失败」或拖入新文件。")
             return
         self.log_view.clear()
-        self.worker = QueueWorker(self.tasks, self)
+        self.worker = QueueWorker(runnable, self)
         self.worker.log.connect(self.append_log)
         self.worker.updated.connect(self.on_task_update)
         self.worker.done.connect(self.on_all_done)
@@ -297,30 +475,52 @@ class MainWindow(QMainWindow):
         self.btn_pause.setText("暂停")
 
     def on_task_update(self, index: int, data: dict) -> None:
-        if index < 0 or index >= self.table.rowCount():
+        from app import queue as queue_mod
+
+        if index < 0 or index >= len(self.items) or index >= self.table.rowCount():
             return
+        item = self.items[index]
         row = index
-        if "status" in data:
-            self.table.item(row, 1).setText(str(data["status"]))
+        final = False
+        status = data.get("status")
+        if isinstance(status, str) and status in queue_mod.STATUS_LABELS:
+            item.status = status
+            self.table.item(row, 1).setText(queue_mod.STATUS_LABELS[status])
+            final = status in (queue_mod.DONE, queue_mod.FAILED, queue_mod.STOPPED)
         if "progress" in data:
             bar = self.table.cellWidget(row, 2)
             if isinstance(bar, QProgressBar):
                 bar.setValue(int(float(data["progress"]) * 100))
         if "label" in data:
-            self.table.item(row, 1).setText(data["label"])
+            self.table.item(row, 1).setText(str(data["label"]))
         if "elapsed" in data:
-            self.table.item(row, 3).setText(f"{data['elapsed']:.0f}s")
+            item.seconds = float(data["elapsed"])
+            self.table.item(row, 3).setText(f"{item.seconds:.0f}s")
         if "amount" in data:
-            self.table.item(row, 4).setText(f"{data['amount']:.3f} 元")
-        if data.get("error"):
-            self.table.item(row, 1).setToolTip(str(data["error"]))
-        if data.get("result_dir"):
-            self.table.item(row, 1).setToolTip(str(data["result_dir"]))
+            item.amount = float(data["amount"])
+            self.table.item(row, 4).setText(f"{item.amount:.3f} 元")
+        if "result_dir" in data:
+            item.result_dir = str(data["result_dir"] or "")
+        if "error" in data:
+            item.error = str(data["error"] or "")
+        if item.error:
+            self.table.item(row, 1).setToolTip(item.error)
+        if item.result_dir:
+            self.table.item(row, 1).setToolTip(f"{item.error}\n{item.result_dir}".strip())
+        if final:
+            self.persist_queue()
 
     def on_all_done(self) -> None:
+        self.persist_queue()
         self.btn_start.setEnabled(True)
+        self.btn_remove.clicked.connect(self.remove_selected)
+        self.btn_clear.clicked.connect(self.clear_finished)
+        self.btn_retry.clicked.connect(self.retry_failed)
+        self.btn_up.clicked.connect(lambda: self.move_selected(-1))
+        self.btn_down.clicked.connect(lambda: self.move_selected(1))
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
+        self.restore_queue()
         self.btn_pause.setText("暂停")
         self.statusBar().showMessage("队列处理完毕")
 
@@ -398,6 +598,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(5000)
+        self.persist_queue()
         super().closeEvent(event)
 
 

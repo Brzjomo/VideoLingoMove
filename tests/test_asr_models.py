@@ -301,7 +301,7 @@ class TestWhisperDownloads(unittest.TestCase):
             values = {"asr.model_dir": str(Path(tmp) / "qwen"), "model_dir": str(base),
                       "asr.offline_dir": ""}
 
-            def fake_modelscope(spec, target, log):
+            def fake_modelscope(spec, target, log, cancel=None):
                 target.mkdir(parents=True, exist_ok=True)
                 for name in ("config.json", "preprocessor_config.json"):
                     (target / name).write_bytes(b"{}")
@@ -332,6 +332,16 @@ class TestWhisperDownloads(unittest.TestCase):
             ms.assert_not_called()
             hf_dl.assert_not_called()
 
+    def test_download_cancel_raises_before_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            values = {"asr.model_dir": str(Path(tmp) / "models"), "model_dir": "",
+                      "asr.offline_dir": ""}
+            with TempConfig(values), \
+                    mock.patch.object(asr_models, "hf_cache_roots", return_value=[Path(tmp) / "hf"]), \
+                    mock.patch.object(asr_models, "_download_modelscope") as downloader:
+                with self.assertRaises(asr_models.DownloadCancelled):
+                    asr_models.download("align-ja", cancel=lambda: True)
+            downloader.assert_not_called()
     def test_remove_whisper_cleans_hf_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             hf = Path(tmp) / "hf"

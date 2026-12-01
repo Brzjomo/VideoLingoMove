@@ -90,6 +90,17 @@ class TestArchive(unittest.TestCase):
         self.assertEqual(metadata["amount"], 0.42)
         self.assertEqual(metadata["result_dir"], str(target))
 
+    def test_failed_archive_has_suffix_and_error(self):
+        source = self.root / "broken.mp4"
+        source.write_bytes(b"v")
+        (self.workspace / "run.log").write_text("boom", encoding="utf-8")
+        result = engine.TaskResult(source=str(source), ok=False, error="boom", error_step="翻译")
+        target = engine.archive_results(source, result, workspace=str(self.workspace), failed=True)
+        self.assertTrue(target.name.endswith("_failed"))
+        metadata = json.loads((target / "task.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["error"], "boom")
+        self.assertEqual(metadata["error_step"], "翻译")
+        self.assertTrue((target / "run.log").is_file())
     def test_archive_avoids_name_collision(self):
         source = self.root / "tutorial.mp4"
         source.write_bytes(b"v")
