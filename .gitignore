@@ -232,3 +232,5 @@ config.yaml.bak
 config.yaml.*.tmp
 
 /.state/
+
+/dist/

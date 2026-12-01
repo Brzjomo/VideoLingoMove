@@ -1,0 +1,40 @@
+name: tests
+
+on:
+  push:
+    branches: [main, "v4/*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lightweight:
+    # 只跑不依赖 torch/whisperx/GPU/模型的用例；完整套件在本地
+    # `python -m unittest discover -s tests` 里跑。
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install light dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PySide6-Essentials "ruamel.yaml>=0.18,<0.19"
+      - name: Compile all
+        run: python -m compileall -q app core scripts
+      - name: Unit tests (no models/GPU)
+        run: >
+          python -m unittest
+          tests.test_pricing
+          tests.test_asr_router
+          tests.test_asr_models
+          tests.test_workers
+          tests.test_ingest
+          tests.test_engine
+          tests.test_queue
+          tests.test_cleanup_tools
+          tests.test_config_atomic
+          tests.test_shortcut
+          tests.test_installer_repair
+          tests.test_pack_release
+          tests.test_qt_ui

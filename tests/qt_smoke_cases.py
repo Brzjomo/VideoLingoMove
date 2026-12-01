@@ -37,7 +37,7 @@ def main() -> int:
         import app.queue as queue_mod
         from app.main import MainWindow
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_path = queue_mod.QUEUE_PATH
             queue_mod.QUEUE_PATH = str(Path(tmp) / "queue.json")
             try:
@@ -92,7 +92,7 @@ def main() -> int:
         import app.queue as queue_mod
         from app.main import MainWindow
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_path = queue_mod.QUEUE_PATH
             queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
             try:

@@ -2053,6 +2053,7 @@ def reexec_into(target: Path, argv):
 def build_parser():
     parser = argparse.ArgumentParser(description="VideoLingo 安装 / 体检")
     parser.add_argument("--check", action="store_true", help="只体检不安装")
+    parser.add_argument("--repair", action="store_true", help="只补装缺失依赖（不重装 torch）")
     parser.add_argument("--quiet", action="store_true", help="体检时只输出问题")
     parser.add_argument("--smoke", action="store_true",
                         help="额外做 L1 import 冒烟（whisperx/torchcodec/pyannote…）")
@@ -2080,6 +2081,27 @@ def build_parser():
     parser.add_argument("--no-shortcut", action="store_true", help="不创建桌面快捷方式")
     return parser
 
+
+def repair_environment(quiet: bool = False) -> int:
+    """只补装缺失依赖：逐个 import，缺什么 pip install 什么（不重装 torch）。"""
+    missing = []
+    for module, pip_name in REQUIRED_IMPORTS.items():
+        try:
+            __import__(module)
+        except Exception:
+            missing.append(pip_name)
+    missing = sorted(set(missing))
+    if not missing:
+        if not quiet:
+            info("✅ 依赖完整，无需修复。", style="green")
+        return 0
+    if not quiet:
+        panel("🔧 补装缺失依赖：\n" + "\n".join(missing), style="yellow")
+    result = subprocess.run([sys.executable, "-m", "pip", "install", *missing])
+    if result.returncode != 0:
+        return result.returncode
+    errors = health_check(quiet=quiet, smoke=True)
+    return 1 if errors else 0
 
 def main(argv=None):
     args_list = list(sys.argv[1:] if argv is None else argv)
@@ -2111,6 +2133,9 @@ def main(argv=None):
 
     if args.check:
         return 1 if health_check(quiet=args.quiet, smoke=args.smoke) else 0
+
+    if getattr(args, "repair", False):
+        return repair_environment(quiet=args.quiet)
 
     if args.download_only:
         backend, _reason = detect_torch_backend(args.torch_backend)

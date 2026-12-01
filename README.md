@@ -51,6 +51,8 @@ python -m app.models switch 0.6b       # 切换默认档位（写回 asr.qwen_mo
 python -m app.models offline "D:\models"   # 指定离线模型目录
 python -m app.models verify            # 校验 Qwen 是否可直接运行
 python installer.py --check            # 环境体检
+python installer.py --repair           # 只补缺失依赖（不重装 torch）
+python scripts/pack_release.py         # 打 dist/VideoLingo-<版本>.zip + SHA256SUMS
 python installer.py --force            # 修复/重装依赖
 ```
 

@@ -186,6 +186,19 @@ class SettingsDialog(QDialog):
         result_form.addRow("结果目录", row)
         layout.addWidget(result_box)
 
+        clean_box = QGroupBox("清理")
+        clean_form = QFormLayout(clean_box)
+        self.cache_label = QLabel(self._cache_text())
+        cache_button = QPushButton("清理转录缓存")
+        cache_button.clicked.connect(self._clear_cache)
+        cache_row = QHBoxLayout(); cache_row.addWidget(self.cache_label, 1); cache_row.addWidget(cache_button)
+        clean_form.addRow("转录缓存", cache_row)
+        self.results_label = QLabel(self._results_text())
+        results_button = QPushButton("清空结果目录…")
+        results_button.clicked.connect(self._clear_results)
+        results_row = QHBoxLayout(); results_row.addWidget(self.results_label, 1); results_row.addWidget(results_button)
+        clean_form.addRow("结果目录", results_row)
+        layout.addWidget(clean_box)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
@@ -267,6 +280,37 @@ class SettingsDialog(QDialog):
         self.price_table["models"][model] = json.loads(json.dumps(entry))
         self._load_prices()
 
+    def _cache_text(self) -> str:
+        from app import cleanup
+
+        info = cleanup.cache_info()
+        return f"{info['entries']} 个视频缓存，{info['bytes'] / 1e9:.2f} GB"
+
+    def _results_text(self) -> str:
+        from app import cleanup
+
+        info = cleanup.results_info()
+        return f"{info['folders']} 个结果，{info['bytes'] / 1e9:.2f} GB"
+
+    def _clear_cache(self) -> None:
+        from app import cleanup
+
+        answer = QMessageBox.question(self, "清理转录缓存",
+                                      "删除 .cache/asr 下的转录缓存？下次需要重新识别。")
+        if answer == QMessageBox.StandardButton.Yes:
+            cleanup.clear_cache()
+            self.cache_label.setText(self._cache_text())
+
+    def _clear_results(self) -> None:
+        from app import cleanup
+
+        answer = QMessageBox.question(
+            self, "清空结果目录",
+            "删除 results 下的所有成片、字幕与台账？此操作不可恢复。")
+        if answer == QMessageBox.StandardButton.Yes:
+            removed = cleanup.clear_results()
+            self.results_label.setText(self._results_text())
+            QMessageBox.information(self, "已清空", f"删除了 {removed} 个结果目录。")
     def _save_prices(self) -> bool:
         from core import pricing as _pricing
 
