@@ -177,12 +177,18 @@ def _translate_one(utterance: Dict[str, Any]) -> Dict[str, Any]:
     terminology_block = ("\n### Terminology\nUse these translations consistently:\n"
                          f"{term_hint}\n") if term_hint else ""
     prompt = f"""### Role
-You are a professional subtitle translator.
+You are a professional {target_language} subtitle translator and editor.
 
 ### Task
-Translate the complete source utterance into {target_language}.
-Output ONLY the translation text, no explanation, no quotes, no markdown, no line numbers.
-Keep the meaning, tone and terminology. Do not summarize or omit content.
+Translate the complete source utterance into natural spoken {target_language} subtitles.
+
+### Rules
+1. Translate meaning, not Japanese sentence structure. Do not translate particles or
+   parentheticals word-by-word.
+2. Use short, complete, self-contained sentences. Avoid run-on sentences, repeated nouns
+   and dangling parentheses that only make sense with the next line.
+3. Keep all information, terminology and tone; do not add or omit anything.
+4. Output ONLY the translation text, no explanation, no quotes, no markdown, no line numbers.
 
 ### Source
 <source>
@@ -340,7 +346,14 @@ You split a translated subtitle paragraph into readable subtitle lines.
             refined.append(line)
         else:
             refined.extend(_split_long_line(line, limit))
-    return [line for line in refined if line]
+    merged: List[str] = []
+    for line in refined:
+        if (merged and merged[-1].rstrip().endswith(("，", ",", "：", ":", "；", ";"))
+                and _width(merged[-1] + line) <= limit):
+            merged[-1] += line
+        else:
+            merged.append(line)
+    return [line for line in merged if line]
 
 
 # ---------------------------------------------------------------- U4

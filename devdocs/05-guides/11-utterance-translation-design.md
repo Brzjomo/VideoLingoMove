@@ -109,6 +109,7 @@ ASR cleaned_chunks（词 + start/end）
 
 - 每个 utterance 一次请求，输入为**完整原文**，不再按句切；
 - 输出纯译文文本（不是逐行 JSON），显著降低输出 token；
+- 提示词要求意译而非逐词、短句自足，避免直译日式插入语；
 - 上下文：复用 step4.1 的 `terminology.json`（topic + terms）写入提示词；目标语言必带；不传整片；
 - 并发：按 `api.max_workers` 并行，但保持结果按 `id` 排序；
 - 超长 utterance：仅当 ASR segment 超过 `utterance_safety_chars` 时 forced split；正常段落不设固定上限，
@@ -117,7 +118,13 @@ ASR cleaned_chunks（词 + start/end）
   （用现有 step3/4 对该段原文切句翻译），并记录 `fallback=true`；
 - 产物 `utterance_translations.json`：`id/source/translation/start/end/fallback`。
 
-### 术语与润色\n\n- U1 会把 utterance 文本写入 `sentence_splitbymeaning.txt`，随后执行现有 step4.1 术语提取；\n- U2 把所有术语以 `src => tgt` 形式写入翻译提示；\n- 可选 step5.2 润色：只替换 `Translation`，保留 `start/end`；行数不一致时保留未润色版本。\n\n### 输出 schema
+### 术语与润色
+
+- U1 会把 utterance 文本写入 `sentence_splitbymeaning.txt`，随后执行现有 step4.1 术语提取；
+- U2 把所有术语以 `src => tgt` 形式写入翻译提示；
+- 可选 step5.2 润色：只替换 `Translation`，保留 `start/end`；行数不一致时保留未润色版本。
+
+### 输出 schema
 
 ```json
 {
