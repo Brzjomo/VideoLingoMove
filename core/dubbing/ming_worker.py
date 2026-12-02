@@ -61,7 +61,8 @@ def main() -> int:
                 if not ip:
                     raise ValueError("IP task requires ip")
                 wav = model.synthesize(task="IP", text=text,
-                                       language_id=language, controls={"ip": ip})
+                                       language_id=language, controls={"ip": ip},
+                                       max_length=10)
             else:
                 if not reference_wav:
                     raise ValueError("TTS task requires reference_wav")
@@ -71,6 +72,7 @@ def main() -> int:
                     language_id=language,
                     prompt_wav_path=reference_wav,
                     prompt_text=reference_text,
+                    max_length=10,
                 )
             array = wav.squeeze(0).cpu().numpy().astype(np.float32)
             Path(output).parent.mkdir(parents=True, exist_ok=True)
