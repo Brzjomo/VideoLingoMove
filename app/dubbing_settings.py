@@ -78,7 +78,7 @@ class DubbingSettingsDialog(QDialog):
         preset_row.addWidget(self.preset, 1)
         preset_row.addWidget(self.preset_refresh)
         form.addRow("现有音色", preset_row)
-        self.preset_hint = QLabel("会读取 Ming 的 data/voice_presets/voice_prompts.json，新增条目刷新即可")
+        self.preset_hint = QLabel("会读取 Ming 内置音色和 Studio 上传音色（studio/data/uploads），新增后刷新即可")
         self.preset_hint.setStyleSheet("color: gray")
         form.addRow("", self.preset_hint)
 

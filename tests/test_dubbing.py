@@ -38,6 +38,31 @@ class TestDubbingHelpers(unittest.TestCase):
             self.assertEqual(path, wav)
             self.assertEqual(text, "测试音色。")
 
+    def test_studio_upload_is_listed_and_resolved(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from core.dubbing import reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            uploads = repo / "studio" / "data" / "uploads"
+            uploads.mkdir(parents=True)
+            wav = uploads / "up_test.wav"
+            wav.write_bytes(b"RIFF")
+            (uploads / "index.json").write_text(json.dumps([{
+                "id": "up_test", "name": "臭企鹅", "file": "up_test.wav",
+                "transcript": "异环被称为前瞻神游。",
+            }], ensure_ascii=False), encoding="utf-8")
+            presets = reference.list_voice_presets(str(repo))
+            self.assertEqual(presets[0]["id"], "studio:up_test")
+            self.assertEqual(presets[0]["name"], "臭企鹅（Studio）")
+            path, text = reference.extract_reference(
+                Path("unused.mp4"), repo / "out", repo=str(repo),
+                voice_mode="preset", preset="studio:up_test")
+            self.assertEqual(path, wav)
+            self.assertEqual(text, "异环被称为前瞻神游。")
+
     def test_group_rows_does_not_cross_long_group(self):
         rows = [
             {"Source": "a", "Translation": "第一句", "start": 0.0, "end": 1.0},

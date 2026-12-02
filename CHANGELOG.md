@@ -1,5 +1,11 @@
 # 更新日志
 
+## v4.3.4 — 2026-12-02
+
+- 配音现有音色列表合并 Ming Studio 上传/定义的音色：
+  `studio/data/uploads/index.json`，名称显示为“xxx（Studio）”，可直接选择。
+
+---
 ## v4.3.3 — 2026-12-02
 
 - 修复“模型 API 设置…”窗口初始化时缺少 `max_tokens` 控件导致的 AttributeError；

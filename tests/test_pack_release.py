@@ -18,7 +18,7 @@ class TestPackRelease(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "app").mkdir()
-        (self.root / "app" / "__init__.py").write_text('__version__ = "4.3.3"\n', encoding="utf-8")
+        (self.root / "app" / "__init__.py").write_text('__version__ = "4.3.4"\n', encoding="utf-8")
         (self.root / "code.py").write_text("print(1)\n", encoding="utf-8")
         for name in (".git", ".cache", ".pip-cache", "_model_cache", "output", "results", "__pycache__"):
             folder = self.root / name
@@ -46,7 +46,7 @@ class TestPackRelease(unittest.TestCase):
         self.assertIn(digest, sums)
 
     def test_version_read_from_app(self):
-        self.assertEqual(pack_release.version(), "4.3.3")
+        self.assertEqual(pack_release.version(), "4.3.4")
 
 
 if __name__ == "__main__":

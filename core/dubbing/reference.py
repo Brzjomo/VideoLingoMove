@@ -56,7 +56,7 @@ def extract_reference(media: Path, out_dir: Path, repo: str = "",
     """Return (reference audio, reference text). Raises RuntimeError if impossible."""
     if voice_mode == "preset":
         for item in list_voice_presets(repo):
-            if item["name"] == preset:
+            if item["id"] == preset or item["name"] == preset:
                 Path(out_dir).mkdir(parents=True, exist_ok=True)
                 (Path(out_dir) / "reference.txt").write_text(item["text"], encoding="utf-8")
                 return Path(item["audio"]), item["text"]
@@ -102,21 +102,43 @@ def extract_reference(media: Path, out_dir: Path, repo: str = "",
     return output, text
 
 def list_voice_presets(repo: str) -> List[Dict[str, str]]:
-    """读取 Ming 的 voice_prompts.json；用户后来添加的条目也会出现。"""
-    root = Path(repo) / "data" / "voice_presets"
-    path = root / "voice_prompts.json"
-    if not path.is_file():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    presets = []
-    for name, item in (data or {}).items():
-        if not isinstance(item, dict):
-            continue
-        audio = root / str(item.get("audio", ""))
-        text = str(item.get("text", "")).strip()
-        if audio.is_file() and text:
-            presets.append({"name": str(name), "text": text, "audio": str(audio)})
+    """读取 Ming 内置音色和 Studio 上传的音色。
+
+    - data/voice_presets/voice_prompts.json
+    - studio/data/uploads/index.json（Studio 里上传/定义过的音色）
+
+    返回的 id 用于配置持久化；Studio 条目带 studio: 前缀，避免和内置同名。
+    """
+    root = Path(repo)
+    presets: List[Dict[str, str]] = []
+    prompts = root / "data" / "voice_presets" / "voice_prompts.json"
+    if prompts.is_file():
+        try:
+            data = json.loads(prompts.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        for name, item in (data or {}).items():
+            if not isinstance(item, dict):
+                continue
+            audio = root / "data" / "voice_presets" / str(item.get("audio", ""))
+            text = str(item.get("text", "")).strip()
+            if audio.is_file() and text:
+                presets.append({"id": str(name), "name": str(name),
+                                "text": text, "audio": str(audio), "source": "preset"})
+    uploads = root / "studio" / "data" / "uploads" / "index.json"
+    if uploads.is_file():
+        try:
+            data = json.loads(uploads.read_text(encoding="utf-8"))
+        except Exception:
+            data = []
+        for item in (data or []):
+            if not isinstance(item, dict):
+                continue
+            audio = uploads.parent / str(item.get("file", ""))
+            text = str(item.get("transcript", "")).strip()
+            if audio.is_file() and text:
+                name = str(item.get("name") or item.get("filename") or item.get("id") or audio.stem)
+                presets.append({"id": f"studio:{item.get('id', audio.stem)}",
+                                "name": f"{name}（Studio）", "text": text,
+                                "audio": str(audio), "source": "studio"})
     return presets
