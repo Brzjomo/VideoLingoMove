@@ -118,8 +118,13 @@ class DubbingSettingsDialog(QDialog):
         self.preset.clear()
         self.preset.addItem("— 选择 —", "")
         for item in list_voice_presets(self.repo.text().strip()):
-            self.preset.addItem(item["name"], item["name"])
+            self.preset.addItem(item["name"], item["id"])
         index = self.preset.findData(current)
+        if index < 0 and current:
+            for i in range(self.preset.count()):
+                if self.preset.itemText(i) == current:
+                    index = i
+                    break
         self.preset.setCurrentIndex(max(0, index))
         self.preset.setEnabled(self.voice_mode.currentData() == "preset")
 
