@@ -139,10 +139,21 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     import core.step5_2_polish_subs as step5_2
     import core.step6_generate_final_timeline as step6
     import core.step7_merge_sub_to_vid as step7
+    import core.utterance_mode as utterance
 
     def split_sentences() -> None:
         step3_1.split_by_spacy()
         step3_2.split_sentences_by_meaning()
+
+    if not load_key("transcription_only") and load_key_or("translation.utterance_mode", False):
+        steps: List[Tuple[str, Callable[[], None]]] = [
+            ("转录（ASR）", step2.transcribe),
+            ("整段翻译", utterance.translate_utterances),
+            ("字幕切分/时间轴", utterance.write_subtitles),
+        ]
+        if _burn_enabled():
+            steps.append(("压制字幕", step7.merge_subtitles_to_video))
+        return steps
 
     steps: List[Tuple[str, Callable[[], None]]] = [
         ("转录（ASR）", step2.transcribe),

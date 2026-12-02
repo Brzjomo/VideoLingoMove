@@ -1,13 +1,13 @@
 ---
 title: 整段（开口到闭口）翻译模式设计方案
 layer: 05-guides
-status: draft
+status: implemented-experimental
 last_verified: 2026-12-02
 ---
 
 # 整段（开口到闭口）翻译模式设计方案
 
-> 状态：**设计稿，未实现**。本文件只描述方案与验收标准；实现前需确认此稿。
+> 状态：**实验实现**（默认关）。实现见 `core/utterance_mode.py`，开关 `translation.utterance_mode`；待真实长视频验收后再考虑默认。
 >
 > 目标：不再先把 ASR 原文切成句子再逐句翻译，而是把“一次开口到闭口”的
 > utterance 作为翻译单元整体翻译，再按译文切字幕、按译文长度分配时间。

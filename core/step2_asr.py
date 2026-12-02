@@ -1,5 +1,6 @@
 import os
 import sys
+import json
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import warnings
 warnings.filterwarnings("ignore")
@@ -405,6 +406,16 @@ def enhance_vocals(target_db=-20.0, asr_engine="whisper"):
         print(f"[red]Error enhancing vocals: {e}[/red]")
         return VOCAL_AUDIO_FILE
 
+def _save_asr_segments(segments):
+    """保留 ASR 自己的 segment 边界，供整段翻译模式使用。"""
+    try:
+        from pathlib import Path
+        path = Path("output/log/asr_segments.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(segments, ensure_ascii=False, default=str), encoding="utf-8")
+    except Exception as error:  # noqa: BLE001
+        rprint(f"[yellow]⚠️ 保存 ASR 分段失败：{error}[/yellow]")
+
 def _asr_cache_settings() -> Dict:
     """构造参与转录缓存身份的 ASR 设置。
 
@@ -466,6 +477,7 @@ def transcribe():
         if cached:
             rprint("[green]♻️ 命中转录缓存：跳过音频分离与识别，直接复用结果[/green]")
             save_language(cached.get('language'))
+            _save_asr_segments(cached['result']['segments'])
             df = process_transcription({'segments': cached['result']['segments']})
             save_results(df)
             return
@@ -541,6 +553,7 @@ def transcribe():
     if cache_key:
         transcription_cache.write_result(cache_key, "complete", combined_result, language)
 
+    _save_asr_segments(combined_result['segments'])
     # step6 Process df
     df = process_transcription(combined_result)
     save_results(df)

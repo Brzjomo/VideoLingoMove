@@ -127,6 +127,10 @@ class SettingsDialog(QDialog):
         self.copy_which.setEnabled(self.copy_subtitle.isChecked())
         self.copy_subtitle.toggled.connect(self.copy_which.setEnabled)
         lang_form.addRow("复制哪份字幕", self.copy_which)
+        self.utterance_mode = QCheckBox("整段翻译（实验：按 ASR 分段整体翻译，再按译文切字幕）")
+        self.utterance_mode.setChecked(bool(load_key_or("translation.utterance_mode", False)))
+        self.utterance_mode.setToolTip("关闭时走现有逐句流程；开启后不再先按原文切句")
+        lang_form.addRow("", self.utterance_mode)
         layout.addWidget(lang_box)
 
         api_box = QGroupBox("模型 API（翻译）")
@@ -363,6 +367,7 @@ class SettingsDialog(QDialog):
             "llm_sentence_split": self.llm_split.isChecked(),
             "subtitle.polish_translation": self.polish.isChecked(),
             "output.burn_subtitles": self.burn.isChecked(),
+            "translation.utterance_mode": self.utterance_mode.isChecked(),
             "subtitle.copy_to_source_dir": self.copy_subtitle.isChecked(),
             "subtitle.copy_to_source_which": self.copy_which.currentData() or "trans_src",
             "api.base_url": self.api_base.text().strip(),

@@ -82,6 +82,7 @@ def main() -> int:
         assert hasattr(dialog, "offline_dir")
         assert dialog.backend.currentData() in ("auto", "qwen", "whisper")
         assert hasattr(dialog, "copy_subtitle") and hasattr(dialog, "copy_which")
+        assert hasattr(dialog, "utterance_mode")
         dialog.copy_subtitle.setChecked(False)
         assert not dialog.copy_which.isEnabled()
         dialog.copy_subtitle.setChecked(True)
