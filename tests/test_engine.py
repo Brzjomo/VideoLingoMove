@@ -139,6 +139,7 @@ class TestCopySubtitleToSource(unittest.TestCase):
         details.mkdir(parents=True)
         (details / "trans_src.srt").write_text("译\n原\n", encoding="utf-8")
         (details / "src_trans.srt").write_text("原\n译\n", encoding="utf-8")
+        (details / "trans.srt").write_text("译\n", encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -159,6 +160,15 @@ class TestCopySubtitleToSource(unittest.TestCase):
                 self.video, self.result, workspace=str(self.root / "output"))
         self.assertEqual(target.read_text(encoding="utf-8"), "原\n译\n")
 
+        target.unlink()
+        with mock.patch.object(engine, "load_key_or",
+                               side_effect=lambda key, default=None: {
+                                   "subtitle.copy_to_source_dir": True,
+                                   "subtitle.copy_to_source_which": "trans",
+                               }.get(key, default)):
+            target = engine.copy_subtitle_if_enabled(
+                self.video, self.result, workspace=str(self.root / "output"))
+        self.assertEqual(target.read_text(encoding="utf-8"), "译\n")
         target.unlink()
         with mock.patch.object(engine, "load_key_or",
                                side_effect=lambda key, default=None: {

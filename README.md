@@ -103,7 +103,7 @@ details/
 
 失败任务同样按这个结构归档到 `results/<视频名>_failed/`。
 
-也可以在「设置 → 语言与字幕」勾选**「把双语字幕复制到视频原目录」**：处理完成后会在视频旁生成同名 `.srt`（可选译文在上或原文在上），播放器可直接加载。
+也可以在「设置 → 语言与字幕」勾选**「把字幕复制到视频原目录」**：处理完成后会在视频旁生成同名 `.srt`（可选译文在上、原文在上或只有译文），播放器可直接加载。
 
 处理过程中的工作目录是 `output/`（下一个视频会清空），结果目录不会被动。
 
@@ -169,7 +169,7 @@ subtitle:
   polish_translation: false
   merge_translation_fragments: true   # 按译文合并被源文断词切碎的相邻行
   copy_to_source_dir: false           # 输出后把双语字幕复制回视频目录
-  copy_to_source_which: trans_src     # trans_src=译文在上 / src_trans=原文在上
+  copy_to_source_which: trans_src     # trans_src=译文在上 / src_trans=原文在上 / trans=只有译文
 
 pricing: { ... }          # 价目表（峰谷/节假日/模型单价）
 api: { base_url, key, model, max_workers: 8, max_tokens: 8192 }
