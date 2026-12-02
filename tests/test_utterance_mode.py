@@ -47,6 +47,17 @@ class TestUtteranceRows(unittest.TestCase):
         self.assertTrue(all(row["Source"] != source for row in rows))
         self.assertTrue(all(len(row["Source"]) <= 2 for row in rows))
 
+    def test_short_cue_merges_into_next(self):
+        rows = [
+            {"Source": "a", "Translation": "我是Jay。", "start": 0.0, "end": 0.24},
+            {"Source": "b", "Translation": "我将担任你们的讲师。", "start": 0.24, "end": 6.0},
+        ]
+        merged = um._merge_short_cues(rows, types.SimpleNamespace(tr_limit=60.0))
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["Translation"], "我是Jay。我将担任你们的讲师。")
+        self.assertEqual(merged[0]["start"], 0.0)
+        self.assertEqual(merged[0]["end"], 6.0)
+
     def test_time_format(self):
         self.assertEqual(um._fmt_time(65.5), "00:01:05,500")
 

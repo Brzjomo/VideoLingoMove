@@ -470,11 +470,78 @@ def _apply_polish(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _join_fragment(left: str, right: str) -> str:
+    left, right = str(left), str(right)
+    if not left:
+        return right
+    if not right:
+        return left
+    if left[-1].isascii() and right[0].isascii():
+        return left + " " + right
+    return left + right
+
+
+def _merge_short_cues(rows: List[Dict[str, Any]], limits) -> List[Dict[str, Any]]:
+    """把读不完的极短字幕并入相邻条；以译文宽度为准，原文只跟着走。"""
+    try:
+        min_duration = float(load_key_or("subtitle.short_cue_min_duration", 0.8))
+        max_gap = float(load_key_or("subtitle.merge_max_gap", 0.35))
+    except Exception:
+        min_duration, max_gap = 0.8, 0.35
+    out: List[Dict[str, Any]] = []
+    index = 0
+    while index < len(rows):
+        row = dict(rows[index])
+        duration = float(row["end"]) - float(row["start"])
+        if duration >= min_duration or len(rows) == 1:
+            out.append(row)
+            index += 1
+            continue
+        nxt = rows[index + 1] if index + 1 < len(rows) else None
+        prev = out[-1] if out else None
+        merged = False
+        for candidate, forward in ((nxt, True), (prev, False)):
+            if candidate is None:
+                continue
+            gap = (float(candidate["start"]) - float(row["end"])) if forward \
+                else (float(row["start"]) - float(candidate["end"]))
+            if gap > max_gap:
+                continue
+            combined_translation = _join_fragment(
+                row["Translation"], candidate["Translation"]) if forward \
+                else _join_fragment(candidate["Translation"], row["Translation"])
+            if _width(combined_translation) > limits.tr_limit * 1.15:
+                continue
+            combined_source = _join_fragment(
+                row["Source"], candidate["Source"]) if forward \
+                else _join_fragment(candidate["Source"], row["Source"])
+            combined = {
+                "Source": combined_source,
+                "Translation": combined_translation,
+                "start": min(float(row["start"]), float(candidate["start"])),
+                "end": max(float(row["end"]), float(candidate["end"])),
+            }
+            if forward:
+                rows[index + 1] = combined
+            else:
+                out[-1] = combined
+            merged = True
+            break
+        if not merged:
+            out.append(row)
+        index += 1
+    return out
+
+
 def write_subtitles() -> None:
     data = json.loads(Path(UTTERANCE_TRANSLATIONS_FILE).read_text(encoding="utf-8"))
     utterances = data.get("utterances", data)
     limits = resolve_limits()
     rows = _build_rows(utterances, limits)
+    before_merge = len(rows)
+    rows = _merge_short_cues(rows, limits)
+    if len(rows) != before_merge:
+        console.print(f"[cyan]🧩 合并极短字幕：{before_merge} → {len(rows)} 条[/cyan]")
     table = pd.DataFrame([
         {"Source": row["Source"], "Translation": row["Translation"],
          "start": row["start"], "end": row["end"],
