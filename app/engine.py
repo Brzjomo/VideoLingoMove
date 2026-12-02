@@ -140,6 +140,7 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     import core.step6_generate_final_timeline as step6
     import core.step7_merge_sub_to_vid as step7
     import core.utterance_mode as utterance
+    import core.dubbing.timeline as dubbing
 
     def split_sentences() -> None:
         step3_1.split_by_spacy()
@@ -155,6 +156,8 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
         ]
         if _burn_enabled():
             steps.append(("压制字幕", step7.merge_subtitles_to_video))
+        if load_key_or("dubbing.enabled", False):
+            steps.append(("配音（副音轨）", dubbing.run_dubbing_step))
         return steps
 
     steps: List[Tuple[str, Callable[[], None]]] = [
@@ -171,6 +174,8 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     ])
     if _burn_enabled():
         steps.append(("压制字幕", step7.merge_subtitles_to_video))
+    if load_key_or("dubbing.enabled", False):
+        steps.append(("配音（副音轨）", dubbing.run_dubbing_step))
     return steps
 
 

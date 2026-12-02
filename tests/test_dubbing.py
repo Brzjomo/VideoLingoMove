@@ -1,0 +1,31 @@
+"""配音流程的纯函数测试（不加载 TTS 模型）。"""
+
+import os
+import sys
+import types
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.dubbing import timeline  # noqa: E402
+
+
+class TestDubbingHelpers(unittest.TestCase):
+    def test_tts_text_adds_punctuation_and_keeps_existing(self):
+        self.assertEqual(timeline._tts_text("谢谢轩"), "谢谢轩。")
+        self.assertEqual(timeline._tts_text("你好。"), "你好。")
+        self.assertEqual(timeline._tts_text("你好，"), "你好。")
+
+    def test_group_rows_does_not_cross_long_group(self):
+        rows = [
+            {"Source": "a", "Translation": "第一句", "start": 0.0, "end": 1.0},
+            {"Source": "b", "Translation": "第二句", "start": 1.1, "end": 2.0},
+            {"Source": "c", "Translation": "第三句", "start": 9.0, "end": 10.0},
+        ]
+        groups = timeline._group_rows(rows, max_gap=0.35, max_seconds=12.0)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["Translation"], "第一句，第二句")
+
+
+if __name__ == "__main__":
+    unittest.main()

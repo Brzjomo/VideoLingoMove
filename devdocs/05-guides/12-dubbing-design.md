@@ -1,13 +1,13 @@
 ---
 title: 配音（Ming-3.0-tts）设计方案
 layer: 05-guides
-status: draft
+status: implemented-experimental
 last_verified: 2026-12-02
 ---
 
 # 配音（Ming-3.0-tts）设计方案
 
-> 状态：**设计稿，未实现**。目标：在现有字幕流程后增加可选配音，作为**副音轨**写入
+> 状态：**实验实现**（默认关）。目标：在现有字幕流程后增加可选配音，作为**副音轨**写入
 > 视频，保留原音轨；不在本阶段替换原音。
 
 ## 一、目标与已确认决策
@@ -192,3 +192,24 @@ ffmpeg -y -i final.mp4 -i dub.wav \
 - 长段 TTS 合成慢，需要 worker 常驻 + 进度/取消；
 - 多说话人暂不区分，只取一个参考音色；
 - 轻微缩短译文需要额外 LLM 调用，首版可先只做时间/语速，保留开关。
+
+
+## 十一、v4.3.0 实现现状
+
+已实现：
+
+- `core/dubbing/ming_worker.py`：独立 Python 环境常驻 worker，加载 0.5b；
+- `core/dubbing/ming.py`：subprocess JSON 行协议、绝对路径、关闭 worker；
+- `core/dubbing/reference.py`：从 ASR segment 选 5–10s 参考，截 WAV + 原文；
+- `core/dubbing/timeline.py`：短句分组、TTS、1.15× atempo、局部时间重排、
+  `dub.srt`、`dub.wav`、`<name>_dub.mp4` 副音轨混流；
+- 设置页开关、结果目录顶层 `_dub.mp4`、details 中配音产物；
+- 459 例测试通过（TTS 模型不进入 CI）。
+
+当前限制：
+
+- 只实现 Ming provider，多 provider 接口尚未落地；
+- 没做说话人分离，一个视频一个音色；
+- 没做“轻微缩短译文”的自动兜底；
+- 极短/极长 TTS 偶发异常会重试一次，仍异常则任务失败并保留字幕；
+- 独立环境依赖需要安装（当前 `venv_tiny` 已补 inflect/x_transformers/diffusers）。

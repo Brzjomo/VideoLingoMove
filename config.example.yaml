@@ -41,6 +41,16 @@ llm_sentence_split: true
 # 实验：整段（ASR segment）翻译，再按译文切字幕/分时间（默认关）
 translation:
   utterance_mode: false
+# 配音（Ming-3.0-tts）：生成副音轨，保留原音
+dubbing:
+  enabled: false
+  provider: ming
+  ming_repo: 'M:\Ming-3.0-tts'
+  ming_python: 'M:\Ming-3.0-tts\venv_tiny\Scripts\python.exe'
+  model: 'M:\Ming-3.0-tts\Ming-3.0-tts-0.5b'
+  device: cuda:0
+  max_speedup: 1.15
+  merge_max_gap: 0.35
 # ASR 后端：auto = 按识别语言自动分流（ja/ko → whisper，其余 → qwen）；也可强制 qwen / whisper
 # 实测依据见 devdocs/05-guides/10-v4原生重构方案.md 6.4（CER：中文 qwen 优、日/韩 whisper 优）
 asr:

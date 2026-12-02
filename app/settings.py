@@ -132,6 +132,10 @@ class SettingsDialog(QDialog):
         self.utterance_mode.setChecked(bool(load_key_or("translation.utterance_mode", False)))
         self.utterance_mode.setToolTip("关闭时走现有逐句流程；开启后不再先按原文切句")
         lang_form.addRow("", self.utterance_mode)
+        self.dubbing = QCheckBox("生成配音（副音轨，保留原音）")
+        self.dubbing.setChecked(bool(load_key_or("dubbing.enabled", False)))
+        self.dubbing.setToolTip("用 Ming-3.0-tts 生成译文配音，作为第二条音轨写入成片；原音保留")
+        lang_form.addRow("", self.dubbing)
         layout.addWidget(lang_box)
 
         api_box = QGroupBox("模型 API（翻译）")
@@ -369,6 +373,7 @@ class SettingsDialog(QDialog):
             "subtitle.polish_translation": self.polish.isChecked(),
             "output.burn_subtitles": self.burn.isChecked(),
             "translation.utterance_mode": self.utterance_mode.isChecked(),
+            "dubbing.enabled": self.dubbing.isChecked(),
             "subtitle.copy_to_source_dir": self.copy_subtitle.isChecked(),
             "subtitle.copy_to_source_which": self.copy_which.currentData() or "trans_src",
             "api.base_url": self.api_base.text().strip(),
