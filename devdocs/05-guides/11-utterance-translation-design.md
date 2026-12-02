@@ -199,6 +199,13 @@ ASR cleaned_chunks（词 + start/end）
 验收：所有 cue 的 `start/end` 单调、不重叠、总覆盖 utterance；
 不要求每条与原文逐词对齐。
 
+### U4c 极短字幕合并
+
+- 切行/映射后，时长 < `subtitle.short_cue_min_duration`（默认 0.8s）的 cue，
+  优先并入后一条，其次前一条；
+- 要求间隔 ≤ `subtitle.merge_max_gap`（默认 0.35s），且合并后译文不超宽；
+- 时间取并集；避免 0.2–0.3 秒的“就这样”一闪而过。
+
 ## 九、SRT 与兼容（U5）
 
 - U4 输出 `translation_results_for_subtitles.xlsx`，列：
@@ -248,7 +255,7 @@ translation:
 ### 集成测试
 
 - 假 LLM/固定翻译的端到端：U1→U5 产出 SRT，时间轴单调；
-- 现有 452 例回归全绿；
+- 现有 457 例回归全绿；
 - 真实样本（日文 6 分钟 + 韩文 100 秒）对比：
   - 译文完整句比例；
   - 时间轴单调/覆盖率；
@@ -277,3 +284,23 @@ translation:
 - 语义切分的 batch/并发与 max_tokens；
 - forced_split 的安全阈值（默认 2000 字，可按上下文调整）；
 - 原文行允许的最大显示宽度（用于断言，不反向压缩译文）。
+
+
+## 十四、v4.2.0 实现现状
+
+已实现：
+
+- U1：读 `asr_segments.json`，一个 ASR segment 一个 utterance；无 segment 时按停顿兜底；
+- U2：整段纯文本翻译，提示词要求意译/短句；复用 step4.1 术语；
+- U3：LLM 语义切行 + 标点/宽度回退；合并不超宽的悬空逗号行；
+- U4：译文宽度比例映射原文 + 时间分配 + 词边界吸附；源文切点卡住时退回字符比例，绝不整段复制；
+- U4c：极短字幕合并；
+- U5：直接写 4 种 SRT；可选 step5.2 润色（保留时间）；
+- 设置页开关；默认关闭。
+
+尚未实现（后续）：
+
+- `utterance_safety_chars` 的 forced_split（当前 ASR segment 原样使用）；
+- 单 utterance 翻译失败自动回退旧逐句链路（当前会让任务失败）；
+- 说话人分离；
+- 逐词精确对齐。
