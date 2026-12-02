@@ -163,6 +163,17 @@ class QueueWorker(QThread):
             self._runner.stop()
 
 
+def format_duration(seconds) -> str:
+    """秒数 → HH:MM:SS（小时不封顶）。"""
+    try:
+        total = int(round(float(seconds or 0)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rest = divmod(max(0, total), 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -225,6 +236,10 @@ class MainWindow(QMainWindow):
         queue_bar.addStretch(1)
         layout.addLayout(queue_bar)
         layout.addWidget(self.table, 3)
+        self.queue_summary = QLabel("")
+        self.queue_summary.setStyleSheet("color: #666; padding: 2px 4px;")
+        self.queue_summary.setVisible(False)
+        layout.addWidget(self.queue_summary)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -334,11 +349,12 @@ class MainWindow(QMainWindow):
         bar.setValue(100 if item.status == queue_mod.DONE else 0)
         self.table.setCellWidget(row, 2, bar)
         self.table.setItem(row, 3, QTableWidgetItem(
-            f"{item.seconds:.0f}s" if item.seconds else "-"))
+            format_duration(item.seconds) if item.seconds else "-"))
         self.table.setItem(row, 4, QTableWidgetItem(
             f"{item.amount:.3f} 元" if item.amount else "-"))
         if item.result_dir:
             status_item.setToolTip(f"{item.error}\n{item.result_dir}".strip())
+        self.update_queue_summary()
 
     def rebuild_table(self) -> None:
         self.table.setRowCount(0)
@@ -512,7 +528,7 @@ class MainWindow(QMainWindow):
             self.table.item(row, 1).setText(str(data["label"]))
         if "elapsed" in data:
             item.seconds = float(data["elapsed"])
-            self.table.item(row, 3).setText(f"{item.seconds:.0f}s")
+            self.table.item(row, 3).setText(format_duration(item.seconds))
         if "amount" in data:
             item.amount = float(data["amount"])
             self.table.item(row, 4).setText(f"{item.amount:.3f} 元")
@@ -524,8 +540,34 @@ class MainWindow(QMainWindow):
             self.table.item(row, 1).setToolTip(item.error)
         if item.result_dir:
             self.table.item(row, 1).setToolTip(f"{item.error}\n{item.result_dir}".strip())
+        self.update_queue_summary()
         if final:
             self.persist_queue()
+
+    def update_queue_summary(self) -> None:
+        from app import task_queue as queue_mod
+
+        if len(self.items) < 2:
+            self.queue_summary.setVisible(False)
+            return
+        progress_values = []
+        total_amount = 0.0
+        total_seconds = 0.0
+        for index, item in enumerate(self.items):
+            total_amount += float(item.amount or 0)
+            total_seconds += float(item.seconds or 0)
+            if item.status == queue_mod.DONE:
+                progress_values.append(100.0)
+            elif item.status == queue_mod.RUNNING and index < self.table.rowCount():
+                bar = self.table.cellWidget(index, 2)
+                progress_values.append(float(bar.value()) if isinstance(bar, QProgressBar) else 0.0)
+            else:
+                progress_values.append(0.0)
+        average = sum(progress_values) / len(progress_values) if progress_values else 0.0
+        self.queue_summary.setText(
+            f"总进度 {average:.0f}%    总花费 {total_amount:.3f} 元    "
+            f"总耗时 {format_duration(total_seconds)}")
+        self.queue_summary.setVisible(True)
 
     def on_all_done(self) -> None:
         self.persist_queue()

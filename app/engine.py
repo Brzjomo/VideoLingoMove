@@ -257,6 +257,12 @@ def copy_subtitle_if_enabled(source: Path, result: TaskResult, workspace: str,
     log(f"字幕已复制到视频目录：{target}")
     return target
 
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
 def run_task(
     source: str | Path,
     *,
@@ -348,7 +354,7 @@ def run_task(
 
     if result.ok:
         copy_subtitle_if_enabled(source, result, workspace, log)
-        log(f"完成：{source.name}（{result.seconds:.0f}s，约 {result.amount:.3f} 元）")
+        log(f"完成：{source.name}（{_format_elapsed(result.seconds)}，约 {result.amount:.3f} 元）")
     else:
         log(f"失败：{source.name}：{result.error}")
     _cleanup_staging(workspace)
