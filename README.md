@@ -1,6 +1,6 @@
 # VideoLingo 4（原生桌面版）
 
-当前版本：**4.3.0**。
+当前版本：**4.3.1**。
 
 把一段视频丢进窗口，自动完成**转录 → 断句 → 术语提取 → 翻译 → 字幕切分 → 润色 → 时间轴对齐 → 压制**，产出 Netflix 风格的单行字幕与成片。
 
@@ -98,6 +98,9 @@ dubbing:
   ming_python: 'M:\Ming-3.0-tts\venv_tiny\Scripts\python.exe'
   model: 'M:\Ming-3.0-tts\Ming-3.0-tts-0.5b'
   device: cuda:0
+  voice_mode: auto          # auto=自动截取；preset=现有 Ming 音色
+  voice_preset: ""
+  overwrite_source: false   # true=直接覆盖原视频
   max_speedup: 1.15
   merge_max_gap: 0.35
 ```
@@ -199,7 +202,10 @@ pricing: { ... }          # 价目表（峰谷/节假日/模型单价）
 api: { base_url, key, model, max_workers: 8, max_tokens: 8192 }
 ```
 
-设置页（窗口右上「设置…」）覆盖高频项：**配音副音轨**、ASR 后端/档位、离线模型目录、源/目标语言、仅转录、断句优化、润色、压制、**双语字幕复制回视频目录**、API、翻译并发、**价目表编辑（6 个价格 + 峰谷时段）**、结果目录、体检/修复入口。
+设置页（窗口右上「设置…」）覆盖 ASR、语言、断句、润色、压制、字幕复制回视频目录、结果目录等；**配音**和**模型 API**分别有独立设置窗口：
+
+- 「配音设置…」：后端、Ming 目录/Python/模型、设备、音色来源（自动截取或 Ming 现有音色）、最大加速、直接写回原视频；
+- 「模型 API 设置…」：Base URL、API Key、模型、最大输出 token、翻译并发。
 
 ---
 

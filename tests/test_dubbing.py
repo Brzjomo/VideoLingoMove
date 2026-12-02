@@ -16,6 +16,28 @@ class TestDubbingHelpers(unittest.TestCase):
         self.assertEqual(timeline._tts_text("你好。"), "你好。")
         self.assertEqual(timeline._tts_text("你好，"), "你好。")
 
+    def test_preset_voice_reads_user_added_entry(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from core.dubbing import reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            preset_dir = repo / "data" / "voice_presets"
+            audio_dir = preset_dir / "voice_audio"
+            audio_dir.mkdir(parents=True)
+            wav = audio_dir / "custom.wav"
+            wav.write_bytes(b"RIFF")
+            (preset_dir / "voice_prompts.json").write_text(
+                json.dumps({"custom": {"text": "测试音色。", "audio": "voice_audio/custom.wav"}},
+                           ensure_ascii=False), encoding="utf-8")
+            path, text = reference.extract_reference(
+                Path("unused.mp4"), repo / "out", repo=str(repo),
+                voice_mode="preset", preset="custom")
+            self.assertEqual(path, wav)
+            self.assertEqual(text, "测试音色。")
+
     def test_group_rows_does_not_cross_long_group(self):
         rows = [
             {"Source": "a", "Translation": "第一句", "start": 0.0, "end": 1.0},

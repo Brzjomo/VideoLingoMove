@@ -132,27 +132,24 @@ class SettingsDialog(QDialog):
         self.utterance_mode.setChecked(bool(load_key_or("translation.utterance_mode", False)))
         self.utterance_mode.setToolTip("关闭时走现有逐句流程；开启后不再先按原文切句")
         lang_form.addRow("", self.utterance_mode)
+        dubbing_row = QHBoxLayout()
         self.dubbing = QCheckBox("生成配音（副音轨，保留原音）")
         self.dubbing.setChecked(bool(load_key_or("dubbing.enabled", False)))
         self.dubbing.setToolTip("用 Ming-3.0-tts 生成译文配音，作为第二条音轨写入成片；原音保留")
-        lang_form.addRow("", self.dubbing)
+        dubbing_button = QPushButton("配音设置…")
+        dubbing_button.clicked.connect(self._open_dubbing_settings)
+        dubbing_row.addWidget(self.dubbing, 1)
+        dubbing_row.addWidget(dubbing_button)
+        lang_form.addRow("", dubbing_row)
         layout.addWidget(lang_box)
 
-        api_box = QGroupBox("模型 API（翻译）")
-        api_form = QFormLayout(api_box)
-        self.api_base = QLineEdit(str(load_key_or("api.base_url", "")))
-        self.api_key = QLineEdit(str(load_key_or("api.key", "")))
-        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_model = QLineEdit(str(load_key_or("api.model", "")))
-        self.api_workers = QSpinBox()
-        self.api_workers.setRange(1, 2500)
-        self.api_workers.setValue(int(load_key_or("api.max_workers", 8) or 8))
-        self.api_workers.setToolTip("同时发出的 LLM 请求数；DeepSeek 并发上限 2500，默认 8 足够单视频")
-        api_form.addRow("Base URL", self.api_base)
-        api_form.addRow("API Key", self.api_key)
-        api_form.addRow("模型", self.api_model)
-        api_form.addRow("翻译并发", self.api_workers)
-        layout.addWidget(api_box)
+        api_row = QHBoxLayout()
+        self.api_label = QLabel(self._api_summary())
+        api_button = QPushButton("模型 API 设置…")
+        api_button.clicked.connect(self._open_api_settings)
+        api_row.addWidget(self.api_label, 1)
+        api_row.addWidget(api_button)
+        layout.addLayout(api_row)
 
         price_box = QGroupBox("价格（元 / 百万 tokens，可自行修改）")
         price_form = QFormLayout(price_box)
@@ -228,6 +225,21 @@ class SettingsDialog(QDialog):
         layout.addWidget(buttons)
 
     # ------------------------------------------------------------ 辅助 ----
+
+    def _api_summary(self) -> str:
+        model = str(load_key_or("api.model", "") or "未配置")
+        return f"模型：{model}"
+
+    def _open_api_settings(self) -> None:
+        from app.api_settings import APISettingsDialog
+
+        APISettingsDialog(self).exec()
+
+    def _open_dubbing_settings(self) -> None:
+        from app.dubbing_settings import DubbingSettingsDialog
+
+        DubbingSettingsDialog(self).exec()
+        self.dubbing.setChecked(bool(load_key_or("dubbing.enabled", False)))
 
     def _model_summary(self) -> str:
         try:
@@ -376,10 +388,6 @@ class SettingsDialog(QDialog):
             "dubbing.enabled": self.dubbing.isChecked(),
             "subtitle.copy_to_source_dir": self.copy_subtitle.isChecked(),
             "subtitle.copy_to_source_which": self.copy_which.currentData() or "trans_src",
-            "api.base_url": self.api_base.text().strip(),
-            "api.key": self.api_key.text().strip(),
-            "api.model": self.api_model.text().strip(),
-            "api.max_workers": int(self.api_workers.value()),
             "output.results_dir": self.results_dir.text().strip() or "./results",
         }
         if not self._save_prices():

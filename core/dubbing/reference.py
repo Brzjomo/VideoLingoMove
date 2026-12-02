@@ -51,8 +51,16 @@ def _audio_source(media: Path) -> Path:
     return media
 
 
-def extract_reference(media: Path, out_dir: Path) -> Tuple[Path, str]:
-    """Return (reference WAV, reference text). Raises RuntimeError if impossible."""
+def extract_reference(media: Path, out_dir: Path, repo: str = "",
+                      voice_mode: str = "auto", preset: str = "") -> Tuple[Path, str]:
+    """Return (reference audio, reference text). Raises RuntimeError if impossible."""
+    if voice_mode == "preset":
+        for item in list_voice_presets(repo):
+            if item["name"] == preset:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "reference.txt").write_text(item["text"], encoding="utf-8")
+                return Path(item["audio"]), item["text"]
+        raise RuntimeError(f"Ming 音色不存在：{preset}")
     segments = sorted(_segments(), key=_score, reverse=True)
     if not segments:
         raise RuntimeError("没有 ASR segment，无法自动选择音色参考")
@@ -92,3 +100,23 @@ def extract_reference(media: Path, out_dir: Path) -> Tuple[Path, str]:
         raise RuntimeError(f"截取音色参考失败：{proc.stderr[-500:]}")
     (out_dir / "reference.txt").write_text(text, encoding="utf-8")
     return output, text
+
+def list_voice_presets(repo: str) -> List[Dict[str, str]]:
+    """读取 Ming 的 voice_prompts.json；用户后来添加的条目也会出现。"""
+    root = Path(repo) / "data" / "voice_presets"
+    path = root / "voice_prompts.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    presets = []
+    for name, item in (data or {}).items():
+        if not isinstance(item, dict):
+            continue
+        audio = root / str(item.get("audio", ""))
+        text = str(item.get("text", "")).strip()
+        if audio.is_file() and text:
+            presets.append({"name": str(name), "text": text, "audio": str(audio)})
+    return presets

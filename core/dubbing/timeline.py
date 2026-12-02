@@ -271,7 +271,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
     device = str(load_key_or("dubbing.device", "cuda:0"))
     max_speedup = float(load_key_or("dubbing.max_speedup", 1.15))
     DUB_DIR.mkdir(parents=True, exist_ok=True)
-    reference, reference_text = extract_reference(Path(media), DUB_DIR)
+    voice_mode = str(load_key_or("dubbing.voice_mode", "auto") or "auto")
+    voice_preset = str(load_key_or("dubbing.voice_preset", "") or "")
+    reference, reference_text = extract_reference(
+        Path(media), DUB_DIR, repo=repo, voice_mode=voice_mode, preset=voice_preset)
     log(f"音色参考：{reference.name}（{reference_text[:30]}…）")
 
     rows = _load_rows()
@@ -329,6 +332,14 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
     final_video = Path("output/output_sub.mp4")
     if not final_video.is_file():
         final_video = Path(media)
+    overwrite = bool(load_key_or("dubbing.overwrite_source", False))
+    if overwrite:
+        # 先写临时文件再替换，避免 ffmpeg 读写同一路径
+        output = Path(media).with_suffix(".dubbing_tmp.mp4")
+        _mux(final_video, dub_wav, output)
+        os.replace(output, Path(media))
+        log(f"配音已写入原视频：{media}（总时长 {total:.1f}s）")
+        return Path(media)
     output = Path("output") / f"{Path(media).stem}_dub.mp4"
     _mux(final_video, dub_wav, output)
     log(f"配音副音轨已生成：{output}（总时长 {total:.1f}s）")

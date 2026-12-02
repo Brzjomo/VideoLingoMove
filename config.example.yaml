@@ -49,6 +49,9 @@ dubbing:
   ming_python: 'M:\Ming-3.0-tts\venv_tiny\Scripts\python.exe'
   model: 'M:\Ming-3.0-tts\Ming-3.0-tts-0.5b'
   device: cuda:0
+  voice_mode: auto          # auto=自动从视频截取；preset=使用 Ming 现有音色
+  voice_preset: ""          # voice_mode=preset 时的音色名
+  overwrite_source: false   # true=直接写回原视频（覆盖，不备份）
   max_speedup: 1.15
   merge_max_gap: 0.35
 # ASR 后端：auto = 按识别语言自动分流（ja/ko → whisper，其余 → qwen）；也可强制 qwen / whisper

@@ -196,6 +196,15 @@ ffmpeg -y -i final.mp4 -i dub.wav \
 
 ## 十一、v4.3.0 实现现状
 
+v4.3.1 追加：
+
+- 配音设置独立窗口；音色来源 `dubbing.voice_mode=auto|preset`，现有音色读取
+  `data/voice_presets/voice_prompts.json`，用户新增条目刷新即可；
+- `dubbing.overwrite_source=true` 时直接覆盖原视频（无备份，UI 有警告）；
+  默认 false，生成 `<name>_dub.mp4`；
+- 模型 API 设置独立窗口（Base URL / Key / 模型 / max_tokens / 并发）。
+
+
 已实现：
 
 - `core/dubbing/ming_worker.py`：独立 Python 环境常驻 worker，加载 0.5b；
