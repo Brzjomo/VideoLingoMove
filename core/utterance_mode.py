@@ -139,10 +139,43 @@ def load_utterances() -> List[Dict[str, Any]]:
 
 # ---------------------------------------------------------------- U2
 
+def prepare_utterances() -> None:
+    """U1：分组并写 sentence_splitbymeaning.txt，供术语提取使用。"""
+    utterances = load_utterances()
+    text = "\n".join(str(item["text"]).strip() for item in utterances if str(item["text"]).strip())
+    Path("output/log/sentence_splitbymeaning.txt").write_text(text, encoding="utf-8")
+    console.print(f"[green]✅ 整段分组完成：{len(utterances)} 个 utterance[/green]")
+
+
+def _terminology_hint() -> str:
+    path = Path("output/log/terminology.json")
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    topic = str(data.get("topic", "") or "").strip()
+    terms = data.get("terms") or []
+    lines = []
+    if topic:
+        lines.append(f"Topic: {topic}")
+    for term in terms[:50]:
+        src = str(term.get("src", "")).strip()
+        tgt = str(term.get("tgt", "")).strip()
+        note = str(term.get("note", "")).strip()
+        if src and tgt:
+            lines.append(f"- {src} => {tgt}" + (f" ({note})" if note else ""))
+    return "\n".join(lines)
+
+
 def _translate_one(utterance: Dict[str, Any]) -> Dict[str, Any]:
     _check_cancel()
     source = str(utterance["text"]).strip()
     target_language = load_key("target_language")
+    term_hint = _terminology_hint()
+    terminology_block = ("\n### Terminology\nUse these translations consistently:\n"
+                         f"{term_hint}\n") if term_hint else ""
     prompt = f"""### Role
 You are a professional subtitle translator.
 
@@ -155,6 +188,7 @@ Keep the meaning, tone and terminology. Do not summarize or omit content.
 <source>
 {source}
 </source>
+{terminology_block}
 """.strip()
     for attempt in range(3):
         raw = ask_gpt(prompt, response_json=False,
@@ -170,7 +204,12 @@ Keep the meaning, tone and terminology. Do not summarize or omit content.
 
 
 def translate_utterances() -> None:
-    utterances = load_utterances()
+    path = Path(UTTERANCES_FILE)
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        utterances = data.get("utterances", data)
+    else:
+        utterances = load_utterances()
     if not utterances:
         raise ValueError("没有可翻译的 ASR segment")
     console.print(f"[cyan]🌐 整段翻译模式：{len(utterances)} 个 utterance[/cyan]")
@@ -393,6 +432,27 @@ def _write_srt(rows: List[Dict[str, Any]]) -> None:
         Path("output", filename).write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
 
+def _apply_polish(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not bool(load_key_or("subtitle.polish_translation", False)):
+        return rows
+    try:
+        from core import step5_2_polish_subs as polish
+
+        polish.polish_subs_main()
+        path = Path("output/log/translation_results_polished.xlsx")
+        if not path.is_file():
+            return rows
+        df = pd.read_excel(path)
+        if len(df) != len(rows):
+            console.print("[yellow]⚠️ 润色结果行数不一致，保留未润色字幕[/yellow]")
+            return rows
+        for row, text in zip(rows, df["Translation"].tolist()):
+            row["Translation"] = str(text)
+    except Exception as error:  # noqa: BLE001
+        console.print(f"[yellow]⚠️ 整段模式润色失败，保留未润色字幕：{error}[/yellow]")
+    return rows
+
+
 def write_subtitles() -> None:
     data = json.loads(Path(UTTERANCE_TRANSLATIONS_FILE).read_text(encoding="utf-8"))
     utterances = data.get("utterances", data)
@@ -400,11 +460,13 @@ def write_subtitles() -> None:
     rows = _build_rows(utterances, limits)
     table = pd.DataFrame([
         {"Source": row["Source"], "Translation": row["Translation"],
+         "start": row["start"], "end": row["end"],
          "timestamp": f"{_fmt_time(row['start'])} --> {_fmt_time(row['end'])}",
          "duration": round(row["end"] - row["start"], 3)}
         for row in rows
     ])
     table.to_excel(SUBTITLE_TABLE_FILE, index=False)
+    rows = _apply_polish(rows)
     _write_srt(rows)
     console.print(f"[green]✅ 整段字幕完成：{len(rows)} 条[/green]")
 

@@ -320,7 +320,11 @@ def polish_subs_main():
     polished, stats = polish_lines(df['Source'].tolist(), df['Translation'].tolist(),
                                   max_width=limits.tr_limit, use_thinking=use_thinking,
                                   long_lines_only=long_lines_only)
-    df_out = pd.DataFrame({'Source': df['Source'].tolist(), 'Translation': polished})
+    data = {'Source': df['Source'].tolist(), 'Translation': polished}
+    for extra in ('start', 'end', 'timestamp', 'duration'):
+        if extra in df.columns:
+            data[extra] = df[extra].tolist()
+    df_out = pd.DataFrame(data)
     df_out.to_excel(OUTPUT_POLISHED_FILE, index=False)
 
     console.print(f"[cyan]{polish_stats_line(stats)}[/cyan]")

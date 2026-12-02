@@ -148,6 +148,8 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     if not load_key("transcription_only") and load_key_or("translation.utterance_mode", False):
         steps: List[Tuple[str, Callable[[], None]]] = [
             ("转录（ASR）", step2.transcribe),
+            ("整段分组", utterance.prepare_utterances),
+            ("术语提取", step4_1.get_summary),
             ("整段翻译", utterance.translate_utterances),
             ("字幕切分/时间轴", utterance.write_subtitles),
         ]
