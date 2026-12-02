@@ -49,19 +49,29 @@ def main() -> int:
             if job.get("action") == "quit":
                 break
             text = str(job.get("text", "")).strip()
-            reference_wav = str(job.get("reference_wav", ""))
+            reference_wav = str(job.get("reference_wav", "") or "")
             reference_text = str(job.get("reference_text", "")).strip()
             output = str(job.get("output", ""))
-            if not text or not reference_wav or not output:
-                raise ValueError("text/reference_wav/output required")
+            if not text or not output:
+                raise ValueError("text/output required")
             language = str(job.get("language", "Chinese"))
-            wav = model.synthesize(
-                task="TTS",
-                text=text,
-                language_id=language,
-                prompt_wav_path=reference_wav,
-                prompt_text=reference_text,
-            )
+            task = str(job.get("task", "TTS")).upper()
+            if task == "IP":
+                ip = str(job.get("ip", "")).strip()
+                if not ip:
+                    raise ValueError("IP task requires ip")
+                wav = model.synthesize(task="IP", text=text,
+                                       language_id=language, controls={"ip": ip})
+            else:
+                if not reference_wav:
+                    raise ValueError("TTS task requires reference_wav")
+                wav = model.synthesize(
+                    task="TTS",
+                    text=text,
+                    language_id=language,
+                    prompt_wav_path=reference_wav,
+                    prompt_text=reference_text,
+                )
             array = wav.squeeze(0).cpu().numpy().astype(np.float32)
             Path(output).parent.mkdir(parents=True, exist_ok=True)
             sf.write(output, array, model.sample_rate)

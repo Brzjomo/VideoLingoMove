@@ -72,19 +72,22 @@ class MingProvider:
         self.sample_rate = int(data.get("sample_rate", 44100))
         self.log(f"配音引擎就绪：{self.sample_rate} Hz")
 
-    def synthesize(self, text: str, reference_wav: Path, reference_text: str,
-                   output_wav: Path) -> float:
+    def synthesize(self, text: str, reference_wav: Optional[Path], reference_text: str,
+                   output_wav: Path, task: str = "TTS", ip: Optional[str] = None) -> float:
         self.start()
         assert self.process and self.process.stdin and self.process.stdout
         self._counter += 1
         job = {
             "id": str(self._counter),
             "text": text,
-            "reference_wav": str(Path(reference_wav).resolve()),
             "reference_text": reference_text,
             "output": str(Path(output_wav).resolve()),
             "language": "Chinese",
+            "task": task,
+            "ip": ip or "",
         }
+        if reference_wav is not None:
+            job["reference_wav"] = str(Path(reference_wav).resolve())
         self.process.stdin.write(json.dumps(job, ensure_ascii=False) + "\n")
         self.process.stdin.flush()
         line = self.process.stdout.readline()

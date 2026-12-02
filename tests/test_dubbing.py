@@ -63,6 +63,23 @@ class TestDubbingHelpers(unittest.TestCase):
             self.assertEqual(path, wav)
             self.assertEqual(text, "异环被称为前瞻神游。")
 
+    def test_builtin_catalog_voices_are_loaded(self):
+        import tempfile
+        from pathlib import Path
+        from core.dubbing import reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Path(tmp) / "studio"
+            studio.mkdir()
+            (studio / "catalog.py").write_text(
+                "BUILTIN_VOICES = [{'id': '灵小柔', 'name': '灵小柔', 'en': 'Ling Xiaorou'}]\n",
+                encoding="utf-8")
+            voices = reference.list_builtin_voices(tmp)
+            self.assertEqual(len(voices), 1)
+            self.assertEqual(voices[0]["id"], "builtin:灵小柔")
+            self.assertEqual(voices[0]["task"], "IP")
+            self.assertEqual(voices[0]["ip"], "灵小柔")
+
     def test_group_rows_does_not_cross_long_group(self):
         rows = [
             {"Source": "a", "Translation": "第一句", "start": 0.0, "end": 1.0},

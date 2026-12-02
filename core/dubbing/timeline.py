@@ -18,7 +18,7 @@ from core.config_utils import get_source_language, load_key_or
 from core.subtitle_limits import measure
 
 from .ming import MingProvider, TTSError
-from .reference import extract_reference
+from .reference import extract_reference, resolve_voice
 
 
 TABLE = Path("output/log/translation_results_for_subtitles.xlsx")
@@ -273,9 +273,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
     DUB_DIR.mkdir(parents=True, exist_ok=True)
     voice_mode = str(load_key_or("dubbing.voice_mode", "auto") or "auto")
     voice_preset = str(load_key_or("dubbing.voice_preset", "") or "")
-    reference, reference_text = extract_reference(
-        Path(media), DUB_DIR, repo=repo, voice_mode=voice_mode, preset=voice_preset)
-    log(f"音色参考：{reference.name}（{reference_text[:30]}…）")
+    voice = resolve_voice(Path(media), repo, voice_mode, voice_preset)
+    reference_text = voice.get("text", "")
+    log(f"音色：{voice.get('ip') or Path(voice.get('audio', '')).name or '自动截取'}"
+        f"（{reference_text[:20]}…）")
 
     rows = _load_rows()
     video_duration = _media_duration(Path(media))
@@ -289,11 +290,11 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
         for index, group in enumerate(groups):
             text = _tts_text(str(group["Translation"]))
             raw = DUB_DIR / f"clip_{index:04d}.wav"
-            duration = provider.synthesize(text, reference, reference_text, raw)
+            duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
             window = max(0.05, float(group["end"]) - float(group["start"]))
             if duration > max(10.0, window * 3.0):
                 log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
-                duration = provider.synthesize(text, reference, reference_text, raw)
+                duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
                 if duration > max(10.0, window * 3.0):
                     raise RuntimeError(
                         f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"

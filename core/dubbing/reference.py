@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 from pathlib import Path
@@ -101,16 +102,42 @@ def extract_reference(media: Path, out_dir: Path, repo: str = "",
     (out_dir / "reference.txt").write_text(text, encoding="utf-8")
     return output, text
 
+def list_builtin_voices(repo: str) -> List[Dict[str, str]]:
+    """读取 studio/catalog.py 的 BUILTIN_VOICES（32 个内置音色）。"""
+    path = Path(repo) / "studio" / "catalog.py"
+    if not path.is_file():
+        return []
+    try:
+        spec = importlib.util.spec_from_file_location("_ming_studio_catalog", path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+        voices = getattr(module, "BUILTIN_VOICES", []) or []
+    except Exception:
+        return []
+    result = []
+    for item in voices:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        name = str(item.get("name") or item.get("en") or item["id"])
+        result.append({
+            "id": f"builtin:{item['id']}",
+            "name": f"{name}（内置）",
+            "text": "",
+            "audio": "",
+            "source": "builtin",
+            "task": "IP",
+            "ip": str(item["id"]),
+        })
+    return result
+
+
 def list_voice_presets(repo: str) -> List[Dict[str, str]]:
-    """读取 Ming 内置音色和 Studio 上传的音色。
-
-    - data/voice_presets/voice_prompts.json
-    - studio/data/uploads/index.json（Studio 里上传/定义过的音色）
-
-    返回的 id 用于配置持久化；Studio 条目带 studio: 前缀，避免和内置同名。
-    """
+    """读取 Ming 内置音色、参考音色和 Studio 上传音色。"""
     root = Path(repo)
     presets: List[Dict[str, str]] = []
+    # 32 个内置 premium voices（IP task）
+    presets.extend(list_builtin_voices(repo))
     prompts = root / "data" / "voice_presets" / "voice_prompts.json"
     if prompts.is_file():
         try:
@@ -124,7 +151,8 @@ def list_voice_presets(repo: str) -> List[Dict[str, str]]:
             text = str(item.get("text", "")).strip()
             if audio.is_file() and text:
                 presets.append({"id": str(name), "name": str(name),
-                                "text": text, "audio": str(audio), "source": "preset"})
+                                "text": text, "audio": str(audio), "source": "preset",
+                                "task": "TTS"})
     uploads = root / "studio" / "data" / "uploads" / "index.json"
     if uploads.is_file():
         try:
@@ -140,5 +168,18 @@ def list_voice_presets(repo: str) -> List[Dict[str, str]]:
                 name = str(item.get("name") or item.get("filename") or item.get("id") or audio.stem)
                 presets.append({"id": f"studio:{item.get('id', audio.stem)}",
                                 "name": f"{name}（Studio）", "text": text,
-                                "audio": str(audio), "source": "studio"})
+                                "audio": str(audio), "source": "studio",
+                                "task": "TTS"})
     return presets
+
+
+def resolve_voice(media: Path, repo: str, voice_mode: str, preset: str) -> Dict[str, str]:
+    """返回 {task, audio, text, ip}；auto 时从视频截取。"""
+    if voice_mode != "preset":
+        path, text = extract_reference(Path(media), Path("output/dubbing"))
+        return {"task": "TTS", "audio": str(path), "text": text, "ip": ""}
+    for item in list_voice_presets(repo):
+        if item["id"] == preset or item["name"] == preset:
+            return {"task": item.get("task", "TTS"), "audio": item.get("audio", ""),
+                    "text": item.get("text", ""), "ip": item.get("ip", "")}
+    raise RuntimeError(f"Ming 音色不存在：{preset}")

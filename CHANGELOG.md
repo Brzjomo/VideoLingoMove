@@ -1,5 +1,13 @@
 # 更新日志
 
+## v4.3.5 — 2026-12-02
+
+- 配音现有音色列表加入 Ming Studio 的 **32 个内置 premium 音色**（IP task），
+  从 `studio/catalog.py` 的 `BUILTIN_VOICES` 动态读取；
+- Studio 上传音色（`studio/data/uploads/index.json`）和参考音色继续保留；
+- 内置音色不需要参考音频/文本，直接按 IP 合成。
+
+---
 ## v4.3.4 — 2026-12-02
 
 - 配音现有音色列表合并 Ming Studio 上传/定义的音色：
