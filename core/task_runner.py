@@ -171,10 +171,14 @@ class TaskRunner:
 
     @property
     def progress(self) -> float:
-        """0.0 ~ 1.0"""
+        """0.0 ~ 1.0；未完成的当前步骤只算半步，避免最后一步（如配音）一开始就 100%。"""
         if self.total_steps == 0:
             return 0.0
-        return min((self.current_step + 1) / self.total_steps, 1.0)
+        if self.state == "completed":
+            return 1.0
+        if self.current_step < 0:
+            return 0.0
+        return min((self.current_step + 0.5) / self.total_steps, 1.0)
 
     # ------ 内部实现 ------
 
