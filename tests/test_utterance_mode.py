@@ -34,6 +34,19 @@ class TestUtteranceRows(unittest.TestCase):
         self.assertGreater(len(lines), 1)
         self.assertEqual("".join(lines), "第一句。第二句。第三句。")
 
+    def test_many_target_lines_never_duplicate_full_source(self):
+        source = "あいうえおかきくけこ"
+        words = [{"word": ch, "start": float(i), "end": float(i) + 1}
+                 for i, ch in enumerate(source)]
+        utterances = [{"id": 0, "text": source, "translation": "译" * 30,
+                       "start": 0.0, "end": 10.0, "words": words}]
+        limits = types.SimpleNamespace(tr_limit=1.0)
+        with mock.patch.object(um, "_semantic_split", return_value=["译" * 2] * 15):
+            rows = um._build_rows(utterances, limits)
+        self.assertEqual(len(rows), 15)
+        self.assertTrue(all(row["Source"] != source for row in rows))
+        self.assertTrue(all(len(row["Source"]) <= 2 for row in rows))
+
     def test_time_format(self):
         self.assertEqual(um._fmt_time(65.5), "00:01:05,500")
 

@@ -390,13 +390,17 @@ def _build_rows(utterances: List[Dict[str, Any]], limits) -> List[Dict[str, Any]
         used_width = 0.0
         for i, (line, width) in enumerate(zip(lines, widths)):
             used_width += width
-            next_cut = len(source) if i == len(lines) - 1 else int(round(len(source) * used_width / total))
-            next_cut = _word_boundary(words, next_cut) if words else next_cut
-            next_cut = max(source_cut + 1, min(len(source) - (len(lines) - i - 1), next_cut))
+            raw_cut = len(source) if i == len(lines) - 1 else int(round(len(source) * used_width / total))
+            snapped = _word_boundary(words, raw_cut) if words else raw_cut
+            # 词边界吸附不能把切点卡住；卡住就退回字符比例，保证每行拿到自己的片段
+            next_cut = snapped if snapped > source_cut else raw_cut
+            next_cut = max(source_cut + 1, min(len(source), next_cut))
             source_part = source[source_cut:next_cut].strip()
             source_cut = next_cut
-            if not source_part:
-                source_part = source
+            if not source_part and source:
+                # 绝不把整段原文塞进单行；宁可用相邻一个字
+                start = max(0, min(len(source) - 1, source_cut - 1))
+                source_part = source[start:start + 1]
             ratio_end = used_width / total
             ratio_start = (used_width - width) / total
             start = float(utterance["start"]) + (float(utterance["end"]) - float(utterance["start"])) * ratio_start
