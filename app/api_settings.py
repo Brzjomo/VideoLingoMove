@@ -24,6 +24,10 @@ class APISettingsDialog(QDialog):
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.model = QLineEdit(str(load_key_or("api.model", "")))
         self.model.setPlaceholderText("例如 deepseek-chat")
+        self.max_tokens = QSpinBox()
+        self.max_tokens.setRange(256, 32768)
+        self.max_tokens.setValue(int(load_key_or("api.max_tokens", 8192) or 8192))
+        self.max_tokens.setToolTip("单次回答的最大输出 token；长翻译可适当提高")
         self.workers = QSpinBox()
         self.workers.setRange(1, 2500)
         self.workers.setValue(int(load_key_or("api.max_workers", 8) or 8))
@@ -48,6 +52,7 @@ class APISettingsDialog(QDialog):
                 "api.base_url": self.base_url.text().strip(),
                 "api.key": self.api_key.text().strip(),
                 "api.model": self.model.text().strip(),
+                "api.max_tokens": int(self.max_tokens.value()),
                 "api.max_workers": int(self.workers.value()),
             }.items():
                 update_key(key, value, add_missing=True)
