@@ -81,6 +81,9 @@ dubbing:
   ming_python: M:\Ming-3.0-tts\venv_tiny\Scripts\python.exe
   model: Ming-3.0-tts-0.5b
   device: cuda:0
+  voice_mode: auto          # auto | preset
+  voice_preset: ""          # builtin:灵小川 / studio:up_xxx / 参考音色名
+  overwrite_source: false   # true=覆盖原视频，不备份
   reference_min_seconds: 5
   reference_max_seconds: 10
   max_speedup: 1.15
@@ -198,8 +201,9 @@ ffmpeg -y -i final.mp4 -i dub.wav \
 
 v4.3.1 追加：
 
-- 配音设置独立窗口；音色来源 `dubbing.voice_mode=auto|preset`，现有音色读取
-  `data/voice_presets/voice_prompts.json`，用户新增条目刷新即可；
+- 配音设置独立窗口；音色来源 `dubbing.voice_mode=auto|preset`，现有音色包含
+  32 个 Ming 内置音色（`studio/catalog.py`）、`data/voice_presets/voice_prompts.json`
+  和 Studio 上传 `studio/data/uploads/index.json`；
 - `dubbing.overwrite_source=true` 时直接覆盖原视频（无备份，UI 有警告）；
   默认 false，生成 `<name>.mp4`；
 - 模型 API 设置独立窗口（Base URL / Key / 模型 / max_tokens / 并发）。
@@ -213,7 +217,11 @@ v4.3.1 追加：
 - `core/dubbing/timeline.py`：短句分组、TTS、1.15× atempo、局部时间重排、
   `dub.srt`、`dub.wav`、`<name>.mp4` 副音轨混流；
 - 设置页开关、结果目录顶层 `<视频名>.mp4`、details 中配音产物；
-- 459 例测试通过（TTS 模型不进入 CI）。
+- 音色来源：自动截取、32 个 Ming 内置音色（`studio/catalog.py`）、
+  `data/voice_presets/voice_prompts.json`、Studio 上传 `studio/data/uploads/index.json`；
+- 内置音色与 Studio 参数对齐（IP 用 `use_zero_spk_emb=True`、不传 `language_id`；
+  克隆 TTS 用 `use_spk_emb=True`），`max_length` 保持 24；
+- 464 例测试通过（TTS 模型不进入 CI）。
 
 当前限制：
 
@@ -221,4 +229,5 @@ v4.3.1 追加：
 - 没做说话人分离，一个视频一个音色；
 - 没做“轻微缩短译文”的自动兜底；
 - 极短/极长 TTS 偶发异常会重试一次，仍异常则任务失败并保留字幕；
+- 自动截取音色仍可能因参考片段不干净而影响音质，优先使用内置/Studio 音色；
 - 独立环境依赖需要安装（当前 `venv_tiny` 已补 inflect/x_transformers/diffusers）。
