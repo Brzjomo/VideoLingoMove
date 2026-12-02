@@ -19,7 +19,7 @@ last_verified: 2026-12-02
 - 允许在实在放不下时**轻微缩短译文**（只删冗余语气词/重复词，不改信息）；
 - 同一 ASR 段内合并相邻短句再合成，避免逐条读得断断续续；
 - 自动从原视频截取合适语音片段作为音色参考；
-- 输出 `<视频名>_dub.mp4`，原音轨保留为第 1 轨，配音为第 2 轨；
+- 输出 `<视频名>.mp4`，原音轨保留为第 1 轨，配音为第 2 轨；
   用户可在播放器里切换，默认仍用原音。
 
 ## 二、总体流程
@@ -42,7 +42,7 @@ last_verified: 2026-12-02
         │  output/dubbing/dub.srt（调整后的字幕）
         ▼
 [D5] 混流：原视频/原音 + 配音副音轨
-        │  <视频名>_dub.mp4
+        │  <视频名>.mp4
         ▼
 [D6] 可选：用调整后的字幕重新压制（避免字幕与配音错位）
 ```
@@ -85,7 +85,7 @@ dubbing:
   reference_max_seconds: 10
   max_speedup: 1.15
   merge_max_gap: 0.35
-  output_suffix: _dub
+  # 成片固定为 <视频名>.mp4
 ```
 
 ## 四、音色参考自动截取（D1）
@@ -155,12 +155,12 @@ ffmpeg -y -i final.mp4 -i dub.wav \
   -metadata:s:a:0 title="原音" \
   -metadata:s:a:1 title="中文配音" -metadata:s:a:1 language=zho \
   -disposition:a:0 default -disposition:a:1 0 \
-  output/<name>_dub.mp4
+  output/<name>.mp4
 ```
 
 - 原音轨保留；配音是**可选副音轨**，不设为默认；
 - 原音编码不兼容 MP4 时，原音也转 AAC，仍保留两条；
-- 纯音频输入：输出 `<name>_dub.m4a`（原音 + 配音两轨），不强行造视频；
+- 纯音频输入：输出 `<name>.m4a`（原音 + 配音两轨），不强行造视频；
 - 不覆盖原视频文件。
 
 ## 八、与现有流程的接入点
@@ -201,7 +201,7 @@ v4.3.1 追加：
 - 配音设置独立窗口；音色来源 `dubbing.voice_mode=auto|preset`，现有音色读取
   `data/voice_presets/voice_prompts.json`，用户新增条目刷新即可；
 - `dubbing.overwrite_source=true` 时直接覆盖原视频（无备份，UI 有警告）；
-  默认 false，生成 `<name>_dub.mp4`；
+  默认 false，生成 `<name>.mp4`；
 - 模型 API 设置独立窗口（Base URL / Key / 模型 / max_tokens / 并发）。
 
 
@@ -211,8 +211,8 @@ v4.3.1 追加：
 - `core/dubbing/ming.py`：subprocess JSON 行协议、绝对路径、关闭 worker；
 - `core/dubbing/reference.py`：从 ASR segment 选 5–10s 参考，截 WAV + 原文；
 - `core/dubbing/timeline.py`：短句分组、TTS、1.15× atempo、局部时间重排、
-  `dub.srt`、`dub.wav`、`<name>_dub.mp4` 副音轨混流；
-- 设置页开关、结果目录顶层 `_dub.mp4`、details 中配音产物；
+  `dub.srt`、`dub.wav`、`<name>.mp4` 副音轨混流；
+- 设置页开关、结果目录顶层 `<视频名>.mp4`、details 中配音产物；
 - 459 例测试通过（TTS 模型不进入 CI）。
 
 当前限制：

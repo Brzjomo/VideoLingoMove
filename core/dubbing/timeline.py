@@ -340,7 +340,9 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
         os.replace(output, Path(media))
         log(f"配音已写入原视频：{media}（总时长 {total:.1f}s）")
         return Path(media)
-    output = Path("output") / f"{Path(media).stem}_dub.mp4"
+    output = Path("output") / f"{Path(media).stem}.mp4"
+    if output.resolve() == Path(media).resolve():
+        output = Path("output") / f"{Path(media).stem}_voiced.mp4"
     _mux(final_video, dub_wav, output)
     log(f"配音副音轨已生成：{output}（总时长 {total:.1f}s）")
     return output
