@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -23,6 +25,16 @@ from .reference import extract_reference, resolve_voice
 
 TABLE = Path("output/log/translation_results_for_subtitles.xlsx")
 DUB_DIR = Path("output/dubbing")
+
+# 可以直接 copy 进 MP4 的音轨编码；其余（PCM / Vorbis / DTS…）单轨转 AAC，
+# 否则成片要么混流失败、要么播放器放不出声。
+MP4_AUDIO_CODECS = {"aac", "mp3", "mp2", "ac3", "eac3", "alac", "flac"}
+
+#: 每段 TTS 先归一到这个 LUFS，保证句间响度一致；整轨最后再对齐原音轨
+CLIP_TARGET_LUFS = -23.0
+#: true peak 上限（-1.5 dBFS，线性 0.841）；limiter 只削峰，不做自动增益
+LIMIT_LINEAR = 0.841
+LIMITER = f"alimiter=level=false:limit={LIMIT_LINEAR}:attack=5:release=50:latency=true"
 
 
 def _join(left: str, right: str) -> str:
@@ -77,7 +89,13 @@ def _time_to_seconds(value: str) -> float:
     return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
 
 
-def _parse_srt(path: Path) -> List[Dict[str, Any]]:
+def _parse_srt(path: Path, layout: str = "trans") -> List[Dict[str, Any]]:
+    """解析 SRT；layout 决定多行内容哪行是译文。
+
+    - ``trans``：所有正文行都是译文（trans.srt / 用户手改的纯译文字幕）
+    - ``trans_src``：第一行译文，其余为原文（trans_src.srt、归档顶层 <视频名>.srt）
+    - ``src_trans``：第一行原文，其余为译文（src_trans.srt）
+    """
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     rows = []
     for block in re.split(r"\n\s*\n", text.strip()):
@@ -86,12 +104,146 @@ def _parse_srt(path: Path) -> List[Dict[str, Any]]:
         if time_index is None:
             continue
         start_text, end_text = [part.strip() for part in lines[time_index].split("-->")]
-        translation = " ".join(lines[time_index + 1:]).strip()
+        body = lines[time_index + 1:]
+        if not body:
+            continue
+        if layout == "trans_src" and len(body) >= 2:
+            source, translation = " ".join(body[1:]), body[0]
+        elif layout == "src_trans" and len(body) >= 2:
+            source, translation = body[0], " ".join(body[1:])
+        else:
+            source, translation = "", " ".join(body)
+        translation = translation.strip()
         if translation:
-            rows.append({"Source": "", "Translation": translation,
+            rows.append({"Source": source.strip(), "Translation": translation,
                          "start": _time_to_seconds(start_text),
                          "end": _time_to_seconds(end_text)})
     return rows
+
+
+def _cjk_count(text: str) -> int:
+    return sum(1 for ch in str(text) if "\u4e00" <= ch <= "\u9fff")
+
+
+def _detect_srt_layout(path: Path) -> str:
+    name = path.name.lower()
+    if name == "src_trans.srt":
+        return "src_trans"
+    if name == "trans_src.srt":
+        return "trans_src"
+    if name == "trans.srt":
+        return "trans"
+    # 归档顶层 <视频名>.srt 是 trans_src 的拷贝；其余未知文件按中英文行判断
+    if path.parent.name.lower() not in ("details", "output"):
+        return "trans_src"
+    try:
+        first = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return "trans"
+    bodies = [line.strip() for line in first if line.strip() and "-->" not in line and not line.strip().isdigit()]
+    if len(bodies) >= 2:
+        if _cjk_count(bodies[0]) > _cjk_count(bodies[1]):
+            return "trans_src"
+        if _cjk_count(bodies[1]) > _cjk_count(bodies[0]):
+            return "src_trans"
+    return "trans"
+
+
+def load_subtitle_rows(path: Path, layout: Optional[str] = None) -> List[Dict[str, Any]]:
+    """读取一个字幕文件（xlsx 表或 SRT），返回配音所需的行。
+
+    SRT 支持纯译文、译文在上（归档顶层）与原文在上三种排版，供用户手改字幕
+    后直接重新配音。
+    """
+    path = Path(path)
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        frame = pd.read_excel(path)
+        missing = [name for name in ("Translation", "start", "end") if name not in frame.columns]
+        if missing:
+            raise ValueError(f"{path.name} 缺少列：{', '.join(missing)}")
+        rows = []
+        for _, row in frame.iterrows():
+            translation = str(row.get("Translation", "")).strip()
+            if not translation:
+                continue
+            rows.append({
+                "Source": str(row.get("Source", "")).strip(),
+                "Translation": translation,
+                "start": float(row["start"]),
+                "end": float(row["end"]),
+            })
+        if not rows:
+            raise ValueError(f"{path.name} 没有可用字幕行")
+        return rows
+    if path.suffix.lower() != ".srt":
+        raise ValueError(f"不支持的字幕格式：{path.suffix}")
+    rows = _parse_srt(path, layout or _detect_srt_layout(path))
+    if not rows:
+        raise ValueError(f"{path.name} 没有解析到字幕（请检查 SRT 格式）")
+    for row in rows:
+        if row["end"] <= row["start"]:
+            row["end"] = row["start"] + 0.05
+    return rows
+
+
+def write_subtitle_table(rows: List[Dict[str, Any]], path: Optional[Path] = None) -> None:
+    """把字幕行写成配音流程读取的 xlsx 表（默认 output/log/...）。"""
+    target = Path(path or TABLE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([
+        {"Source": row.get("Source", ""), "Translation": row["Translation"],
+         "start": float(row["start"]), "end": float(row["end"])}
+        for row in rows
+    ]).to_excel(target, index=False)
+
+
+def subtitle_candidates(result_dir: Path) -> List[Dict[str, Any]]:
+    """列出一个结果目录里可重新配音的字幕文件，按修改时间从新到旧。"""
+    result = Path(result_dir)
+    details = result / "details"
+    known = (
+        (details / "translation_results_for_subtitles.xlsx", None),
+        (details / "trans.srt", "trans"),
+        (details / "trans_src.srt", "trans_src"),
+        (details / "src_trans.srt", "src_trans"),
+        (details / "redub_source.srt", None),
+    )
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    for path, layout in known:
+        if path.is_file():
+            key = str(path.resolve())
+            if key not in seen:
+                seen.add(key)
+                candidates.append({"path": path, "layout": layout,
+                                   "mtime": path.stat().st_mtime})
+    for path in sorted(result.glob("*.srt")):
+        if path.name.lower() in ("src.srt", "trans.srt", "trans_src.srt", "src_trans.srt"):
+            continue
+        key = str(path.resolve())
+        if key not in seen:
+            seen.add(key)
+            candidates.append({"path": path, "layout": "trans_src",
+                               "mtime": path.stat().st_mtime})
+    candidates.sort(key=lambda item: item["mtime"], reverse=True)
+    return candidates
+
+
+def default_subtitle(result_dir: Path) -> Optional[Dict[str, Any]]:
+    """重新配音默认用 details/trans.srt（纯译文）；缺失时再回退其他既有字幕。"""
+    details = Path(result_dir) / "details"
+    preferred = (
+        (details / "trans.srt", "trans"),
+        (details / "translation_results_for_subtitles.xlsx", None),
+        (details / "trans_src.srt", "trans_src"),
+        (details / "src_trans.srt", "src_trans"),
+    )
+    for path, layout in preferred:
+        if path.is_file():
+            return {"path": path, "layout": layout, "mtime": path.stat().st_mtime}
+    candidates = subtitle_candidates(result_dir)
+    return candidates[0] if candidates else None
+
 
 
 def _media_duration(path: Path) -> float:
@@ -166,15 +318,135 @@ def _tempo_filter(ratio: float) -> str:
     return f"atempo={max(0.5, min(2.0, ratio)):.4f}"
 
 
-def _fit_audio(raw: Path, output: Path, ratio: float) -> None:
-    if ratio <= 1.003:
+def _fit_filter(ratio: float, gain_db: float) -> str:
+    """先变速、再补增益、最后限幅（limiter 不自动抬电平）。"""
+    filters: List[str] = []
+    if ratio > 1.003:
+        filters.append(_tempo_filter(ratio))
+    if abs(gain_db) > 0.05:
+        filters.append(f"volume={gain_db:.2f}dB")
+    if filters:
+        filters.append(LIMITER)
+    return ",".join(filters)
+
+
+def _fit_audio(raw: Path, output: Path, ratio: float, gain_db: float = 0.0) -> None:
+    filters = _fit_filter(ratio, gain_db)
+    if not filters:
         output.write_bytes(raw.read_bytes())
         return
-    cmd = ["ffmpeg", "-y", "-i", str(raw), "-filter:a", _tempo_filter(ratio),
+    cmd = ["ffmpeg", "-y", "-i", str(raw), "-filter:a", filters,
            "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", str(output)]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
-        raise RuntimeError(f"配音变速失败：{proc.stderr[-300:]}")
+        raise RuntimeError(f"配音变速/响度处理失败：{proc.stderr[-300:]}")
+
+
+def _measure_loudness(path: Path, stream: Optional[str] = None) -> Optional[float]:
+    """用 ffmpeg ebur128 测整段/单条音轨的 integrated LUFS；失败返回 None。"""
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path)]
+    if stream:
+        cmd += ["-map", stream]
+    cmd += ["-af", "ebur128=peak=true", "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    values = re.findall(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", proc.stderr)
+    if not values:
+        return None
+    try:
+        return float(values[-1])
+    except ValueError:
+        return None
+
+
+def _loudness_gain(measured: Optional[float], target: float,
+                   max_gain: float = 15.0) -> float:
+    if measured is None:
+        return 0.0
+    return max(-max_gain, min(max_gain, target - measured))
+
+
+def _apply_track_gain(path: Path, gain_db: float) -> None:
+    """整轨补增益并限幅；原地替换（先写临时文件，避免 ffmpeg 读写同一路径）。"""
+    if abs(gain_db) < 0.05:
+        return
+    temp = path.with_name(path.stem + "_gain.wav")
+    cmd = ["ffmpeg", "-y", "-i", str(path),
+           "-filter:a", f"volume={gain_db:.2f}dB,{LIMITER}",
+           "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", str(temp)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"配音整轨响度处理失败：{proc.stderr[-300:]}")
+    os.replace(temp, path)
+
+
+def _trim_edges(raw: Path, output: Path, lead_keep: float, trail_keep: float) -> float:
+    """裁掉 TTS 首尾静音，只保留极短余量；返回裁剪后的时长。
+
+    Ming 的每段合成都带 ~0.16s 首静音 + ~0.3s 尾静音。286 组累计能到 148s，
+    既把配音整体推后，也让“开口”晚于字幕。裁掉后语音起点就是字幕起点。
+    """
+    data, sample_rate = _read_samples(raw)
+    frame = max(1, int(sample_rate * 0.02))
+    frames = len(data) // frame
+    if frames <= 0:
+        output.write_bytes(raw.read_bytes())
+        return len(data) / max(1, sample_rate)
+    rms = np.sqrt(np.mean(data[:frames * frame].reshape(frames, frame) ** 2, axis=1))
+    peak = float(np.max(np.abs(data))) or 1e-9
+    active = np.where(rms >= max(0.004, peak * 0.02))[0]
+    if len(active) == 0:
+        output.write_bytes(raw.read_bytes())
+        return len(data) / max(1, sample_rate)
+    lead = active[0] * frame
+    trail = len(data) - (active[-1] + 1) * frame
+    start = max(0, lead - int(lead_keep * sample_rate))
+    end = min(len(data), len(data) - trail + int(trail_keep * sample_rate))
+    if end - start < int(0.1 * sample_rate):
+        output.write_bytes(raw.read_bytes())
+        return len(data) / max(1, sample_rate)
+    clipped = data[start:end].copy()
+    fade = min(len(clipped) // 10, max(1, int(0.008 * sample_rate)))
+    clipped[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+    clipped[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    sf.write(str(output), clipped, sample_rate)
+    return len(clipped) / max(1, sample_rate)
+
+
+def _schedule_timing(groups: List[Dict[str, Any]], durations: List[float],
+                     max_speedup: float, video_duration: float) -> List[Dict[str, Any]]:
+    """按“下一句字幕起点”分配时间：每句在下一句出现前说完，避免误差累积。
+
+    - 起点不早于字幕起点，也不早于上一句结束（不压音）；
+    - 可用时间 = 下一句字幕起点 - 本句起点；不够才加速，上限 max_speedup；
+    - 组间不再固定留 0.05s 缝——旧实现 286 组累计多出 14.3s。
+    """
+    scheduled: List[Dict[str, Any]] = []
+    cursor = 0.0
+    for index, group in enumerate(groups):
+        nominal = float(group["start"])
+        start = max(nominal, cursor)
+        if index + 1 < len(groups):
+            deadline = float(groups[index + 1]["start"])
+        else:
+            deadline = video_duration if video_duration > 0 else start + durations[index]
+        if video_duration > 0:
+            deadline = min(deadline, video_duration)
+        available = max(0.05, deadline - start)
+        ratio = min(max_speedup, max(1.0, durations[index] / available))
+        fitted = durations[index] / ratio
+        scheduled.append({
+            "start": start,
+            "end": start + fitted,
+            "duration": fitted,
+            "ratio": ratio,
+            "drift": start - nominal,
+        })
+        cursor = start + fitted
+    return scheduled
 
 
 def _adjust_subtitles(groups: List[Dict[str, Any]], scheduled: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -224,33 +496,178 @@ def _assemble(scheduled: List[Dict[str, Any]], sample_rate: int, path: Path) -> 
     return total / sample_rate
 
 
-def _mux(final_video: Path, dub_wav: Path, output: Path) -> None:
-    cmd = [
-        "ffmpeg", "-y", "-i", str(final_video), "-i", str(dub_wav),
-        "-map", "0:v:0", "-map", "0:a?", "-map", "1:a",
-        "-c:v", "copy", "-c:a:0", "copy", "-c:a:1", "aac", "-b:a:1", "192k",
-        "-metadata:s:a:0", "title=原音",
-        "-metadata:s:a:1", "title=中文配音", "-metadata:s:a:1", "language=zho",
-        "-disposition:a:0", "default", "-disposition:a:1", "0",
-        "-shortest",
-        str(output),
+@dataclass(frozen=True)
+class AudioTrack:
+    """原视频里的一条音轨；`number` 从 1 开始，即播放器里的第几轨。"""
+
+    number: int
+    codec: str = ""
+    channels: int = 0
+    language: str = ""
+    title: str = ""
+    handler_name: str = ""
+    default: bool = False
+
+
+def _probe_audio_tracks(path: Path) -> List[AudioTrack]:
+    """读取原视频的音轨列表，顺序与播放器里的音轨顺序一致。"""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries",
+             "stream=index,codec_name,channels:stream_tags=language,title"
+             ",handler_name:stream_disposition=default",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except FileNotFoundError as error:
+        raise RuntimeError("找不到 ffprobe，无法读取原视频音轨") from error
+    if proc.returncode != 0:
+        raise RuntimeError(f"读取原视频音轨失败：{proc.stderr.strip()[-300:]}")
+    try:
+        streams = json.loads(proc.stdout or "{}").get("streams") or []
+    except ValueError as error:
+        raise RuntimeError("读取原视频音轨失败：ffprobe 输出无法解析") from error
+    tracks: List[AudioTrack] = []
+    for number, stream in enumerate(streams, 1):
+        tags = {str(key).lower(): str(value)
+                for key, value in (stream.get("tags") or {}).items()}
+        disposition = stream.get("disposition") or {}
+        try:
+            channels = int(stream.get("channels") or 0)
+        except (TypeError, ValueError):
+            channels = 0
+        tracks.append(AudioTrack(
+            number=number,
+            codec=str(stream.get("codec_name") or ""),
+            channels=channels,
+            language=tags.get("language", ""),
+            title=tags.get("title", ""),
+            handler_name=tags.get("handler_name", ""),
+            default=str(disposition.get("default") or "0") == "1",
+        ))
+    return tracks
+
+
+def _as_track_number(value: Any, default: int) -> int:
+    """把配置里的音轨号转成 ≥1 的整数；非法值回退到 default。"""
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+    return number if number >= 1 else default
+
+
+def _plan_track_layout(track_count: int, mode: str,
+                       replace_track: Any = 2) -> Dict[str, Any]:
+    """决定配音放在第几轨（从 1 开始）。
+
+    - ``auto``：从第 2 轨起找第一个空位——原视频只有 1 条音轨时放第 2 轨；
+      已有 N 条音轨时继续追加到第 N+1 轨，**不覆盖**任何原音轨；
+    - ``replace``：替换第 ``replace_track`` 轨（默认 2），丢弃该轨内容；
+      目标轨不存在时退回追加，并在 ``note`` 里说明。
+    """
+    count = max(0, int(track_count))
+    wanted = _as_track_number(replace_track, 2)
+    wanted_mode = str(mode or "auto").strip().lower()
+    mode_name = "replace" if wanted_mode in ("replace", "overwrite") else "auto"
+    if count <= 0:
+        # 原视频没有音轨：配音只能当第 1 轨（不存在“第 2 轨空位”）
+        return {"mode": mode_name, "slot": 1, "replaces": False,
+                "dropped_track": None, "note": ""}
+    if mode_name == "replace":
+        if wanted > count:
+            return {"mode": "replace", "slot": count + 1, "replaces": False,
+                    "dropped_track": None,
+                    "note": f"原视频只有 {count} 条音轨，没有第 {wanted} 轨；"
+                            f"改为插入第 {count + 1} 轨"}
+        return {"mode": "replace", "slot": wanted, "replaces": True,
+                "dropped_track": wanted, "note": ""}
+    return {"mode": "auto", "slot": count + 1, "replaces": False,
+            "dropped_track": None, "note": ""}
+
+
+def _plan_stream_order(tracks: List[AudioTrack],
+                       plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """按输出顺序列出每个音轨位置：原音轨或配音。"""
+    slot = max(1, int(plan.get("slot", 1)))
+    order: List[Dict[str, Any]] = [
+        {"source": "original", "track": track} for track in tracks[: slot - 1]
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        # 原音编码（如 PCM）不一定能 copy 进 MP4，退化为全部 AAC
-        fallback = [
-            "ffmpeg", "-y", "-i", str(final_video), "-i", str(dub_wav),
-            "-map", "0:v:0", "-map", "0:a?", "-map", "1:a",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-            "-metadata:s:a:1", "title=中文配音", "-metadata:s:a:1", "language=zho",
-            "-disposition:a:0", "default", "-disposition:a:1", "0",
-            "-shortest",
-            str(output),
-        ]
-        proc = subprocess.run(fallback, capture_output=True, text=True,
+    order.append({"source": "dub", "track": None})
+    resume = slot if plan.get("replaces") else slot - 1
+    order.extend({"source": "original", "track": track} for track in tracks[resume:])
+    return order
+
+
+def _mux_command(final_video: Path, dub_wav: Path, output: Path,
+                 tracks: List[AudioTrack], plan: Dict[str, Any],
+                 copy_audio: bool = True) -> List[str]:
+    """按规划的音轨顺序拼 ffmpeg 命令；元数据/默认轨落在真正的配音轨上。"""
+    order = _plan_stream_order(tracks, plan)
+    dub_index = next(index for index, item in enumerate(order)
+                     if item["source"] == "dub")
+    originals = [index for index, item in enumerate(order)
+                 if item["source"] == "original"]
+    has_default_original = any(order[index]["track"].default for index in originals)
+
+    cmd = ["ffmpeg", "-y", "-i", str(final_video), "-i", str(dub_wav),
+           "-map", "0:v:0?"]
+    for item in order:
+        if item["source"] == "dub":
+            cmd += ["-map", "1:a:0"]
+        else:
+            cmd += ["-map", f"0:a:{item['track'].number - 1}"]
+    cmd += ["-c:v", "copy"]
+    for index, item in enumerate(order):
+        if item["source"] == "dub":
+            cmd += [f"-c:a:{index}", "aac", f"-b:a:{index}", "192k"]
+        elif copy_audio and item["track"].codec.lower() in MP4_AUDIO_CODECS:
+            cmd += [f"-c:a:{index}", "copy"]
+        else:
+            # PCM/Vorbis/DTS 之类塞不进（或塞进去放不出）MP4，单轨转 AAC
+            cmd += [f"-c:a:{index}", "aac", f"-b:a:{index}", "192k"]
+
+    for index in originals:
+        track = order[index]["track"]
+        if track.language:
+            cmd += [f"-metadata:s:a:{index}", f"language={track.language}"]
+        if track.title:
+            cmd += [f"-metadata:s:a:{index}", f"title={track.title}"]
+        if track.handler_name:
+            cmd += [f"-metadata:s:a:{index}", f"handler_name={track.handler_name}"]
+        if has_default_original:
+            disposition = "default" if track.default else "0"
+        else:
+            # 原音轨都没标默认时，保留第一条为默认，避免播放器随机挑轨
+            disposition = "default" if index == originals[0] else "0"
+        cmd += [f"-disposition:a:{index}", disposition]
+
+    # 配音不抢占默认；除非原音轨被整条替换掉了（如替换第 1 轨）。
+    # MP4 不保存 title，只能靠 handler_name 让播放器显示“中文配音”。
+    cmd += [f"-metadata:s:a:{dub_index}", "title=中文配音",
+            f"-metadata:s:a:{dub_index}", "handler_name=中文配音",
+            f"-metadata:s:a:{dub_index}", "language=zho",
+            f"-disposition:a:{dub_index}",
+            "default" if not originals else "0",
+            str(output)]
+    return cmd
+
+
+def _mux(final_video: Path, dub_wav: Path, output: Path,
+         tracks: Optional[List[AudioTrack]] = None,
+         plan: Optional[Dict[str, Any]] = None) -> None:
+    tracks = list(tracks or [])
+    plan = plan or _plan_track_layout(len(tracks), "auto", 2)
+    error = ""
+    # 先尝试音轨直接 copy（不二次损失）；原音编码与 MP4 不兼容时整体转 AAC
+    for copy_audio in (True, False):
+        cmd = _mux_command(final_video, dub_wav, output, tracks, plan, copy_audio)
+        proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError(f"混流失败：{proc.stderr[-800:]}")
+        if proc.returncode == 0:
+            return
+        error = proc.stderr[-800:]
+    raise RuntimeError(f"混流失败：{error}")
 
 
 def run_dubbing_step(log: Callable[[str], None] = print) -> Optional[Path]:
@@ -258,8 +675,76 @@ def run_dubbing_step(log: Callable[[str], None] = print) -> Optional[Path]:
     media, _ = find_media_file()
     return run_dubbing(Path(media), log=log)
 
-def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Path]:
-    """Synthesize translation, fit timing, add a secondary audio track."""
+def _audio_duration(path: Path) -> float:
+    try:
+        info = sf.info(str(path))
+        return info.frames / max(1, info.samplerate)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _tts_cache_key(text: str, voice_key: str) -> str:
+    return hashlib.sha256(f"{voice_key}\n{text}".encode("utf-8")).hexdigest()
+
+
+def _voice_cache_key(voice: Dict[str, Any], model: str) -> str:
+    """TTS 缓存身份：模型 + 音色（ip/参考音频内容）+ 参考文本/任务。"""
+    digest = hashlib.sha256()
+    for part in ("ming", str(model), str(voice.get("ip") or ""),
+                 str(voice.get("task") or ""), str(voice.get("text") or "")):
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\0")
+    audio = voice.get("audio")
+    if audio:
+        path = Path(audio)
+        if path.is_file():
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_tts_manifest(cache_dir: Optional[Path], voice_key: str) -> Dict[str, Dict[str, Any]]:
+    if not cache_dir:
+        return {}
+    path = Path(cache_dir) / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if data.get("version") != 1 or data.get("voice_key") != voice_key:
+        return {}
+    entries: Dict[str, Dict[str, Any]] = {}
+    for entry in data.get("entries") or []:
+        key = str(entry.get("key") or "")
+        clip = str(entry.get("clip") or "")
+        if key and clip and (Path(cache_dir) / "clips" / clip).is_file():
+            entries[key] = dict(entry)
+    return entries
+
+
+def _save_tts_manifest(directory: Path, voice_key: str,
+                       entries: Dict[str, Dict[str, Any]]) -> None:
+    payload = {
+        "version": 1,
+        "voice_key": voice_key,
+        "entries": sorted(entries.values(), key=lambda item: item.get("key", "")),
+    }
+    path = Path(directory) / "manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def run_dubbing(media: Path, log: Callable[[str], None] = print,
+                overwrite: Optional[bool] = None,
+                cache_dir: Optional[Path] = None) -> Optional[Path]:
+    """Synthesize translation, fit timing, and mux into the planned audio track.
+
+    overwrite=None 时读配置 `dubbing.overwrite_source`；重新配音可显式覆盖该行为。
+    cache_dir 指向上次结果里的 `details/dubbing`：文本+音色相同的句子直接复用 TTS。
+    """
     if not bool(load_key_or("dubbing.enabled", False)):
         return None
     if not TABLE.is_file():
@@ -277,45 +762,114 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
     reference_text = voice.get("text", "")
     log(f"音色：{voice.get('ip') or Path(voice.get('audio', '')).name or '自动截取'}"
         f"（{reference_text[:20]}…）")
+    voice_key = _voice_cache_key(voice, model)
+    cache = _load_tts_manifest(cache_dir, voice_key)
+    clips_dir = DUB_DIR / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    used_cache: Dict[str, Dict[str, Any]] = {}
+    cache_hits = 0
+    if cache:
+        log(f"TTS 缓存：找到 {len(cache)} 条可复用片段（{cache_dir}）")
 
     rows = _load_rows()
     video_duration = _media_duration(Path(media))
+    final_video = Path("output/output_sub.mp4")
+    if not final_video.is_file():
+        final_video = Path(media)
+    tracks = _probe_audio_tracks(final_video)
+    plan = _plan_track_layout(len(tracks),
+                              str(load_key_or("dubbing.track_mode", "auto") or "auto"),
+                              load_key_or("dubbing.replace_track", 2))
+    if plan["note"]:
+        log(f"音轨：{plan['note']}")
+    log(f"音轨：原视频 {len(tracks)} 条 → 配音写入第 {plan['slot']} 条"
+        + ("（替换该轨，原内容丢弃）" if plan["replaces"] else "（原音轨保留）"))
+    if plan["replaces"] and plan["slot"] == 1:
+        log("⚠ 正在替换第 1 音轨：原声会被丢弃，只剩配音")
+    normalize_loudness = bool(load_key_or("dubbing.normalize_loudness", True))
+    target_lufs: Optional[float] = None
+    if normalize_loudness:
+        configured = load_key_or("dubbing.loudness_target", None)
+        if configured not in (None, "", "auto"):
+            try:
+                target_lufs = float(configured)
+            except (TypeError, ValueError):
+                target_lufs = None
+        if target_lufs is None:
+            original = next((track for track in tracks if track.default),
+                            tracks[0] if tracks else None)
+            if original is not None:
+                target_lufs = _measure_loudness(final_video, f"0:a:{original.number - 1}")
+        if target_lufs is None:
+            target_lufs = -20.0
+        target_lufs = max(-30.0, min(-14.0, target_lufs))
+        log(f"响度：原音轨 {target_lufs:.1f} LUFS；逐句先归一到 {CLIP_TARGET_LUFS:.0f} LUFS")
     groups = _group_rows(rows, float(load_key_or("dubbing.merge_max_gap", 0.35)))
     log(f"配音分组：{len(rows)} 条字幕 → {len(groups)} 组")
+    trim_lead = float(load_key_or("dubbing.trim_lead", 0.05))
+    trim_trail = float(load_key_or("dubbing.trim_trail", 0.08))
     provider = MingProvider(repo, python, model, device, log=log)
     scheduled: List[Dict[str, Any]] = []
     try:
         provider.start()
-        cursor = 0.0
+        durations: List[float] = []
+        trimmed_paths: List[Path] = []
+        clip_gains: List[float] = []
         for index, group in enumerate(groups):
             text = _tts_text(str(group["Translation"]))
             raw = DUB_DIR / f"clip_{index:04d}.wav"
-            duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
             window = max(0.05, float(group["end"]) - float(group["start"]))
-            if duration > max(10.0, window * 3.0):
-                log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
+            key = _tts_cache_key(text, voice_key)
+            cached = cache.get(key) if cache_dir else None
+            if cached:
+                source_clip = Path(cache_dir) / "clips" / str(cached.get("clip") or "")
+                if source_clip.is_file():
+                    shutil.copy2(source_clip, raw)
+                    duration = float(cached.get("duration") or _audio_duration(raw))
+                    target_clip = clips_dir / f"{key}.wav"
+                    if not target_clip.is_file():
+                        shutil.copy2(raw, target_clip)
+                    used_cache[key] = {**cached, "clip": f"{key}.wav", "duration": duration}
+                    cache_hits += 1
+                else:
+                    cached = None
+            if not cached:
                 duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
                 if duration > max(10.0, window * 3.0):
-                    raise RuntimeError(
-                        f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
-                    )
-            ratio = min(max_speedup, max(1.0, duration / window))
+                    log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
+                    duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
+                    if duration > max(10.0, window * 3.0):
+                        raise RuntimeError(
+                            f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
+                        )
+                clip_name = f"{key}.wav"
+                shutil.copy2(raw, clips_dir / clip_name)
+                used_cache[key] = {"key": key, "text": text, "clip": clip_name,
+                                   "duration": duration}
+            trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
+            trimmed_duration = _trim_edges(raw, trimmed, trim_lead, trim_trail)
+            durations.append(trimmed_duration)
+            trimmed_paths.append(trimmed)
+            measured = _measure_loudness(trimmed) if normalize_loudness else None
+            gain = _loudness_gain(measured, CLIP_TARGET_LUFS) if normalize_loudness else 0.0
+            clip_gains.append(gain)
+            if index % 10 == 0:
+                log(f"配音合成 {index + 1}/{len(groups)}：{duration:.2f}s → 裁剪后 "
+                    f"{trimmed_duration:.2f}s"
+                    + ("（缓存）" if cached else "")
+                    + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
+        _save_tts_manifest(DUB_DIR, voice_key, used_cache)
+        if cache_dir and cache_hits:
+            log(f"TTS 复用：{cache_hits}/{len(groups)} 组未变，跳过合成")
+        scheduled = _schedule_timing(groups, durations, max_speedup, video_duration)
+        for index, (trimmed, timing) in enumerate(zip(trimmed_paths, scheduled)):
             fitted = DUB_DIR / f"clip_{index:04d}_fit.wav"
-            _fit_audio(raw, fitted, ratio)
-            fitted_duration = duration / ratio if ratio > 1.003 else duration
-            nominal = float(group["start"])
-            start = max(nominal, cursor)
-            if video_duration > 0 and start + fitted_duration > video_duration:
-                # 最后几组放不下时，向前借空隙，保证语音不被 -shortest 截断
-                start = max(cursor, video_duration - fitted_duration)
-            end = start + fitted_duration
-            scheduled.append({"start": start, "end": end, "audio": str(fitted),
-                              "duration": fitted_duration, "ratio": ratio,
-                              "drift": start - nominal})
-            cursor = end + 0.05
-            if index % 5 == 0:
-                log(f"配音 {index + 1}/{len(groups)}：{fitted_duration:.2f}s"
-                    f"（语速 {ratio:.2f}×，偏移 {start - nominal:+.2f}s）")
+            _fit_audio(trimmed, fitted, timing["ratio"], clip_gains[index])
+            timing["audio"] = str(fitted)
+        changed = sum(1 for item in scheduled if item["ratio"] > 1.0001)
+        mean_ratio = sum(item["ratio"] for item in scheduled) / max(1, len(scheduled))
+        log(f"配音对齐：{len(groups)} 组，{changed} 组需变速；平均 {mean_ratio:.2f}×，"
+            f"最大偏移 {max((abs(item['drift']) for item in scheduled), default=0.0):.2f}s")
     finally:
         provider.close()
 
@@ -324,26 +878,41 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print) -> Optional[Pat
     sample_rate = provider.sample_rate or 44100
     dub_wav = DUB_DIR / "dub.wav"
     total = _assemble(scheduled, sample_rate, dub_wav)
+    track_lufs: Optional[float] = None
+    if normalize_loudness and target_lufs is not None:
+        before = _measure_loudness(dub_wav)
+        if before is not None:
+            gain = _loudness_gain(before, target_lufs)
+            _apply_track_gain(dub_wav, gain)
+            track_lufs = _measure_loudness(dub_wav)
+            log(f"响度：整轨 {before:.1f} → {track_lufs if track_lufs is not None else before + gain:.1f} LUFS"
+                f"（补 {gain:+.1f}dB，目标 {target_lufs:.1f}）")
     (DUB_DIR / "dubbing.json").write_text(json.dumps({
         "groups": len(groups), "rows": len(adjusted), "duration": total,
         "max_drift": max((abs(item["drift"]) for item in scheduled), default=0.0),
+        "loudness": {"clip_target": CLIP_TARGET_LUFS if normalize_loudness else None,
+                     "track_target": target_lufs,
+                     "track_measured": track_lufs},
+        "tts_cache": {"hits": cache_hits, "groups": len(groups)},
+        "track": {"mode": plan["mode"], "slot": plan["slot"],
+                  "replaces": plan["replaces"],
+                  "dropped_track": plan["dropped_track"],
+                  "source_tracks": len(tracks)},
         "items": scheduled,
     }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
-    final_video = Path("output/output_sub.mp4")
-    if not final_video.is_file():
-        final_video = Path(media)
-    overwrite = bool(load_key_or("dubbing.overwrite_source", False))
+    overwrite = (bool(load_key_or("dubbing.overwrite_source", False))
+                 if overwrite is None else bool(overwrite))
     if overwrite:
         # 先写临时文件再替换，避免 ffmpeg 读写同一路径
         output = Path(media).with_suffix(".dubbing_tmp.mp4")
-        _mux(final_video, dub_wav, output)
+        _mux(final_video, dub_wav, output, tracks, plan)
         os.replace(output, Path(media))
-        log(f"配音已写入原视频：{media}（总时长 {total:.1f}s）")
+        log(f"配音已写入第 {plan['slot']} 音轨：{media}（总时长 {total:.1f}s）")
         return Path(media)
     output = Path("output") / f"{Path(media).stem}.mp4"
     if output.resolve() == Path(media).resolve():
         output = Path("output") / f"{Path(media).stem}_voiced.mp4"
-    _mux(final_video, dub_wav, output)
-    log(f"配音副音轨已生成：{output}（总时长 {total:.1f}s）")
+    _mux(final_video, dub_wav, output, tracks, plan)
+    log(f"配音已写入第 {plan['slot']} 音轨：{output}（总时长 {total:.1f}s）")
     return output

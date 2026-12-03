@@ -120,6 +120,21 @@ def main() -> int:
                 (videos / "b.mkv").write_bytes(b"x")
                 window.add_paths([str(videos)])
                 assert window.table.rowCount() == 2, window.table.rowCount()
+                # 多选删除：选中两行后点「删除选中」应一次删掉全部
+                from PySide6.QtCore import QItemSelectionModel
+
+                selection = window.table.selectionModel()
+                model = window.table.model()
+                flags = (QItemSelectionModel.SelectionFlag.Select
+                         | QItemSelectionModel.SelectionFlag.Rows)
+                selection.select(model.index(0, 0), flags)
+                selection.select(model.index(1, 0), flags)
+                assert len(selection.selectedRows()) == 2, len(selection.selectedRows())
+                window.remove_selected()
+                assert window.table.rowCount() == 0, window.table.rowCount()
+                # 重新加回，继续原有的单行删除流程
+                window.add_paths([str(videos)])
+                assert window.table.rowCount() == 2, window.table.rowCount()
                 window.table.selectRow(0)
                 window.remove_selected()
                 assert window.table.rowCount() == 1
@@ -146,6 +161,24 @@ def main() -> int:
                 second = MainWindow()
                 assert second.table.rowCount() == 1, second.table.rowCount()
                 second.close()
+
+                # 清空列表：连“已添加但没处理”的任务一起清掉；取消时不动队列
+                from PySide6.QtWidgets import QMessageBox
+
+                assert hasattr(window, "btn_clear_all"), "缺少「清空列表」按钮"
+                window.add_paths([str(videos)])  # b.mkv 已在队列，这里会补回 a.mp4
+                assert window.table.rowCount() == 2, window.table.rowCount()
+                with mock.patch("app.main.QMessageBox.question",
+                                return_value=QMessageBox.StandardButton.No):
+                    window.clear_all()
+                assert window.table.rowCount() == 2, "点「否」不应清空"
+                with mock.patch("app.main.QMessageBox.question",
+                                return_value=QMessageBox.StandardButton.Yes):
+                    window.clear_all()
+                assert window.table.rowCount() == 0, window.table.rowCount()
+                assert window.items == []
+                assert queue_mod.load_queue() == [], "清空后队列文件也应为空"
+                window.clear_all()  # 空队列再点一次：只提示，不弹窗/不报错
                 window.close()
             finally:
                 queue_mod.QUEUE_PATH = old_path

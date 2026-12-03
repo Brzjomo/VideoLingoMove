@@ -29,6 +29,8 @@ USAGE = {
 
 
 class _Handler(BaseHTTPRequestHandler):
+    finish_reason = "stop"
+
     def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler 的约定
         length = int(self.headers.get("Content-Length") or 0)
         self.rfile.read(length)
@@ -38,7 +40,7 @@ class _Handler(BaseHTTPRequestHandler):
             "created": 0,
             "model": "deepseek-flash",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"},
-                         "finish_reason": "stop"}],
+                         "finish_reason": type(self).finish_reason}],
             "usage": USAGE,
         }
         body = json.dumps(payload).encode("utf-8")
@@ -129,6 +131,21 @@ class TestAskGptPricing(unittest.TestCase):
         summary = pricing.active_ledger().summary()
         self.assertEqual(summary["calls"], 2)
         self.assertEqual({group["stage"] for group in summary["by_stage"]}, {"翻译", "润色"})
+
+
+    def test_text_response_truncated_raises(self):
+        """纯文本输出被 max_tokens 截断时不能静默返回半截。"""
+        import core.ask_gpt as ask_module
+
+        pricing.start_video("demo.mp4")
+        _Handler.finish_reason = "length"
+        try:
+            with mock.patch.object(ask_module, "LOG_FOLDER", self.tmp.name):
+                with self.assertRaises(Exception) as caught:
+                    ask_module.ask_gpt("ping", response_json=False, log_title="utterance_translate")
+            self.assertIn("截断", str(caught.exception))
+        finally:
+            _Handler.finish_reason = "stop"
 
 
 if __name__ == "__main__":

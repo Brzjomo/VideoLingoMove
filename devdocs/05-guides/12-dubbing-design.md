@@ -2,20 +2,21 @@
 title: 配音（Ming-3.0-tts）设计方案
 layer: 05-guides
 status: implemented-experimental
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 ---
 
 # 配音（Ming-3.0-tts）设计方案
 
-> 状态：**实验实现**（默认关）。目标：在现有字幕流程后增加可选配音，作为**副音轨**写入
-> 视频，保留原音轨；不在本阶段替换原音。
+> 状态：**实验实现**（默认关）。目标：在现有字幕流程后增加可选配音，写入成片音轨。
+> 默认从第 2 轨起找空位插入（原音轨全部保留）；也可配置成替换指定音轨（v4.3.12）。
 
 ## 一、目标与已确认决策
 
 - 当前 TTS：`M:\Ming-3.0-tts`，模型用 **0.5b**（RTX 3080 20GB）；
 - 配音文本 = 译文，不重新翻译；
-- 时间不够时：先微调语速（最多约 15%），再在同一 ASR 段内局部挪字幕，
-  到段边界重新对齐，控制累计偏移；
+- 时间不够时：先裁掉 TTS 首尾静音；仍不够再按“下一句字幕起点”微调语速（≤1.15×），
+  不移动字幕、不做段内累积偏移；
+- 各句响度先归一到 -23 LUFS，整轨再对齐原音轨并限幅（true peak ≤-1.5 dBTP）；
 - 允许在实在放不下时**轻微缩短译文**（只删冗余语气词/重复词，不改信息）；
 - 同一 ASR 段内合并相邻短句再合成，避免逐条读得断断续续；
 - 自动从原视频截取合适语音片段作为音色参考；
@@ -118,53 +119,81 @@ dubbing:
 
 ## 六、时间适配（D4，核心）
 
-对每个 TTS 组：
+对每个 TTS 组（v4.3.17 实测算法）：
 
-```
-window = group.end - group.start
-raw = tts_duration
-```
-
-1. **先语速微调**
-   - 若 `raw > window`：`ratio = min(max_speedup, raw / window)`，
-     用 ffmpeg `atempo=ratio`（1.0–1.15），重新计时；
-   - 若 `raw < window`：不强行放慢，尾部补静音到 window（避免拖沓）。
-2. **仍放不下：局部延长**
-   - 允许 group.end 延伸到下一条开始前的空隙；
-   - 若仍不够，在**同一个 ASR 段**内把后续组整体后移；
-   - 移动量不超过段内剩余空间，且不超过 `max_shift_seconds`（建议 1.5s/组）。
-3. **段边界重同步**
-   - 每个 ASR 段结束时，下一段从原始 start（或 `max(original_start, 当前结束+gap)`）
-     重新开始；
-   - 偏移不跨段累积；这是控制音画不同步的关键。
-4. **仍放不下**
-   - 允许一次“轻微缩短译文”：只删语气词/重复词，不改信息；记录修改前后；
-   - 再不行则保留轻微重叠/延长，记录警告，不静默截断语音。
-5. **字幕时间**
-   - 组内字幕按原相对比例映射到调整后的组窗口；
-   - 生成 `dub.srt`（译文/原文均按新时间）；
+1. **裁掉首尾静音**
+   - Ming 每段合成都带 ~0.16s 首静音 + ~0.30–0.40s 尾静音；v4.3.17 裁到只保留
+     `dubbing.trim_lead`（默认 0.05s）与 `dubbing.trim_trail`（默认 0.08s），
+     并做 8ms 淡入/淡出防爆音；
+   - 这一步同时解决“开口晚于字幕”和“每组都多占时间”：实测 286 组累计裁掉 ~110s；
+2. **以“下一句字幕起点”为 deadline**
+   ```
+   start    = max(group.start, prev_end)       # 不早于字幕，也不压上一句
+   deadline = next_group.start（最后一组=视频时长）
+   available = deadline - start
+   ratio    = min(max_speedup, max(1.0, trimmed_duration / available))
+   ```
+   - 用 ffmpeg `atempo=ratio`（1.0–1.15），不强行放慢；
+   - 关键是 deadline 用**下一句起点**而不是本句 window：一句慢了不会把误差传给之后所有句；
+   - 不设固定组间缝（旧版每 `0.05s`，286 组累计 14.3s）；相邻组首尾相接。
+3. **误差不累积**
+   - 上一组晚到时，本组 `available` 变短，自动在 1.15× 内追回；
+   - 极密集处若 1.15× 仍不够，允许当前组轻微越过下一句起点，但**只影响这一组**，
+     后续组从原始字幕起点重新对齐；
+4. **字幕时间**
+   - 生成 `dub.srt` 时按实际排期映射组内字幕；原字幕/画面时间不动；
    - 若开启压制，用 `dub.srt` 而不是原 SRT。
 
+实测（这条 15 分钟、286 组、密集讲解的视频）：
+
+| 指标 | 旧实现 | v4.3.17 |
+| --- | --- | --- |
+| TTS 首尾静音 | 每组 ~0.5s（共 ~148s） | 只留 0.05/0.08s |
+| 固定组间缝 | 0.05s × 286 ≈ 14.3s | 0 |
+| 平均语速 | 1.09× | **1.06×** |
+| 完全自然语速的组 | 0 | **133 / 286** |
+| 最大滞后 | **9.6s**（max_drift 14.6s） | **1.4s** |
+
 不改变视频画面速度，避免画面变速造成的明显异常。
+
 
 ## 七、混流（D5）
 
 输入：最终视频（若压制字幕则用压制后的视频，否则原视频）、`dub.wav`。
 
+先用 `ffprobe -select_streams a` 读出原视频的音轨（顺序、编码、语言、
+handler_name、default 标记），再由 `dubbing.track_mode` 决定配音占据第几轨：
+
+- `auto`（默认）：从第 2 轨起找空位——只有 1 条音轨时放第 2 轨；已有 N 条音轨时
+  继续追加到第 N+1 轨，**不覆盖**原音轨；
+- `replace`：替换第 `dubbing.replace_track` 轨（默认 2），丢弃该轨内容；
+  指定轨不存在时退回追加，并在日志里说明；
+- 原视频没有音轨时配音就是第 1 轨。
+
+输出按“原音轨 1 → … → 配音 → 剩余原音轨”的顺序显式 `-map`，元数据和
+default disposition 都落在真正的配音输出轨上（旧实现固定写 `a:1`，源视频有
+2 条音轨时会把原第 2 轨误标成“中文配音”）：
+
 ```bash
 ffmpeg -y -i final.mp4 -i dub.wav \
-  -map 0:v -map 0:a? -map 1:a \
-  -c:v copy -c:a:0 copy -c:a:1 aac -b:a:1 192k \
-  -metadata:s:a:0 title="原音" \
-  -metadata:s:a:1 title="中文配音" -metadata:s:a:1 language=zho \
-  -disposition:a:0 default -disposition:a:1 0 \
+  -map 0:v:0? -map 0:a:0 -map 0:a:1 -map 1:a:0 \
+  -c:v copy -c:a:0 copy -c:a:1 copy -c:a:2 aac -b:a:2 192k \
+  -metadata:s:a:0 language=... -disposition:a:0 default \
+  -metadata:s:a:1 language=... -disposition:a:1 0 \
+  -metadata:s:a:2 title="中文配音" -metadata:s:a:2 handler_name="中文配音" \
+  -metadata:s:a:2 language=zho -disposition:a:2 0 \
   output/<name>.mp4
 ```
 
-- 原音轨保留；配音是**可选副音轨**，不设为默认；
-- 原音编码不兼容 MP4 时，原音也转 AAC，仍保留两条；
-- 纯音频输入：输出 `<name>.m4a`（原音 + 配音两轨），不强行造视频；
-- 不覆盖原视频文件。
+- 原音直接 copy（不二次损失）；PCM/Vorbis/DTS 等 MP4 不兼容编码单轨转 AAC，
+  整体失败时再退化为全部 AUDIO 转 AAC；
+- 配音是可选轨，不设为默认；只有原音轨被整条替换掉（如替换第 1 轨）时才让配音
+  成为默认轨；
+- MP4 不保存 `title`，播放器里显示的轨名来自 `handler_name`，所以配音同时写
+  `title` 和 `handler_name=中文配音`；
+- 不再使用 `-shortest`：字幕/配音比画面短时不会把成片裁短；
+- 纯音频输入：输出 `<name>.mp4`（只有音轨），不强行造视频；
+- 不覆盖原视频文件（`overwrite_source=true` 时除外）。
 
 ## 八、与现有流程的接入点
 
@@ -173,20 +202,27 @@ ffmpeg -y -i final.mp4 -i dub.wav \
   - 若关闭压制：给原视频加副音轨；
 - `app/engine.build_steps()` 按 `dubbing.enabled` 追加：
   `音色参考 → 配音合成 → 时间适配 → 混流`；
-- 任务结果增加 `dub_video` 字段；结果目录顶层保留 `<name>.srt`，
-  `details/` 增加 `dub.srt`、`dub.wav`、`reference.wav`、`dubbing.json`；
-- GUI：设置页“生成配音（副音轨，保留原音）”开关；进度按组显示；
-  失败不影响已生成的字幕，只标记配音失败。
+- 产物分两层：
+  - 工作区 `output/dubbing/`：`clip_*.wav`、`clips/*.wav`（TTS 缓存）、`dub.wav`、`dub.srt`、
+    `dubbing.json`、`manifest.json`、`reference.wav`；
+  - 成片：`output/<视频名>.mp4`（`overwrite_source=true` 时改为覆盖源视频）；
+- 结果归档由 `app/engine.archive_results` 负责：
+  - 成片进 `results/<视频名>/details/<视频名>.mp4`；
+  - `dub.wav`、`dub.srt`、`dubbing.json`、`manifest.json`、`clips/*.wav` 进
+    `results/<视频名>/details/dubbing/`（v4.3.19，重新配音复用/覆盖）；
+  - 同一视频重跑时复用已有结果目录（含旧的 `<名>_时间戳`），先清空再写，不再新建 `_时间` 目录；
+- GUI：设置页「生成配音（副音轨，保留原音）」开关 + 「配音设置…」窗口（音色、音轨位置）；
+  进度按组显示；失败不影响已生成的字幕，只标记配音失败。
 
 ## 九、验收
 
 1. 输出视频同时有原音 + 配音两轨，默认原音，可切换；
 2. 配音文本来自译文，不重新翻译；
-3. 配音能完整播完，不截断；
-4. 同一 ASR 段内偏移受控，段边界回到原始时间；
+3. 配音能完整播完，不截断（首尾静音裁剪后仍保留 0.05/0.08s 余量）；
+4. 每句在**下一句字幕起点**前说完；实测密集讲解最大滞后 ≤1.5s，且误差不跨句累积；
 5. 关闭配音时，现有流程、文件、测试完全不变；
 6. 单条 TTS 失败/模型缺失有明确错误，不静默产出无声轨；
-7. 真实样本（日→中、英→中）试听：可懂、不结巴、不同步感可接受。
+7. 真实样本（日→中、英→中）试听：可懂、不结巴、语速变化平滑、不同步感可接受。
 
 ## 十、待实现/风险
 
@@ -209,6 +245,18 @@ v4.3.1 追加：
 - 模型 API 设置独立窗口（Base URL / Key / 模型 / max_tokens / 并发）。
 
 
+v4.3.12 追加：
+
+- 音轨落位策略 `dubbing.track_mode=auto|replace`：
+  - `auto`（默认）：从第 2 轨起找空位，已有 N 条音轨时追加到第 N+1 轨，绝不覆盖原音；
+  - `replace`：替换 `dubbing.replace_track`（默认 2，可自定义）指定音轨，目标轨不存在时
+    退回追加并记录日志；
+- 修复源视频本来就带多条音轨时，原第 2 轨被误标成“中文配音”、真正的配音轨反而没有
+  标签且被降为非默认的问题；现在逐轨 map 并分别写语言/handler_name/default；
+- 原音轨能 copy 就 copy；PCM 等 MP4 不兼容编码单轨转 AAC，避免成片放不出声；
+- 去掉 `-shortest`，配音比画面短时不再截短成片；
+- 配音设置窗口新增“音轨位置 / 替换第几音轨”，实时提示风险。
+
 已实现：
 
 - `core/dubbing/ming_worker.py`：独立 Python 环境常驻 worker，加载 0.5b；
@@ -216,12 +264,123 @@ v4.3.1 追加：
 - `core/dubbing/reference.py`：从 ASR segment 选 5–10s 参考，截 WAV + 原文；
 - `core/dubbing/timeline.py`：短句分组、TTS、1.15× atempo、局部时间重排、
   `dub.srt`、`dub.wav`、`<name>.mp4` 副音轨混流；
-- 设置页开关、结果目录顶层 `<视频名>.mp4`、details 中配音产物；
+- 设置页开关 + 配音设置窗口；成片 `output/<视频名>.mp4` 由 `archive_results` 归档到
+  `results/<视频名>/details/<视频名>.mp4`；配音音轨与 TTS 片段另存
+  `results/<视频名>/details/dubbing/`（v4.3.19）；
 - 音色来源：自动截取、32 个 Ming 内置音色（`studio/catalog.py`）、
   `data/voice_presets/voice_prompts.json`、Studio 上传 `studio/data/uploads/index.json`；
 - 内置音色与 Studio 参数对齐（IP 用 `use_zero_spk_emb=True`、不传 `language_id`；
   克隆 TTS 用 `use_spk_emb=True`），`max_length` 保持 24；
-- 464 例测试通过（TTS 模型不进入 CI）。
+- 502 例测试通过（TTS 模型不进入 CI，2026-12-03）。
+
+## 十二、v4.3.17 时间轴修复（实测）
+
+问题（15 分钟密集讲解视频，286 组）：
+
+- 旧调度 `cursor = end + 0.05`：286 组固定多出 14.3s；
+- Ming 每段带 ~0.16s 首静音 + ~0.30–0.40s 尾静音：286 组合计 ~148s；
+- 两者叠加后 `dub.wav` 一路被顶晚，最后一句滞后 9.6s（`max_drift` 14.6s），约三句。
+
+修复：
+
+- `_trim_edges`：按 RMS 找首尾语音，只留 `trim_lead=0.05` / `trim_trail=0.08`，8ms 淡入淡出；
+- `_schedule_timing`：`start = max(字幕起点, 上一句结束)`，deadline 改为**下一句字幕起点**，
+  `ratio = min(max_speedup, max(1, trimmed/available))`，取消固定组间缝；
+- 合成与调度拆成两阶段：先全部 TTS+裁剪拿到真实时长，再统一排期、统一变速。
+
+效果（同一批 clip 复算）：
+
+| 指标 | 旧 | 新 |
+| --- | --- | --- |
+| 平均语速 | 1.09× | 1.06× |
+| 自然语速组 | 0 | 133 / 286 |
+| 最大滞后 | 9.6s | 1.4s |
+| 片尾 | 900.7s（贴片尾） | 891.8s |
+
+## 十三、响度归一化（v4.3.18）
+
+问题（同一条视频实测）：
+
+- 逐段 integrated loudness：**-29.5 ~ -22.3 LUFS**，σ≈1.1 dB，跨度 7.2 dB；
+- 整条 `dub.wav` -26.7 LUFS，原音轨 **-20.9 LUFS**，切轨时整体音量差约 6 dB。
+
+做法：
+
+1. 每段裁完首尾静音后，用 ffmpeg `ebur128` 测 integrated LUFS；
+2. `gain = CLIP_TARGET_LUFS(-23.0) - measured`，clamp ±15 dB；静音/测量失败则 0 dB；
+3. 变速时把增益一起做进 filter chain：
+   `atempo=ratio, volume=GdB, alimiter=level=false:limit=0.841:attack=5:release=50:latency=true`
+   —— limiter 只削 true peak（≈-1.5 dBTP），`level=false` 禁止它自动抬电平；
+4. 整轨 `dub.wav` 混完后再测一次，按原音轨 loudness（默认自动测量；可用
+   `dubbing.loudness_target` 覆盖为固定 LUFS）补增益并限幅；
+5. 配置开关 `dubbing.normalize_loudness`（默认 true），关闭后行为回到 v4.3.17。
+
+效果（同一批 286 段）：
+
+| 指标 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 逐段 LUFS | -26.7 ± 1.07（-29.5 ~ -22.3） | **-23.0 ± 0.09** |
+| 整轨 LUFS | -26.7 | **-20.9（与原音一致）** |
+| true peak | -3.4 dBTP | **-1.0 dBTP（不削波）** |
+
+> 短句（1–2s）的 integrated LUFS 测量会有少量门限误差，但实测归一到 ±0.1 dB，
+> 听感上句间音量已一致。
+
+## 十四、重新配音（v4.3.19）
+
+入口：队列里右键已完成条目 →「重新配音…」（`app/redub_dialog.py` + `app/engine.run_dubbing_task`）。
+
+数据来源（全自动，不需要选字幕）：
+
+- 视频：`details/task.json` 的 `source`；源文件不在时可改选结果目录里的成片；
+- 字幕：默认固定用 `details/trans.srt`（纯译文）；缺失时才回退
+  `translation_results_for_subtitles.xlsx` → `trans_src.srt` → `src_trans.srt`；
+- 只读字幕，不重新 ASR/翻译；用户手改 `trans.srt` 后重配即可改配音。
+
+排版兼容（`load_subtitle_rows`）：
+
+- `trans.srt`：所有正文行 = 译文；
+- `trans_src.srt` / 归档顶层 `<视频名>.srt`：第一行译文、其余原文；
+- `src_trans.srt`：第一行原文、其余译文；
+- xlsx：直接用 `Source/Translation/start/end` 列。
+
+结果目录与音轨：
+
+- 重新配音复用该条目的**同一个 `results/<名>` 目录**；不做 `_redub_时间` 快照；
+- 全流程重跑时 `archive_results` 也复用同名目录（含旧的 `_时间` 目录会优先复用），清空后重写；
+- 配音产物收进 `details/dubbing/`：
+  `dub.wav`、`dub.srt`、`dubbing.json`、`manifest.json`、`clips/*.wav`；
+  重新配音覆盖同一目录；
+- 新成片写 `details/<视频名>.mp4`，**直接替换旧文件**（不再保留 `.prev.mp4`）；
+- `dubbing.overwrite_source=true`（直接写回原视频）时，结果目录**不保存任何成片**：
+  `archive_results` 跳过 `*.mp4`，`_finalize_redub` 删除旧成片并写 `video_stored=false`；
+  「打开成片」直接打开源视频，节省磁盘；
+- 原视频是否直接写回只看 `dubbing.overwrite_source`（对话框只显示，不再让每次勾选）；
+- 音轨追加/替换只看当前 `dubbing.track_mode` / `replace_track`。
+
+增量 TTS（跳过没变的句子）：
+
+- 缓存键 = 音色身份（模型 + ip/参考音频内容 + 参考文本）+ `_tts_text` 后的译文；
+- 重配时 `run_dubbing(cache_dir=details/dubbing)` 读取 `manifest.json`：
+  文本+音色相同的句子直接复制旧片段，不再调用 TTS；
+- 只有改动过/新增的行才合成；`dubbing.json` 的 `tts_cache.hits` 记录复用数；
+- 第一次从旧归档重配时没有缓存，仍会全量合成；之后仅合成差异行；
+- 换音色/模型会让 `voice_key` 变化，整批缓存失效（安全优先）。
+
+执行步骤：
+
+1. `prepare_workspace(source)` 清空 `output/`，把 `trans.srt`（或回退字幕）写成
+   `output/log/translation_results_for_subtitles.xlsx`；
+2. `TaskRunner` 只跑一步 `dubbing.run_dubbing(cache_dir=...)`；
+3. 成功后 `_finalize_redub` 更新结果目录（视频、`details/dubbing/`、`redub.json`、`redub.log`）；
+4. 费用为 0（只有本地 TTS，没有 LLM 调用）；进度/停止复用 `TaskRunner`。
+
+限制：
+
+- 需要结果目录存在（未归档的条目右键项不可用）；
+- 默认固定用 `trans.srt`；若它被删掉，才会按 xlsx/trans_src 回退；
+- 若源视频本身在结果目录里，不允许覆盖它，只能输出新成片；
+- `track_mode=auto` 会一直往末尾追加音轨；反复重配建议用 `replace` 指定固定轨。
 
 当前限制：
 

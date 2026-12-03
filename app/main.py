@@ -20,6 +20,7 @@ import argparse
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 # 让 `python app/main.py` 也能 import core；项目里所有路径都相对 cwd
@@ -43,7 +44,9 @@ from core.config_utils import load_key_or  # noqa: E402
 from app import __version__  # noqa: E402
 from PySide6.QtGui import QAction, QColor, QPainter, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+    QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QHeaderView,
+    QLabel, QMainWindow,
     QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
@@ -110,14 +113,16 @@ class QueueWorker(QThread):
     updated = Signal(int, dict)
     done = Signal()
 
-    def __init__(self, items, parent=None):
+    def __init__(self, items, parent=None, task=None):
         super().__init__(parent)
         self.items = list(items)
+        self.task = task
         self._runner = None
 
     def run(self):  # noqa: D401 - QThread 入口
         from app import engine, task_queue as queue_mod
 
+        task = self.task or engine.run_task
         for index, path in self.items:
             self.updated.emit(index, {"status": queue_mod.RUNNING})
 
@@ -125,7 +130,7 @@ class QueueWorker(QThread):
                 self.updated.emit(_index, {"progress": fraction, "label": label})
 
             try:
-                result = engine.run_task(
+                result = task(
                     path, progress=progress, log=self.log.emit, on_runner=self._keep_runner
                 )
                 status = queue_mod.DONE if result.ok else (
@@ -181,6 +186,8 @@ class MainWindow(QMainWindow):
         self.resize(1040, 760)
         self.items: list = []  # list[queue.QueueItem]
         self.worker: QueueWorker | None = None
+        self._redub_row = -1
+        self._redub_previous_status = ""
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -221,6 +228,9 @@ class MainWindow(QMainWindow):
             self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        # 整行选中：Ctrl/Shift 可多选，「删除选中」一次删掉所有选中行
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.cellDoubleClicked.connect(lambda row, column: self.open_row_result(row))
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.show_row_menu)
@@ -228,10 +238,13 @@ class MainWindow(QMainWindow):
         queue_bar = QHBoxLayout()
         self.btn_remove = QPushButton("删除选中")
         self.btn_clear = QPushButton("清空已完成")
+        self.btn_clear_all = QPushButton("清空列表")
+        self.btn_clear_all.setToolTip("清空队列里的所有任务（含未开始/已完成/失败）；已归档的结果文件不受影响")
         self.btn_retry = QPushButton("重试失败")
         self.btn_up = QPushButton("上移")
         self.btn_down = QPushButton("下移")
-        for button in (self.btn_remove, self.btn_clear, self.btn_retry, self.btn_up, self.btn_down):
+        for button in (self.btn_remove, self.btn_clear, self.btn_clear_all,
+                       self.btn_retry, self.btn_up, self.btn_down):
             queue_bar.addWidget(button)
         queue_bar.addStretch(1)
         layout.addLayout(queue_bar)
@@ -260,6 +273,7 @@ class MainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_remove.clicked.connect(self.remove_selected)
         self.btn_clear.clicked.connect(self.clear_finished)
+        self.btn_clear_all.clicked.connect(self.clear_all)
         self.btn_retry.clicked.connect(self.retry_failed)
         self.btn_up.clicked.connect(lambda: self.move_selected(-1))
         self.btn_down.clicked.connect(lambda: self.move_selected(1))
@@ -364,16 +378,34 @@ class MainWindow(QMainWindow):
     def _selected_row(self) -> int:
         return self.table.currentRow()
 
+    def _selected_rows(self) -> list[int]:
+        """所有选中的行（升序）；没有选区时退回光标所在行。"""
+        model = self.table.selectionModel()
+        rows = sorted({index.row() for index in model.selectedRows()}) if model else []
+        if not rows:
+            current = self.table.currentRow()
+            rows = [current] if current >= 0 else []
+        return rows
+
     def remove_selected(self) -> None:
-        row = self._selected_row()
-        if row < 0:
+        """删除所有选中行（支持 Ctrl/Shift 多选）。"""
+        rows = self._selected_rows()
+        if not rows:
             return
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, "正在处理", "先停止当前任务再修改队列。")
             return
-        del self.items[row]
+        removed = 0
+        for row in sorted(rows, reverse=True):
+            if 0 <= row < len(self.items):
+                del self.items[row]
+                removed += 1
+        if not removed:
+            return
+        self.table.clearSelection()
         self.rebuild_table()
         self.persist_queue()
+        self.statusBar().showMessage(f"已删除 {removed} 个任务")
 
     def clear_finished(self) -> None:
         from app import task_queue as queue_mod
@@ -386,6 +418,35 @@ class MainWindow(QMainWindow):
         self.rebuild_table()
         self.persist_queue()
         self.statusBar().showMessage(f"已清空 {before - len(self.items)} 个已完成任务")
+
+    def clear_all(self) -> None:
+        """清空整个队列（含未开始、已完成、失败/停止的任务）；不删 `results/` 里的归档。"""
+        from app import task_queue as queue_mod
+
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.information(self, "正在处理", "先停止当前任务再清空列表。")
+            return
+        if not self.items:
+            self.statusBar().showMessage("队列已经是空的")
+            return
+        pending = sum(1 for item in self.items if item.status == queue_mod.PENDING)
+        done = sum(1 for item in self.items if item.status == queue_mod.DONE)
+        failed = sum(1 for item in self.items
+                     if item.status in (queue_mod.FAILED, queue_mod.STOPPED))
+        answer = QMessageBox.question(
+            self, "清空列表",
+            f"将移除队列中的 {len(self.items)} 个任务"
+            f"（未开始 {pending} / 已完成 {done} / 失败或停止 {failed}）。\n"
+            "已归档的结果文件不会被删除。确定清空吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        removed = len(self.items)
+        self.items = []
+        self.rebuild_table()
+        self.persist_queue()
+        self.statusBar().showMessage(f"已清空列表（{removed} 个任务）")
 
     def retry_failed(self) -> None:
         from app import task_queue as queue_mod
@@ -417,7 +478,9 @@ class MainWindow(QMainWindow):
         row = self.table.rowAt(position.y())
         if row < 0:
             return
-        self.table.selectRow(row)
+        # 右键落在已选中的行上时保留多选，让「删除」一次删掉所有选中项
+        if row not in self._selected_rows():
+            self.table.selectRow(row)
         menu = QMenu(self)
         open_dir = QAction("打开结果文件夹", self)
         open_dir.triggered.connect(lambda: self.open_row_result(row))
@@ -425,6 +488,10 @@ class MainWindow(QMainWindow):
         open_video.triggered.connect(lambda: self.open_row_file(row, "video"))
         open_srt = QAction("打开字幕", self)
         open_srt.triggered.connect(lambda: self.open_row_file(row, "srt"))
+        redub = QAction("重新配音…", self)
+        redub.setEnabled(bool(self.items[row].result_dir)
+                         and Path(self.items[row].result_dir).is_dir())
+        redub.triggered.connect(lambda: self.redub_row(row))
         remove = QAction("删除", self)
         remove.triggered.connect(self.remove_selected)
         retry = QAction("重试", self)
@@ -433,9 +500,71 @@ class MainWindow(QMainWindow):
         up.triggered.connect(lambda: self.move_selected(-1))
         down = QAction("下移", self)
         down.triggered.connect(lambda: self.move_selected(1))
-        for action in (open_dir, open_video, open_srt, remove, retry, up, down):
+        for action in (open_dir, open_video, open_srt, redub, remove, retry, up, down):
             menu.addAction(action)
         menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def redub_row(self, row: int) -> None:
+        """按结果目录里的既有字幕重新合成配音，不重新转录/翻译。"""
+        from app import engine, task_queue as queue_mod
+        from app.redub_dialog import ReDubDialog
+        from core.config_utils import load_key_or
+        from core.dubbing.timeline import default_subtitle
+
+        if row < 0 or row >= len(self.items):
+            return
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.information(self, "任务运行中", "请等待当前任务结束后再重新配音。")
+            return
+        item = self.items[row]
+        result_dir = Path(item.result_dir) if item.result_dir else None
+        if result_dir is None or not result_dir.is_dir():
+            QMessageBox.warning(self, "没有结果目录", "这个条目还没有归档结果，无法重新配音。")
+            return
+        candidate = default_subtitle(result_dir)
+        if candidate is None:
+            QMessageBox.warning(self, "没有字幕", "结果目录里没有找到 trans.srt 或其他字幕文件。")
+            return
+        source = Path(item.path) if item.path else None
+        if source is None or not source.is_file():
+            metadata = result_dir / "details" / "task.json"
+            if metadata.is_file():
+                try:
+                    import json
+
+                    source = Path(json.loads(metadata.read_text(encoding="utf-8")).get("source", ""))
+                except Exception:  # noqa: BLE001
+                    source = None
+        if source is None or not source.is_file():
+            videos = sorted((result_dir / "details").glob("*.mp4"),
+                            key=lambda path: path.stat().st_mtime, reverse=True)
+            source = videos[0] if videos else None
+        if not load_key_or("dubbing.enabled", False):
+            QMessageBox.warning(self, "配音未启用", "请先在「配音设置」里启用生成配音。")
+            return
+        dialog = ReDubDialog(self, source, result_dir, candidate)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        if dialog.subtitle_path is None or dialog.video_path is None:
+            return
+        self._redub_row = row
+        self._redub_previous_status = item.status
+        self.log_view.clear()
+        self.append_log(f"重新配音：{dialog.video_path.name} ← {dialog.subtitle_path}")
+        task = partial(
+            engine.run_dubbing_task,
+            subtitle_path=str(dialog.subtitle_path),
+            result_dir=str(result_dir),
+        )
+        self.worker = QueueWorker([(row, str(dialog.video_path))], self, task=task)
+        self.worker.log.connect(self.append_log)
+        self.worker.updated.connect(self.on_task_update)
+        self.worker.done.connect(self.on_all_done)
+        self.worker.start()
+        self.btn_start.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        self.btn_stop.setEnabled(True)
+        self.btn_pause.setText("暂停")
 
     def open_row_result(self, row) -> None:
         if row < 0 or row >= len(self.items):
@@ -454,7 +583,14 @@ class MainWindow(QMainWindow):
         candidate = None
         if base and base.is_dir():
             if kind == "video":
+                candidates = [path for path in list((base / "details").glob("*.mp4"))
+                              + list(base.glob("*.mp4"))
+                              if not path.name.endswith(".prev.mp4")]
+                candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
                 for path in (base / "details" / "output_sub.mp4", base / "output_sub.mp4"):
+                    if path.is_file() and path not in candidates:
+                        candidates.append(path)
+                for path in candidates:
                     if path.is_file():
                         candidate = path
                         break
@@ -470,8 +606,14 @@ class MainWindow(QMainWindow):
                     candidate = base / "details" / "trans_src.srt"
         if candidate and candidate.is_file():
             self._open_path(candidate)
-        else:
-            self.statusBar().showMessage(f"还没有{'成片' if kind == 'video' else '字幕'}（任务未完成或未归档）")
+            return
+        if (kind == "video" and item.path and Path(item.path).is_file()
+                and load_key_or("dubbing.enabled", False)
+                and load_key_or("dubbing.overwrite_source", False)):
+            # 直接写回原视频时结果目录不存成片，直接打开源视频
+            self._open_path(Path(item.path))
+            return
+        self.statusBar().showMessage(f"还没有{'成片' if kind == 'video' else '字幕'}（任务未完成或未归档）")
 
     def _open_path(self, path: Path) -> None:
         try:
@@ -529,7 +671,7 @@ class MainWindow(QMainWindow):
         if "elapsed" in data:
             item.seconds = float(data["elapsed"])
             self.table.item(row, 3).setText(format_duration(item.seconds))
-        if "amount" in data:
+        if "amount" in data and index != self._redub_row:
             item.amount = float(data["amount"])
             self.table.item(row, 4).setText(f"{item.amount:.3f} 元")
         if "result_dir" in data:
@@ -540,6 +682,14 @@ class MainWindow(QMainWindow):
             self.table.item(row, 1).setToolTip(item.error)
         if item.result_dir:
             self.table.item(row, 1).setToolTip(f"{item.error}\n{item.result_dir}".strip())
+        if final and index == self._redub_row:
+            # 重新配音失败不应把已完成任务改回失败；保留状态并把错误放进 tooltip
+            if item.status == queue_mod.FAILED and self._redub_previous_status == queue_mod.DONE:
+                item.status = queue_mod.DONE
+                self.table.item(row, 1).setText(queue_mod.STATUS_LABELS[queue_mod.DONE])
+                self.table.item(row, 1).setToolTip(f"重新配音失败：{item.error}")
+            self._redub_row = -1
+            self._redub_previous_status = ""
         self.update_queue_summary()
         if final:
             self.persist_queue()
@@ -570,16 +720,12 @@ class MainWindow(QMainWindow):
         self.queue_summary.setVisible(True)
 
     def on_all_done(self) -> None:
+        # 注意：这里不要再 clicked.connect(...)——信号在 __init__ 已接好，
+        # 每跑完一批再连一次会让按钮点一下执行多次。
         self.persist_queue()
         self.btn_start.setEnabled(True)
-        self.btn_remove.clicked.connect(self.remove_selected)
-        self.btn_clear.clicked.connect(self.clear_finished)
-        self.btn_retry.clicked.connect(self.retry_failed)
-        self.btn_up.clicked.connect(lambda: self.move_selected(-1))
-        self.btn_down.clicked.connect(lambda: self.move_selected(1))
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
-        self.restore_queue()
         self.btn_pause.setText("暂停")
         self.statusBar().showMessage("队列处理完毕")
 

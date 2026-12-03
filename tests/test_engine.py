@@ -78,8 +78,13 @@ class TestArchive(unittest.TestCase):
         (self.workspace / "audio" / "raw.mp3").write_bytes(b"big")
         self.patch = mock.patch.object(engine, "results_root", return_value=self.root / "results")
         self.patch.start()
+        # 归档行为不受本机 config.yaml（可能开着 overwrite_source）影响
+        self.config_patch = mock.patch.object(
+            engine, "load_key_or", side_effect=lambda key, default=None: default)
+        self.config_patch.start()
 
     def tearDown(self):
+        self.config_patch.stop()
         self.patch.stop()
         self.tmp.cleanup()
 
@@ -117,14 +122,91 @@ class TestArchive(unittest.TestCase):
         self.assertEqual(metadata["error"], "boom")
         self.assertEqual(metadata["error_step"], "翻译")
         self.assertTrue((target / engine.RESULT_DETAILS_DIR / "run.log").is_file())
-    def test_archive_avoids_name_collision(self):
+    def test_archive_skips_video_when_direct_write(self):
+        source = self.root / "tutorial.mp4"
+        source.write_bytes(b"v")
+        result = engine.TaskResult(source=str(source), ok=True)
+        with mock.patch.object(
+                engine, "load_key_or",
+                side_effect=lambda key, default=None: True
+                if key in ("dubbing.enabled", "dubbing.overwrite_source") else default):
+            target = engine.archive_results(source, result, workspace=str(self.workspace))
+        details = target / engine.RESULT_DETAILS_DIR
+        self.assertEqual(list(details.glob("*.mp4")), [])
+        metadata = json.loads((details / "task.json").read_text(encoding="utf-8"))
+        self.assertFalse(metadata["video_stored"])
+
+    def test_finalize_redub_direct_write_removes_result_video(self):
+        source = self.root / "tutorial.mp4"
+        source.write_bytes(b"v")
+        result_dir = self.root / "results" / "tutorial"
+        details = result_dir / engine.RESULT_DETAILS_DIR
+        details.mkdir(parents=True)
+        old_video = details / "tutorial.mp4"
+        old_video.write_bytes(b"old")
+        output_video = self.root / "output.mp4"
+        output_video.write_bytes(b"new")
+        subtitle = self.root / "trans.srt"
+        subtitle.write_text("1", encoding="utf-8")
+        with mock.patch.object(engine, "_archive_dubbing"):
+            target = engine._finalize_redub(
+                source, subtitle, result_dir, output_video, 1.0, overwrite=True)
+        self.assertEqual(target, result_dir)
+        self.assertFalse(old_video.exists())
+        metadata = json.loads((details / "redub.json").read_text(encoding="utf-8"))
+        self.assertFalse(metadata["video_stored"])
+
+    def test_replace_result_video_drops_prev(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            destination = root / "video.mp4"
+            previous = root / "video.prev.mp4"
+            new = root / "new.mp4"
+            destination.write_bytes(b"old")
+            previous.write_bytes(b"prev")
+            new.write_bytes(b"new")
+            engine._replace_result_video(destination, new)
+            self.assertEqual(destination.read_bytes(), b"new")
+            self.assertFalse(previous.exists())
+
+    def test_archive_includes_dubbing_cache(self):
+        source = self.root / "tutorial.mp4"
+        source.write_bytes(b"v")
+        dubbing = self.workspace / "dubbing"
+        (dubbing / "clips").mkdir(parents=True)
+        (dubbing / "dub.wav").write_bytes(b"wav")
+        (dubbing / "dub.srt").write_text("1", encoding="utf-8")
+        (dubbing / "manifest.json").write_text("{}", encoding="utf-8")
+        (dubbing / "clips" / "abc.wav").write_bytes(b"clip")
+        result = engine.TaskResult(source=str(source), ok=True)
+        target = engine.archive_results(source, result, workspace=str(self.workspace))
+        details = target / engine.RESULT_DETAILS_DIR / "dubbing"
+        self.assertTrue((details / "dub.wav").is_file())
+        self.assertTrue((details / "manifest.json").is_file())
+        self.assertTrue((details / "clips" / "abc.wav").is_file())
+
+    def test_archive_reuses_same_result_directory(self):
         source = self.root / "tutorial.mp4"
         source.write_bytes(b"v")
         result = engine.TaskResult(source=str(source), ok=True)
         first = engine.archive_results(source, result, workspace=str(self.workspace))
+        marker = first / engine.RESULT_DETAILS_DIR / "old-marker.txt"
+        marker.write_text("old", encoding="utf-8")
         second = engine.archive_results(source, result, workspace=str(self.workspace))
-        self.assertNotEqual(first, second)
+        self.assertEqual(first, second)
         self.assertTrue(second.is_dir())
+        self.assertFalse(marker.exists(), "重跑时应先清理同一个结果目录")
+
+    def test_archive_reuses_legacy_timestamp_directory(self):
+        source = self.root / "tutorial.mp4"
+        source.write_bytes(b"v")
+        legacy = self.root / "results" / "tutorial_20260101_000000"
+        (legacy / engine.RESULT_DETAILS_DIR).mkdir(parents=True)
+        (legacy / engine.RESULT_DETAILS_DIR / "old.txt").write_text("old", encoding="utf-8")
+        result = engine.TaskResult(source=str(source), ok=True)
+        target = engine.archive_results(source, result, workspace=str(self.workspace))
+        self.assertEqual(target, legacy)
+        self.assertFalse((legacy / engine.RESULT_DETAILS_DIR / "old.txt").exists())
 
 
 class TestCopySubtitleToSource(unittest.TestCase):

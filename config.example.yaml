@@ -52,7 +52,13 @@ dubbing:
   voice_mode: auto          # auto=自动从视频截取；preset=使用 Ming 现有音色
   voice_preset: ""          # voice_mode=preset 时的音色名
   overwrite_source: false   # true=直接写回原视频（覆盖，不备份）
+  track_mode: auto          # auto=从第2轨起找空位，不覆盖原音；replace=替换指定音轨
+  replace_track: 2          # track_mode=replace 时替换第几音轨（1 起）
   max_speedup: 1.15
+  trim_lead: 0.05           # 裁掉 TTS 开头静音，只保留 50ms（v4.3.17）
+  trim_trail: 0.08          # 裁掉 TTS 结尾静音，只保留 80ms
+  normalize_loudness: true  # 逐句响度归一 + 整轨对齐原音
+  loudness_target: null     # null=自动匹配原音轨；也可填 -20.0 等 LUFS
   merge_max_gap: 0.35
 # ASR 后端：auto = 按识别语言自动分流（ja/ko → whisper，其余 → qwen）；也可强制 qwen / whisper
 # 实测依据见 devdocs/05-guides/10-v4原生重构方案.md 6.4（CER：中文 qwen 优、日/韩 whisper 优）

@@ -2,17 +2,52 @@
 
 规则：
 * 文件：按 `allowed_video_formats + allowed_audio_formats` 过滤；
-* 目录：递归查找，排序稳定；跳过 `output/`、`results/`、`_model_cache/` 等产物目录；
+* 目录：递归查找，按**自然顺序**（1、2、3…10，而不是 1、10、11…2）排序；
+  跳过 `output/`、`results/`、`_model_cache/` 等产物目录；
+* 同一目录下多选/拖入的多个文件也按自然顺序排；跨目录时保持传入顺序；
 * 去重：按解析后的绝对路径（大小写不敏感，Windows）；
 * 跳过流程自己生成的文件（`output_sub.mp4` 等），避免把成品当输入。
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Iterable, List
 
 from core.config_utils import load_key_or
+
+#: 路径里的数字块；用于让 "2" 排在 "10" 前面（按字符比较会排反）
+_DIGITS = re.compile(r"(\d+)")
+
+
+def natural_sort_key(value: object) -> tuple:
+    """把路径切成文本/数字块做排序键。
+
+    数字块按数值比较，所以 `1, 2, 10` 不会被排成 `1, 10, 2`；
+    文本块（含盘符、目录、扩展名）按大小写不敏感比较。
+    """
+    parts = _DIGITS.split(str(value).casefold())
+    return tuple(int(part) if part.isdigit() else part for part in parts)
+
+
+def _sorted_paths(paths: Iterable[Path]) -> List[Path]:
+    """按自然顺序排序；同值时用原始路径兜底，保证结果稳定。"""
+    return sorted(paths, key=lambda item: (natural_sort_key(item),
+                                           str(item).casefold()))
+
+
+def _natural_when_same_folder(files: List[Path]) -> List[Path]:
+    """同一目录下的多个文件按名称自然排序；跨目录保持传入顺序。"""
+    if len(files) < 2:
+        return files
+    try:
+        parents = {str(item.parent.resolve()).casefold() for item in files}
+    except OSError:
+        return files
+    if len(parents) != 1:
+        return files
+    return _sorted_paths(files)
 
 #: 流程产物，永远不算待处理输入
 GENERATED_NAMES = {"output_sub.mp4", "output_dub.mp4"}
@@ -41,10 +76,15 @@ def is_media_file(path: Path, extensions: set | None = None) -> bool:
 
 
 def expand_paths(paths: Iterable[str | Path], extensions: set | None = None) -> List[Path]:
-    """展开文件/目录为去重后的媒体文件列表（保持传入顺序，目录内按名称排序）。"""
+    """展开文件/目录为去重后的媒体文件列表。
+
+    目录内按自然顺序（1、2、3…10）展开；同一目录下多选的多个文件同样按
+    自然顺序排，跨目录时保持传入顺序。
+    """
     extensions = extensions or media_extensions()
     seen: set = set()
     result: List[Path] = []
+    expanded_directory = False
 
     def add(path: Path) -> None:
         try:
@@ -59,9 +99,9 @@ def expand_paths(paths: Iterable[str | Path], extensions: set | None = None) -> 
     for raw in paths:
         path = Path(raw)
         if path.is_dir():
-            # 按文件名排序（大小写不敏感），让分集目录看起来是 1、2、3… 的顺序
-            entries = sorted(path.rglob("*"), key=lambda item: (item.name.casefold(), str(item).casefold()))
-            for item in entries:
+            expanded_directory = True
+            # 自然排序：1、2、3…10，而不是字符顺序 1、10、11…2
+            for item in _sorted_paths(path.rglob("*")):
                 if not item.is_file():
                     continue
                 if any(part.lower() in SKIP_DIRS for part in item.parts):
@@ -70,4 +110,6 @@ def expand_paths(paths: Iterable[str | Path], extensions: set | None = None) -> 
                     add(item)
         elif is_media_file(path, extensions):
             add(path)
+    if not expanded_directory:
+        result = _natural_when_same_folder(result)
     return result

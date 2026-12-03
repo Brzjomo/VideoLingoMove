@@ -34,7 +34,46 @@ class TestIngest(unittest.TestCase):
 
     def test_directory_recursive_and_sorted(self):
         found = ingest.expand_paths([self.root], EXTS)
-        self.assertEqual([p.name for p in found], ["a.mp4", "b.MKV", "c.mov", "d.mp3"])
+        # 先按目录分组（a.mp4 → deep/… → sub/…），目录内再按名称
+        self.assertEqual([p.name for p in found],
+                         ["a.mp4", "d.mp3", "b.MKV", "c.mov"])
+
+    def test_numeric_names_sort_naturally(self):
+        names = [
+            "1.Coloso - Marvelous Designer - Trailer(Av680718718,P1).mp4",
+            "2. Orientation(Av680718718,P2).mp4",
+            "10. Detailed cloth(Av680718718,P10).mp4",
+            "11. Cloth animation(Av680718718,P11).mp4",
+        ]
+        for name in names:
+            (self.root / name).write_bytes(b"x")
+        found = ingest.expand_paths([self.root], EXTS)
+        ordered = [p.name for p in found]
+        # 数字按数值排：1、2、10、11，而不是 1、10、11、2
+        self.assertEqual(ordered[:4], names)
+        self.assertEqual(ordered[4:], ["a.mp4", "d.mp3", "b.MKV", "c.mov"])
+
+    def test_nested_numeric_folders_sort_naturally(self):
+        for part in ("Part 2", "Part 10"):
+            folder = self.root / part
+            folder.mkdir()
+            (folder / "01.mp4").write_bytes(b"x")
+        found = ingest.expand_paths([self.root], EXTS)
+        parts = [p.parent.name for p in found if p.parent.name.startswith("Part")]
+        self.assertEqual(parts, ["Part 2", "Part 10"])
+
+    def test_explicit_files_in_same_folder_sort_naturally(self):
+        (self.root / "10.mp4").write_bytes(b"x")
+        (self.root / "2.mp4").write_bytes(b"x")
+        found = ingest.expand_paths(
+            [self.root / "10.mp4", self.root / "2.mp4"], EXTS)
+        self.assertEqual([p.name for p in found], ["2.mp4", "10.mp4"])
+
+    def test_explicit_files_in_different_folders_keep_order(self):
+        (self.root / "sub" / "z.mp4").write_bytes(b"x")
+        found = ingest.expand_paths(
+            [self.root / "sub" / "z.mp4", self.root / "a.mp4"], EXTS)
+        self.assertEqual([p.name for p in found], ["z.mp4", "a.mp4"])
 
     def test_unsupported_extension_ignored(self):
         found = ingest.expand_paths([self.root / "notes.txt"], EXTS)

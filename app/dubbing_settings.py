@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QVBoxLayout,
+    QPushButton, QSpinBox, QVBoxLayout,
 )
 
 from core.config_utils import load_key_or, update_key
@@ -95,6 +95,33 @@ class DubbingSettingsDialog(QDialog):
         self.merge_gap.setValue(float(load_key_or("dubbing.merge_max_gap", 0.35) or 0.35))
         form.addRow("短句合并间隔", self.merge_gap)
 
+        self.track_mode = QComboBox()
+        self.track_mode.addItem("自动：从第 2 轨起找空位，不覆盖已有音轨", "auto")
+        self.track_mode.addItem("替换指定音轨（丢弃该轨内容）", "replace")
+        current_track_mode = str(load_key_or("dubbing.track_mode", "auto") or "auto")
+        if current_track_mode in ("replace", "overwrite"):
+            current_track_mode = "replace"
+        self.track_mode.setCurrentIndex(
+            max(0, self.track_mode.findData(current_track_mode)))
+        self.track_mode.currentIndexChanged.connect(self._sync_track_controls)
+        form.addRow("音轨位置", self.track_mode)
+
+        self.replace_track = QSpinBox()
+        self.replace_track.setRange(1, 20)
+        try:
+            replace_default = int(float(load_key_or("dubbing.replace_track", 2) or 2))
+        except (TypeError, ValueError):
+            replace_default = 2
+        self.replace_track.setValue(replace_default)
+        self.replace_track.setToolTip("替换模式：配音占据第几音轨（从 1 开始）")
+        self.replace_track.valueChanged.connect(self._sync_track_controls)
+        form.addRow("替换第几音轨", self.replace_track)
+
+        self.track_hint = QLabel()
+        self.track_hint.setStyleSheet("color: gray")
+        self.track_hint.setWordWrap(True)
+        form.addRow("", self.track_hint)
+
         self.overwrite = QCheckBox("直接写回原视频（覆盖原文件，不备份）")
         self.overwrite.setChecked(bool(load_key_or("dubbing.overwrite_source", False)))
         self.overwrite.setToolTip("关闭时新建 <视频名>_dub.mp4；开启时把配音写入原视频路径")
@@ -112,6 +139,7 @@ class DubbingSettingsDialog(QDialog):
 
         self._reload_presets()
         self._sync_voice_controls()
+        self._sync_track_controls()
 
     def _reload_presets(self) -> None:
         current = str(load_key_or("dubbing.voice_preset", "") or "")
@@ -132,6 +160,22 @@ class DubbingSettingsDialog(QDialog):
         enabled = self.voice_mode.currentData() == "preset"
         self.preset.setEnabled(enabled)
         self.preset_refresh.setEnabled(enabled)
+
+    def _sync_track_controls(self) -> None:
+        replace = self.track_mode.currentData() == "replace"
+        self.replace_track.setEnabled(replace)
+        if replace:
+            slot = int(self.replace_track.value())
+            if slot == 1:
+                self.track_hint.setText(
+                    "第 1 轨通常是原声：替换后原声会被丢弃，且不可恢复。")
+            else:
+                self.track_hint.setText(
+                    f"配音会占据第 {slot} 轨并丢弃该轨原有内容；其余音轨保留。")
+        else:
+            self.track_hint.setText(
+                "原视频只有 1 条音轨时配音放第 2 轨；已有 N 条音轨时继续追加到"
+                "第 N+1 轨，原有音轨全部保留。")
 
     def _browse_repo(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择 Ming-3.0-tts 目录", self.repo.text() or ".")
@@ -173,6 +217,8 @@ class DubbingSettingsDialog(QDialog):
             "dubbing.voice_preset": self.preset.currentData() or "",
             "dubbing.max_speedup": float(self.max_speedup.value()),
             "dubbing.merge_max_gap": float(self.merge_gap.value()),
+            "dubbing.track_mode": self.track_mode.currentData(),
+            "dubbing.replace_track": int(self.replace_track.value()),
             "dubbing.overwrite_source": self.overwrite.isChecked(),
         }
         try:

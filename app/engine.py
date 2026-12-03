@@ -7,6 +7,9 @@
     TaskRunner           在后台线程里顺序执行，支持暂停/停止（core.task_runner）
     archive_results()    把产物复制到 results/<视频名>/，并写 task.json
 
+另有 `run_dubbing_task()`：从 results 的既有字幕只重跑配音（v4.3.19），
+不重新转录/翻译；由队列右键「重新配音…」调用。
+
 GUI 只负责：拖入 → 入队 → 调 run_task() → 展示进度/日志/结果。
 """
 
@@ -17,6 +20,7 @@ import os
 import shutil
 import time
 from dataclasses import dataclass, field
+from glob import escape as glob_escape
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -188,6 +192,26 @@ ARTIFACT_PATTERNS = (
 )
 
 
+def _direct_write_source() -> bool:
+    """配音开启且设置为直接写回原视频时，结果目录不存成片（只存字幕/配音/日志）。"""
+    return (bool(load_key_or("dubbing.enabled", False))
+            and bool(load_key_or("dubbing.overwrite_source", False)))
+
+
+def _result_target(base: str) -> Path:
+    """重复处理同一视频时复用最近的结果目录（含旧的 <名>_时间戳），不新建。"""
+    root = results_root()
+    preferred = root / base
+    candidates = []
+    if preferred.exists():
+        candidates.append(preferred)
+    candidates.extend(path for path in root.glob(f"{glob_escape(base)}_*")
+                      if path.is_dir() and not path.name.endswith("_failed"))
+    if candidates:
+        return max(candidates, key=lambda path: path.stat().st_mtime)
+    return preferred
+
+
 def archive_results(source: Path, result: TaskResult, workspace: str = "output",
                     failed: bool = False) -> Path:
     """把 workdir 的产物复制到 `results/<视频名>/`，重名时加时间后缀。
@@ -199,16 +223,26 @@ def archive_results(source: Path, result: TaskResult, workspace: str = "output",
     base = sanitize_name(Path(source).stem)
     if failed:
         base += "_failed"
-    target = results_root() / base
+    target = _result_target(base)
     if target.exists():
-        target = results_root() / f"{base}_{time.strftime('%Y%m%d_%H%M%S')}"
+        # v4.3.19：同一视频重跑/重配复用同一个结果目录，先清空旧产物
+        if _is_within(Path(source).resolve(), target.resolve()):
+            raise RuntimeError("源视频位于结果目录内，不能清空该结果目录")
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
     details = target / RESULT_DETAILS_DIR
     details.mkdir(parents=True, exist_ok=True)
+    skip_video = _direct_write_source()
 
     for pattern in ARTIFACT_PATTERNS:
         for item in work.glob(pattern):
+            if skip_video and item.suffix.lower() == ".mp4":
+                continue
             if item.is_file():
                 shutil.copy2(item, details / item.name)
+    _archive_dubbing(work, details)
 
     # 顶部只放一个“翻译在上、原文在下”的双语字幕，文件名跟视频同名，方便播放器自动挂载
     bilingual = details / "trans_src.srt"
@@ -217,7 +251,9 @@ def archive_results(source: Path, result: TaskResult, workspace: str = "output",
 
     result.result_dir = str(target)
     metadata = details / "task.json"
-    metadata.write_text(json.dumps(result.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = result.as_dict()
+    payload["video_stored"] = not skip_video
+    metadata.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return target
 
 
@@ -262,6 +298,219 @@ def _format_elapsed(seconds: float) -> str:
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+def _archive_dubbing(workspace: Path, details: Path) -> None:
+    """把配音音轨、字幕、TTS 缓存片段收进 results/<名>/details/dubbing/。"""
+    source = Path(workspace) / "dubbing"
+    if not source.is_dir():
+        return
+    target = details / "dubbing"
+    temp = details / "dubbing.tmp"
+    shutil.rmtree(temp, ignore_errors=True)
+    temp.mkdir(parents=True, exist_ok=True)
+    for name in ("dub.wav", "dub.srt", "dubbing.json", "manifest.json"):
+        path = source / name
+        if path.is_file():
+            shutil.copy2(path, temp / name)
+    clips = source / "clips"
+    if clips.is_dir():
+        (temp / "clips").mkdir()
+        for clip in clips.glob("*.wav"):
+            shutil.copy2(clip, temp / "clips" / clip.name)
+    shutil.rmtree(target, ignore_errors=True)
+    temp.replace(target)
+
+
+def _remove_result_videos(details: Path) -> None:
+    """直接写回原视频时，结果目录不再保留任何成片（含旧版遗留的 .prev）。"""
+    for path in list(Path(details).glob("*.mp4")):
+        if path.is_file():
+            path.unlink()
+
+
+def _replace_result_video(destination: Path, video_path: Path) -> None:
+    """更新结果目录成片：直接替换，不保留 .prev 旧成片。"""
+    if Path(video_path).resolve() == Path(destination).resolve():
+        return
+    if destination.exists():
+        destination.unlink()
+    previous = destination.with_name(destination.stem + ".prev.mp4")
+    if previous.exists():
+        previous.unlink()
+    _materialize(Path(video_path), destination)
+
+
+def _finalize_redub(source: Path, subtitle: Path, result_dir: Optional[Path],
+                    video_path: Path, seconds: float, overwrite: bool) -> Path:
+    """把重配结果写回既有结果目录：新成片、dub.srt、dubbing.json、redub.json。"""
+    target = Path(result_dir) if result_dir else results_root() / sanitize_name(source.stem)
+    details = target / RESULT_DETAILS_DIR
+    details.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_name(source.stem)
+    destination = details / f"{stem}.mp4"
+    if overwrite:
+        _remove_result_videos(details)
+    else:
+        _replace_result_video(destination, Path(video_path))
+    _archive_dubbing(Path("output"), details)
+    for legacy in ("dub.srt", "dubbing.json"):
+        path = details / legacy
+        if path.is_file():
+            path.unlink()
+    subtitle = Path(subtitle)
+    top_level = target / f"{stem}.srt"
+    if subtitle.is_file() and subtitle.resolve() == top_level.resolve():
+        # 用户改的是归档顶层双语字幕：同步回 details，避免下次默认选到旧文件
+        shutil.copy2(subtitle, details / "trans_src.srt")
+    elif subtitle.is_file() and subtitle.name == "trans_src.srt" and subtitle.parent == details:
+        shutil.copy2(subtitle, top_level)
+    if subtitle.is_file() and subtitle.resolve().parent != details.resolve():
+        destination_subtitle = details / "redub_source.srt"
+        shutil.copy2(subtitle, destination_subtitle)
+        os.utime(destination_subtitle, None)  # 保持“最近改过”的排序
+    metadata = {
+        "source": str(source),
+        "subtitle": str(subtitle),
+        "video": str(video_path),
+        "result_dir": str(target),
+        "seconds": round(seconds, 1),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "track_mode": str(load_key_or("dubbing.track_mode", "auto") or "auto"),
+        "replace_track": load_key_or("dubbing.replace_track", 2),
+        "overwrite_source": bool(overwrite),
+        "video_stored": not overwrite,
+    }
+    (details / "redub.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    return target
+
+
+def run_dubbing_task(
+    source: str | Path,
+    subtitle_path: str | Path,
+    *,
+    result_dir: str | Path | None = None,
+    progress: Optional[Callable[[float, str], None]] = None,
+    log: Callable[[str], None] = print,
+    on_runner=None,
+    workspace: str = "output",
+    overwrite: Optional[bool] = None,
+) -> TaskResult:
+    """只重新合成配音：读取既有字幕表/SRT，不重新转录或翻译。
+
+    - ``source``：原视频（或结果目录里的成片）；
+    - ``subtitle_path``：results 里的 xlsx / SRT，或用户手改后的字幕；
+    - ``result_dir``：写回哪个结果目录；None 则新建 ``results/<视频名>``；
+    - ``overwrite``：None 时沿用 ``dubbing.overwrite_source``。
+    """
+    from core.dubbing import timeline as dubbing
+    from core.task_runner import TaskRunner
+
+    source = Path(source)
+    subtitle = Path(subtitle_path)
+    result = TaskResult(source=str(source), video=source.name)
+    started = time.time()
+    if not source.is_file():
+        result.error = f"视频不存在：{source}"
+        return result
+    if not subtitle.is_file():
+        result.error = f"字幕不存在：{subtitle}"
+        return result
+    if not bool(load_key_or("dubbing.enabled", False)):
+        result.error = "配音未启用（dubbing.enabled=false）"
+        return result
+
+    _log_lines: List[str] = []
+    _raw_log = log
+
+    def log(message):  # noqa: F811 - 同时落盘为 redub.log
+        _raw_log(message)
+        _log_lines.append(str(message))
+
+    try:
+        media, _ = prepare_workspace(source, workspace=workspace)
+    except Exception as error:  # noqa: BLE001
+        result.error = f"准备工作区失败：{type(error).__name__}: {error}"
+        result.seconds = time.time() - started
+        log(result.error)
+        return result
+    effective_overwrite = (bool(load_key_or("dubbing.overwrite_source", False))
+                           if overwrite is None else bool(overwrite))
+    if result_dir and _is_within(Path(source).resolve(), Path(result_dir).resolve()):
+        # 输入就是结果目录里的成片：禁止原地覆盖，避免把自己读坏
+        effective_overwrite = False
+        log("源视频位于结果目录内，已改为输出新成片（不覆盖输入文件）")
+    try:
+        rows = dubbing.load_subtitle_rows(subtitle)
+        dubbing.write_subtitle_table(rows)
+        log(f"重新配音：{len(rows)} 条字幕，来源 {subtitle}")
+        log(f"视频：{media}")
+    except Exception as error:  # noqa: BLE001
+        result.error = f"读取字幕失败：{type(error).__name__}: {error}"
+        result.seconds = time.time() - started
+        log(result.error)
+        return result
+
+    output: dict[str, Optional[Path]] = {"path": None}
+    cache_dir = (Path(result_dir) / RESULT_DETAILS_DIR / "dubbing") if result_dir else None
+
+    def dub_step() -> None:
+        output["path"] = dubbing.run_dubbing(Path(media), log=log,
+                                             overwrite=effective_overwrite,
+                                             cache_dir=cache_dir)
+
+    try:
+        runner = TaskRunner()
+        if on_runner is not None:
+            on_runner(runner)
+        runner.start([("配音（重新合成）", dub_step)])
+        last = -1.0
+        while runner.is_active:
+            fraction = runner.progress
+            if progress is not None and abs(fraction - last) > 1e-6:
+                progress(fraction, runner.current_label or "配音")
+                last = fraction
+            time.sleep(0.2)
+        runner.wait(timeout=5)
+
+        if runner.state == "completed" and output["path"] is not None:
+            result.ok = True
+            if progress is not None:
+                progress(1.0, "完成")
+        elif runner.state == "stopped":
+            result.error = "已停止"
+            result.error_step = runner.current_label or ""
+        elif runner.state == "completed":
+            result.error = "配音未生成（请检查 dubbing.enabled 与音轨设置）"
+        else:
+            result.error = runner.error_msg or "重新配音失败"
+            result.error_step = runner.current_label or ""
+    except Exception as error:  # noqa: BLE001
+        result.error = f"{type(error).__name__}: {error}"
+
+    result.seconds = time.time() - started
+    if result.ok and output["path"] is not None:
+        try:
+            result.result_dir = str(_finalize_redub(
+                source, subtitle, Path(result_dir) if result_dir else None,
+                Path(output["path"]), result.seconds, effective_overwrite))
+            log(f"配音结果已更新：{result.result_dir}")
+        except Exception as error:  # noqa: BLE001
+            result.ok = False
+            result.error = f"写回结果目录失败：{type(error).__name__}: {error}"
+            log(result.error)
+    try:
+        log_path = Path(workspace) / "redub.log"
+        log_path.write_text("\n".join(_log_lines), encoding="utf-8")
+        if result.result_dir:
+            details = Path(result.result_dir) / RESULT_DETAILS_DIR
+            if details.is_dir():
+                shutil.copy2(log_path, details / "redub.log")
+    except OSError:
+        pass
+    _cleanup_staging(workspace)
+    return result
+
 
 def run_task(
     source: str | Path,

@@ -135,7 +135,9 @@ class SettingsDialog(QDialog):
         dubbing_row = QHBoxLayout()
         self.dubbing = QCheckBox("生成配音（副音轨，保留原音）")
         self.dubbing.setChecked(bool(load_key_or("dubbing.enabled", False)))
-        self.dubbing.setToolTip("用 Ming-3.0-tts 生成译文配音，作为第二条音轨写入成片；原音保留")
+        self.dubbing.setToolTip(
+            "用 Ming-3.0-tts 生成译文配音，默认作为第 2 条音轨写入成片（原视频已有音轨时"
+            "自动后移，不覆盖原音）；可在「配音设置」里改成替换指定音轨")
         dubbing_button = QPushButton("配音设置…")
         dubbing_button.clicked.connect(self._open_dubbing_settings)
         dubbing_row.addWidget(self.dubbing, 1)

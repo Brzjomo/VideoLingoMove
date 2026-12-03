@@ -154,11 +154,19 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
     for attempt in range(max_retries):
         # 失败重试时，把上一次的真实失败原因回注给模型，否则重试等于原样再问一遍
         if attempt > 0 and last_error is not None:
-            messages = [
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": "<上一次的输出不合规，已丢弃>"},
-                {"role": "user", "content": f"上一次输出不合规：{last_error}\n请严格按要求重新输出，只返回合法 JSON。"},
-            ]
+            if response_json:
+                messages = [
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": "<上一次的输出不合规，已丢弃>"},
+                    {"role": "user", "content": f"上一次输出不合规：{last_error}\n请严格按要求重新输出，只返回合法 JSON。"},
+                ]
+            else:
+                messages = [
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": "<上一次的输出不合规，已丢弃>"},
+                    {"role": "user", "content": f"上一次输出不合规：{last_error}\n"
+                                                "请完整输出译文，不要省略或截断，只返回译文本身。"},
+                ]
         try:
             completion_args = {"model": model, "messages": messages, "timeout": REQUEST_TIMEOUT}
             # DeepSeek 默认输出上限 4096；两段式翻译的 expressiveness JSON 很容易被截断
@@ -199,7 +207,21 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
         raw_content = response.choices[0].message.content
         finish_reason = getattr(response.choices[0], "finish_reason", None)
 
-        if response_json and (not raw_content or not str(raw_content).strip()):
+        if not response_json:
+            # 纯文本响应也必须拦住 max_tokens 截断，否则半截译文会被当成成功
+            if finish_reason == "length":
+                last_error = "输出被 max_tokens 截断（finish_reason=length）"
+                print(f"❎ {last_error}")
+                save_log(model, prompt, raw_content or "", log_title="error",
+                         message=last_error)
+                if attempt == max_retries - 1:
+                    raise Exception(
+                        f"API output truncated after {max_retries} attempts: {last_error}")
+                continue
+            save_log(model, prompt, raw_content, log_title=log_title)
+            return raw_content
+
+        if not raw_content or not str(raw_content).strip():
             last_error = (f"模型返回空内容（finish_reason={finish_reason}，"
                           f"可能输出被 max_tokens 截断）")
             print(f"❎ {last_error}")
@@ -207,10 +229,6 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
             if attempt == max_retries - 1:
                 raise Exception(f"API returned empty content after {max_retries} attempts: {last_error}")
             continue
-
-        if not response_json:
-            save_log(model, prompt, raw_content, log_title=log_title)
-            return raw_content
 
         # ① 解析（只捕获解析异常）
         try:

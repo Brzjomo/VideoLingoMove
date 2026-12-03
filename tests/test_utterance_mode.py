@@ -11,41 +11,121 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core import utterance_mode as um  # noqa: E402
 
 
-class TestUtteranceRows(unittest.TestCase):
-    def test_build_rows_proportional_and_monotonic(self):
+def _words(text, start=10.0, step=0.2):
+    """按空格切词并给每个词递增时间；标点留在词尾（模拟 ASR）。"""
+    result = []
+    clock = start
+    for token in text.split():
+        result.append({"word": token, "start": clock, "end": clock + step})
+        clock += step
+    return result
+
+
+class TestSentenceUnits(unittest.TestCase):
+    def test_sentence_spans_split_cjk_without_spaces(self):
         text = "これは最初の文です。これは二番目の文です。"
-        words = [{"word": ch, "start": 10.0 + i * 0.1, "end": 10.0 + (i + 1) * 0.1}
-                 for i, ch in enumerate(text) if not ch.isspace()]
-        utterances = [{
-            "id": 0, "text": text, "translation": "这是第一句。这是第二句。",
-            "start": 10.0, "end": 20.0, "words": words,
-        }]
-        limits = types.SimpleNamespace(tr_limit=8.0)
-        with mock.patch.object(um, "_semantic_split", return_value=["这是第一句。", "这是第二句。"]):
-            rows = um._build_rows(utterances, limits)
-        self.assertEqual(len(rows), 2)
-        self.assertGreaterEqual(rows[0]["start"], 10.0)
-        self.assertLessEqual(rows[-1]["end"], 20.0)
-        self.assertGreaterEqual(rows[1]["start"], rows[0]["end"])
+        spans = um._sentence_spans(text)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(text[spans[0][0]:spans[0][1]], "これは最初の文です。")
+        self.assertEqual(text[spans[1][0]:spans[1][1]], "これは二番目の文です。")
+
+    def test_units_use_real_word_times(self):
+        text = "Hello world. Second sentence here."
+        words = _words(text)
+        utterance = {"id": 0, "text": text, "start": 10.0, "end": 11.0, "words": words}
+        units = um._utterance_units(utterance)
+        self.assertEqual(len(units), 2)
+        self.assertEqual(units[0]["text"], "Hello world.")
+        self.assertAlmostEqual(units[0]["start"], words[0]["start"])
+        self.assertAlmostEqual(units[0]["end"], words[1]["end"])
+        self.assertEqual(units[1]["text"], "Second sentence here.")
+        self.assertAlmostEqual(units[1]["start"], words[2]["start"])
+        self.assertAlmostEqual(units[1]["end"], words[4]["end"])
+
+    def test_long_sentence_is_split_at_clauses(self):
+        sentence = "，".join(["这是一个很长的从句" * 4] * 12) + "。"
+        utterance = {"id": 0, "text": sentence, "start": 0.0, "end": 30.0, "words": []}
+        units = um._utterance_units(utterance)
+        self.assertGreater(len(units), 1)
+        self.assertTrue(all(len(unit["text"]) <= um.SENTENCE_MAX_CHARS for unit in units))
+        self.assertEqual(um._fold("".join(unit["text"] for unit in units)),
+                         um._fold(sentence))
+        for previous, current in zip(units, units[1:]):
+            self.assertGreaterEqual(current["start"], previous["start"])
+            self.assertLessEqual(current["end"], 30.0 + 1e-6)
+
+    def test_group_units_respects_char_and_count_limits(self):
+        units = [{"text": "x" * 100} for _ in range(15)]
+        groups = um._group_units(units)
+        self.assertEqual([len(group) for group in groups], [12, 3])
+        self.assertTrue(all(sum(len(unit["text"]) for unit in group) <= um.CALL_MAX_CHARS
+                            for group in groups))
+
+
+class TestTranslateFallback(unittest.TestCase):
+    def test_batch_failure_splits_recursively(self):
+        units = [{"text": f"sentence {index}"} for index in range(4)]
+
+        def fake_batch(group, previous, target_language, terminology):
+            if len(group) > 1:
+                raise RuntimeError("truncated")
+            return [f"译:{group[0]['text']}"]
+
+        with mock.patch.object(um, "_translate_batch", side_effect=fake_batch):
+            translations = um._translate_group(units, None, "简体中文", "")
+        self.assertEqual(translations,
+                         [f"译:{unit['text']}" for unit in units])
+
+    def test_single_unit_falls_back_to_plain_text(self):
+        units = [{"text": "only one sentence"}]
+
+        def fail_batch(*args, **kwargs):
+            raise RuntimeError("json broken")
+
+        with mock.patch.object(um, "_translate_batch", side_effect=fail_batch), \
+                mock.patch.object(um, "_translate_plain", return_value="唯一的一句"):
+            translations = um._translate_group(units, None, "简体中文", "")
+        self.assertEqual(translations, ["唯一的一句"])
+
+    def test_translate_one_attaches_units(self):
+        utterance = {"id": 0, "text": "One. Two.", "start": 0.0, "end": 2.0,
+                     "words": _words("One. Two.", start=0.0, step=0.5)}
+        with mock.patch.object(um, "_translate_units", return_value=["一", "二"]):
+            result = um._translate_one(utterance, "简体中文", "")
+        self.assertEqual([unit["translation"] for unit in result["units"]], ["一", "二"])
+        self.assertEqual(result["translation"], "一二")
+
+
+class TestRows(unittest.TestCase):
+    def test_build_rows_keeps_unit_time_range(self):
+        units = [
+            {"text": "First source sentence.", "translation": "第一句译文，比较长需要切分。",
+             "start": 10.0, "end": 12.0},
+            {"text": "Second source sentence.", "translation": "第二句。",
+             "start": 13.0, "end": 14.5},
+        ]
+        rows = um._build_rows([{"units": units}], types.SimpleNamespace(tr_limit=6.0))
+        self.assertGreater(len(rows), 2)
+        self.assertGreaterEqual(rows[0]["start"], 10.0 - 1e-6)
+        self.assertLessEqual(rows[-1]["end"], 14.5 + 1e-6)
+        for previous, current in zip(rows, rows[1:]):
+            self.assertGreaterEqual(current["start"], previous["end"] - 1e-6)
         self.assertTrue(all(row["end"] > row["start"] for row in rows))
+        self.assertTrue(all(row["Source"] for row in rows))
+
+    def test_legacy_utterance_translation_still_renders(self):
+        utterance = {"id": 0, "text": "abcdef", "start": 0.0, "end": 3.0,
+                     "translation": "旧版译文。"}
+        rows = um._build_rows([utterance], types.SimpleNamespace(tr_limit=60.0))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Translation"], "旧版译文。")
+        self.assertAlmostEqual(rows[0]["start"], 0.0)
+        self.assertAlmostEqual(rows[0]["end"], 3.0)
 
     def test_deterministic_lines_respects_punctuation(self):
         lines = um._deterministic_lines("第一句。第二句。第三句。", 8.0)
         self.assertGreater(len(lines), 1)
         self.assertEqual("".join(lines), "第一句。第二句。第三句。")
-
-    def test_many_target_lines_never_duplicate_full_source(self):
-        source = "あいうえおかきくけこ"
-        words = [{"word": ch, "start": float(i), "end": float(i) + 1}
-                 for i, ch in enumerate(source)]
-        utterances = [{"id": 0, "text": source, "translation": "译" * 30,
-                       "start": 0.0, "end": 10.0, "words": words}]
-        limits = types.SimpleNamespace(tr_limit=1.0)
-        with mock.patch.object(um, "_semantic_split", return_value=["译" * 2] * 15):
-            rows = um._build_rows(utterances, limits)
-        self.assertEqual(len(rows), 15)
-        self.assertTrue(all(row["Source"] != source for row in rows))
-        self.assertTrue(all(len(row["Source"]) <= 2 for row in rows))
 
     def test_short_cue_merges_into_next(self):
         rows = [

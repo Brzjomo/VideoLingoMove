@@ -3,16 +3,18 @@
 > 本目录是给**开发者**看的工程文档（与面向用户的 `README.md`、官网文档 `docs/` 区分开）。
 > 目标：读完本文件 + `00-overview/` 即可理解全局；按需跳转到具体模块文档即可动手改代码。
 
-- 项目：VideoLingo（视频翻译 / 本地化字幕工具），配置版本 `3.0.4`
-- 技术栈：Python 3.10–3.13（推荐 3.11）+ torch 2.8.0 + WhisperX 3.8.6 + Streamlit ≥1.49 + spaCy 3.8 + OpenAI 兼容 LLM API + FFmpeg 4–7（共享库构建）
+- 项目：VideoLingo（视频翻译 / 本地化字幕工具），app 版本 `4.3.19`（`app/__init__.py`），配置 schema `3.0.4`
+- 技术栈：Python 3.10–3.13（推荐 3.11）+ torch 2.8.0 + WhisperX 3.8.6 + PySide6 原生窗口（v4 起不再用 Streamlit）+ spaCy 3.8 + OpenAI 兼容 LLM API + FFmpeg 4–7（共享库构建）
 - 环境：**uv 建的项目内 `.venv`**（不再用 conda；`Install.bat` 一键装，`run_native.bat` 启动）
-- 流水线：**单阶段字幕链路** step1 → step7（配音链路早在重构 Round 1 中整体删除，本次清理已把相关文档一并移除）
+- 流水线：**字幕链路** step1 → step7，原生 app 在其后追加**可选配音**步骤（`core/dubbing/`）
 - 文档基准：源码 `E:\VideoLingo\VideoLingoMove`，`upgrade/env-torch28` 分支；各文档 front-matter 的 `last_verified` 为准
 
-> ⚠️ **配音（Dubbing）功能不存在**：`core/step8_*`~`core/step12_*`、`core/all_tts_functions/`、`delete_retry_dubbing.py` 均已删除，
-> 配置里的 `tts_method` / `dub_volume` / `min_subtitle_duration` / `tolerance` 也已移除。本文档目录里不再保留相关文档，
-> 需要历史实现请查 git 历史（`git log --diff-filter=D -- 'core/all_tts_functions/*'`）。
->
+> ℹ️ **配音功能的状态**：上游的旧配音链路（`core/step8_*`~`core/step12_*`、`core/all_tts_functions/`、
+> `delete_retry_dubbing.py`）已在重构 Round 1 删除；v4.3.0 起用 **Ming-3.0-tts** 重新实现了实验性配音，
+> 作为可选的独立步骤挂在字幕流程之后。设计、音色、混流与音轨落位见
+> [`05-guides/12-dubbing-design.md`](05-guides/12-dubbing-design.md)。
+> 旧配置键 `tts_method` / `dub_volume` / `min_subtitle_duration` / `tolerance` 仍不存在。
+
 > ⚠️ **密钥方案**：`config.example.yaml` 是占位符模板（入库），`config.yaml` 是本地文件（不入库，被 `.gitignore` 忽略）。
 > 历史提交里曾包含真实密钥，**仍需你轮换密钥并清理 git 历史**，见 [`05-guides/04-已知问题与技术债.md`](05-guides/04-已知问题与技术债.md)。
 
@@ -62,7 +64,8 @@ devdocs/
 ├── 04-interfaces/ ← 对外接口与配置
 │ ├── 01-配置文件与参数.md
 │ ├── 02-Streamlit界面组件.md
-│ └── 03-批处理任务系统.md
+│ ├── 03-批处理任务系统.md
+│ └── 04-原生队列与入队规则.md ← 拖入展开、自然排序、队列持久化
 ├── 05-guides/ ← 动手改代码时的操作手册
 │ ├── 02-如何新增一个ASR引擎.md
 │ ├── 03-如何新增一个流水线步骤.md
@@ -70,7 +73,9 @@ devdocs/
 │ ├── 05-常见故障排查.md ← 按报错字符串检索
 │ ├── 07-症状速查.md ← 症状 → 原因 → 确认 → 处置
 │ ├── 09-上游3.2.0差异与移植清单.md ← 上游合并前的差异评估与移植优先级
-│ └── 10-v4原生重构方案.md ← v4 目标形态、价格引擎、安装器与施工顺序
+│ ├── 10-v4原生重构方案.md ← v4 目标形态、价格引擎、安装器与施工顺序
+│ ├── 11-utterance-translation-design.md ← 整段翻译模式（实验）
+│ └── 12-dubbing-design.md ← Ming-3.0-tts 配音、音轨落位与混流
 └── 06-batch-and-tools/ ← 周边工具
  ├── 01-批量音频提取工具.md
  └── 02-安装脚本与依赖.md
@@ -94,8 +99,10 @@ devdocs/
 | 改翻译质量 / 改提示词 | [`03-subsystems/01-LLM调用与提示词.md`](03-subsystems/01-LLM调用与提示词.md) |
 | 接入新的语音识别服务 | [`05-guides/02-如何新增一个ASR引擎.md`](05-guides/02-如何新增一个ASR引擎.md) |
 | 在流程中间插入一个新步骤 | [`05-guides/03-如何新增一个流水线步骤.md`](05-guides/03-如何新增一个流水线步骤.md) |
-| 改 Streamlit 页面/侧边栏 | [`04-interfaces/02-Streamlit界面组件.md`](04-interfaces/02-Streamlit界面组件.md) |
-| 改批处理模式 | [`04-interfaces/03-批处理任务系统.md`](04-interfaces/03-批处理任务系统.md) |
+| 改原生窗口的拖入 / 队列 / 排序 | [`04-interfaces/04-原生队列与入队规则.md`](04-interfaces/04-原生队列与入队规则.md) |
+| 改配音（Ming TTS / 音轨落位 / 混流） | [`05-guides/12-dubbing-design.md`](05-guides/12-dubbing-design.md) |
+| 改历史 Streamlit 页面/侧边栏（v4 已删） | [`04-interfaces/02-Streamlit界面组件.md`](04-interfaces/02-Streamlit界面组件.md) |
+| 改历史批处理模式（v4 已删） | [`04-interfaces/03-批处理任务系统.md`](04-interfaces/03-批处理任务系统.md) |
 | 加一个新的配置项 | [`04-interfaces/01-配置文件与参数.md`](04-interfaces/01-配置文件与参数.md) |
 | 出 bug 了不知道从哪查 | [`05-guides/05-常见故障排查.md`](05-guides/05-常见故障排查.md) |
 | 行为变了 / 想快速定位某一类症状 | [`05-guides/07-症状速查.md`](05-guides/07-症状速查.md) |
@@ -149,9 +156,10 @@ devdocs/
 
 | 文档 | 规模 | 内容 |
 | --- | --- | --- |
-| [`01-配置文件与参数.md`](04-interfaces/01-配置文件与参数.md) | ~30K | `config.example.yaml` 全键表、`config_utils` API 语义、环境变量覆盖 |
-| [`02-Streamlit界面组件.md`](04-interfaces/02-Streamlit界面组件.md) | ~39K | `st_components/` 四个文件、侧边栏控件↔config 键大表、API 预设切换机制 |
-| [`03-批处理任务系统.md`](04-interfaces/03-批处理任务系统.md) | ~42K | 四个 batch 模块逐函数、任务表列约定、状态机、共享代码边界 |
+| [`01-配置文件与参数.md`](04-interfaces/01-配置文件与参数.md) | ~40K | `config.example.yaml` 全键表（含 v4 `dubbing.*`）、`config_utils` API 语义、环境变量覆盖 |
+| [`02-Streamlit界面组件.md`](04-interfaces/02-Streamlit界面组件.md) | ~39K | **历史**：`st_components/`（v4 已删）；侧边栏控件↔config 键大表仍有参考价值 |
+| [`03-批处理任务系统.md`](04-interfaces/03-批处理任务系统.md) | ~42K | **历史**：旧四个 batch 模块；当前批量 = 原生队列，见 04-原生队列 |
+| [`04-原生队列与入队规则.md`](04-interfaces/04-原生队列与入队规则.md) | ~6K | **当前**：拖入展开、自然排序（1/2/10）、去重、`.state/queue.json`、执行与恢复 |
 
 ### 05-guides —— 动手手册
 
@@ -163,7 +171,9 @@ devdocs/
 | [`05-常见故障排查.md`](05-guides/05-常见故障排查.md) | ~21K | 按报错字符串检索的处置手册 + 诊断脚本 |
 | [`07-症状速查.md`](05-guides/07-症状速查.md) | ~7K | 症状 → 原因 → 确认命令 → 处置；含三个缓存位置的区分 |
 | [`09-上游3.2.0差异与移植清单.md`](05-guides/09-上游3.2.0差异与移植清单.md) | ~14K | 上游 3.0.4→3.2.0 的 95 个提交逐项评估、213 处冲突实测、P0/P1/P2 移植清单与依赖兼容结论 |
-| [`10-v4原生重构方案.md`](05-guides/10-v4原生重构方案.md) | ~11K | v4 锁定决策、config v4、价目与报表、模型管理、安装器防破坏、S0–S5 施工顺序 |
+| [`10-v4原生重构方案.md`](05-guides/10-v4原生重构方案.md) | ~14K | v4 锁定决策、config v4、价目与报表、模型管理、安装器防破坏、S0–S5 施工顺序 |
+| [`11-utterance-translation-design.md`](05-guides/11-utterance-translation-design.md) | ~8K | 整段（开口到闭口）翻译模式（实验）：保留整段上下文、逐句锚定词级时间轴（v4.3.16） |
+| [`12-dubbing-design.md`](05-guides/12-dubbing-design.md) | ~15K | Ming-3.0-tts 配音：音色来源、时间适配、`dub.srt`/`dub.wav`、混流与音轨落位（auto / replace） |
 
 ### 06-batch-and-tools —— 周边工具
 
@@ -181,8 +191,9 @@ devdocs/
 | **接手者（第一天）** | [`00-overview/01`](00-overview/01-项目总览与架构.md) → [`00-overview/02`](00-overview/02-数据流与中间产物.md) → [`00-overview/03`](00-overview/03-快速上手与调试.md) → [`06-batch-and-tools/02`](06-batch-and-tools/02-安装脚本与依赖.md)（把环境装起来） |
 | **想提高翻译质量** | [`03-subsystems/01`](03-subsystems/01-LLM调用与提示词.md) → [`02-pipeline/04`](02-pipeline/04-术语总结与翻译.md) → [`02-pipeline/05`](02-pipeline/05-字幕切分与时间轴.md) |
 | **想换 ASR** | [`02-pipeline/02`](02-pipeline/02-语音识别ASR.md) → [`05-guides/02`](05-guides/02-如何新增一个ASR引擎.md) |
-| **想改 UI** | [`01-entrypoints/01`](01-entrypoints/01-Streamlit主应用入口.md) → [`04-interfaces/02`](04-interfaces/02-Streamlit界面组件.md) |
-| **想改批处理** | [`01-entrypoints/02`](01-entrypoints/02-批量模式入口.md) → [`04-interfaces/03`](04-interfaces/03-批处理任务系统.md) |
+| **想改 UI** | [`04-interfaces/04`](04-interfaces/04-原生队列与入队规则.md)（当前原生窗口的入队/队列）；历史 Streamlit 见 [`01-entrypoints/01`](01-entrypoints/01-Streamlit主应用入口.md) → [`04-interfaces/02`](04-interfaces/02-Streamlit界面组件.md) |
+| **想改配音 / 音轨** | [`05-guides/12`](05-guides/12-dubbing-design.md) → [`04-interfaces/01`](04-interfaces/01-配置文件与参数.md) 的 `dubbing.*` |
+| **想改批处理** | 当前批量 = 原生队列，见 [`04-interfaces/04`](04-interfaces/04-原生队列与入队规则.md)；历史 Streamlit 批处理见 [`04-interfaces/03`](04-interfaces/03-批处理任务系统.md) |
 | **要修 bug** | [`05-guides/05`](05-guides/05-常见故障排查.md) → [`05-guides/07`](05-guides/07-症状速查.md) → [`05-guides/04`](05-guides/04-已知问题与技术债.md) |
 
 ---
