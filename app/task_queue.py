@@ -3,6 +3,7 @@
 只存“能重新找到任务”的最小信息（路径、状态、结果目录、耗时、费用、错误），
 外加列表要显示的媒体时长与预计耗时（v4.3.25；估算细节见 app/duration_estimate.py）。
 启动时恢复为历史状态；`running` 视为上次异常退出，恢复成 `pending`（不自动开跑）。
+旧队列里若有 macOS `._*` 元数据条目，读取时直接丢弃（它们不是视频）。
 """
 
 from __future__ import annotations
@@ -95,9 +96,23 @@ def load_queue(path: str | os.PathLike | None = None) -> List[QueueItem]:
         return []
     items = []
     for entry in data.get("items", []) if isinstance(data, dict) else []:
-        if isinstance(entry, dict) and entry.get("path"):
-            items.append(QueueItem.from_dict(entry))
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        if _is_ignored_queue_path(str(entry.get("path", ""))):
+            continue  # 旧版本可能把 macOS 的 ._xxx.mp4 当成视频入队
+        items.append(QueueItem.from_dict(entry))
     return items
+
+
+def _is_ignored_queue_path(path: str) -> bool:
+    """旧队列迁移：丢掉 macOS AppleDouble/__MACOSX 这类非视频条目。"""
+    try:
+        from app.ingest import is_ignored_path
+
+        return is_ignored_path(path)
+    except Exception:  # noqa: BLE001 - 队列读取不应因迁移辅助函数失败
+        name = Path(path).name.casefold()
+        return name.startswith("._") or name in {".ds_store", "thumbs.db", "desktop.ini"}
 
 
 def save_queue(items: List[QueueItem], path: str | os.PathLike | None = None) -> None:

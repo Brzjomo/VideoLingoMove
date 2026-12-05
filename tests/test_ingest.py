@@ -94,6 +94,21 @@ class TestIngest(unittest.TestCase):
         found = ingest.expand_paths([self.root], EXTS)
         self.assertNotIn("rendered.mp4", [p.name for p in found])
 
+    def test_apple_double_metadata_files_are_ignored(self):
+        """macOS 随视频带出的 ._xxx.mp4 不是视频，不能入队。"""
+        (self.root / "._Overview.mp4").write_bytes(b"x")
+        (self.root / "._notes.mkv").write_bytes(b"x")
+        macos = self.root / "__MACOSX"
+        macos.mkdir()
+        (macos / "hidden.mp4").write_bytes(b"x")
+        found = ingest.expand_paths([self.root], EXTS)
+        names = [p.name for p in found]
+        self.assertNotIn("._Overview.mp4", names)
+        self.assertNotIn("._notes.mkv", names)
+        self.assertNotIn("hidden.mp4", names)
+        # 显式拖入单个 ._ 文件也不认
+        self.assertEqual(ingest.expand_paths([self.root / "._Overview.mp4"], EXTS), [])
+
     def test_media_extensions_from_config(self):
         extensions = ingest.media_extensions()
         self.assertIn(".mp4", extensions)

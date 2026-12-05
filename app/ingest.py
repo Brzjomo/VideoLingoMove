@@ -7,6 +7,7 @@
 * 同一目录下多选/拖入的多个文件也按自然顺序排；跨目录时保持传入顺序；
 * 去重：按解析后的绝对路径（大小写不敏感，Windows）；
 * 跳过流程自己生成的文件（`output_sub.mp4` 等），避免把成品当输入；
+* 跳过 macOS 复制带出的 `._*` AppleDouble 元数据与 `__MACOSX/` 目录；
 * 可选（`subtitle.skip_if_source_has_subtitle=true`）：同目录下已有同名 `.srt`
   的视频直接跳过、不入队。
 """
@@ -56,8 +57,26 @@ def _natural_when_same_folder(files: List[Path]) -> List[Path]:
 
 #: 流程产物，永远不算待处理输入
 GENERATED_NAMES = {"output_sub.mp4", "output_dub.mp4"}
+#: macOS 的 AppleDouble 元数据文件：`._foo.mp4` 不是视频，只是资源分支/属性。
+APPLE_DOUBLE_PREFIX = "._"
 #: 递归时跳过的目录（产物/缓存/环境）
-SKIP_DIRS = {"output", "results", ".venv", "_model_cache", "_downloads", "ffmpeg", ".git", "logs"}
+SKIP_DIRS = {"output", "results", ".venv", "_model_cache", "_downloads",
+             "ffmpeg", ".git", "logs", "__macosx"}
+
+
+def is_ignored_name(name: str) -> bool:
+    """macOS 元数据/系统文件不是可处理媒体（`._x.mp4`、`.DS_Store` 等）。"""
+    lowered = str(name).casefold()
+    return lowered.startswith(APPLE_DOUBLE_PREFIX) or lowered in {
+        ".ds_store", "thumbs.db", "desktop.ini"}
+
+
+def is_ignored_path(path: str | Path) -> bool:
+    """路径本身或任一目录段是 macOS 元数据/资源目录时忽略。"""
+    item = Path(path)
+    if is_ignored_name(item.name):
+        return True
+    return any(part.casefold() == "__macosx" for part in item.parts)
 
 
 def media_extensions() -> set:
@@ -76,6 +95,8 @@ def is_media_file(path: Path, extensions: set | None = None) -> bool:
     if not path.is_file():
         return False
     if path.name.lower() in GENERATED_NAMES:
+        return False
+    if is_ignored_path(path):
         return False
     return path.suffix.lower() in extensions
 

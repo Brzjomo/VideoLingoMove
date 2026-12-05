@@ -58,6 +58,16 @@ class TestQueuePersistence(unittest.TestCase):
         self.assertEqual(loaded.estimate, 0.0)
         self.assertFalse(loaded.estimate_ready)
 
+    def test_apple_double_entries_are_dropped_on_restore(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            '{"items": ['
+            '{"path": "L:/c/._Overview.mp4", "status": "pending"},'
+            '{"path": "L:/c/Overview.mp4", "status": "pending"}'
+            ']}', encoding="utf-8")
+        loaded = task_queue.load_queue(self.path)
+        self.assertEqual([Path(item.path).name for item in loaded], ["Overview.mp4"])
+
     def test_running_becomes_pending(self):
         task_queue.save_queue([task_queue.QueueItem(path="x.mp4", status=task_queue.RUNNING)], self.path)
         loaded = task_queue.load_queue(self.path)

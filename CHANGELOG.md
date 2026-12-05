@@ -24,8 +24,14 @@
 - `app/engine.py` 记录每个步骤的真实耗时、媒体时长、原文字数和配音步骤耗时（写入
   `task.json`），并通过 `on_text` 回调把真实字数实时交给界面。
 - `app/task_queue.py` 的 `QueueItem` 增加时长/字数/估算字段，兼容旧 `queue.json`。
+- **忽略 macOS 元数据文件**：拖入从 macOS 拷贝的课程目录时，`._Overview.mp4` 这类
+  AppleDouble 文件以前会被当成视频入队（ffprobe 读不出时长，列表显示 `-`）；
+  现在 `app/ingest.py` 在入队时过滤 `._*`、`__MACOSX/`，`load_queue()` 也会在恢复
+  旧队列时丢掉这类条目。
+- **中文路径解码**：ffprobe/ffmpeg 的 stderr 改为 `encoding="utf-8", errors="replace"`，
+  避免 Windows 默认 GBK 解码含 `–` 的目录名时抛 `UnicodeDecodeError`。
 - 新增 `tests/test_duration_estimate.py`；`test_queue` / `test_engine` / Qt 冒烟
-  （新增 `estimate-columns` 用例）同步扩展。
+  （新增 `estimate-columns` 用例）/ `test_ingest` / `test_media_input` 同步扩展。
 - 全量测试通过；README 与队列接口文档更新。
 
 ---
