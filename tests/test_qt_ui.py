@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tests" / "qt_smoke_cases.py"
-EXPECTED = ("OK window", "OK queue", "OK models", "OK settings", "OK single-instance", "DONE")
+EXPECTED = ("OK window", "OK queue", "OK pause-stop", "OK cost", "OK skip-srt",
+            "OK models", "OK settings", "OK single-instance", "DONE")
 #: 0 正常；其余是 PySide6 退出阶段 abort（有符号/无符号两种表示）
 ALLOWED_CODES = {0, -1073740791, 3221226505}
 

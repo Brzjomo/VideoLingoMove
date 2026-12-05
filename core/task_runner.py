@@ -44,6 +44,7 @@ class TaskRunner:
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _thread: Optional[threading.Thread] = None
     _steps: List[Tuple[str, Callable]] = field(default_factory=list)
+    _started: bool = False
 
     # 类级指针，让 core 里的长循环无需持有 runner 引用即可调用
     # TaskRunner.check_cancel()。只在 start() 起的后台线程内有意义。
@@ -101,27 +102,37 @@ class TaskRunner:
 
         Args:
             steps: [(标签, 无参可调用对象), ...]
+
+        支持"先 pause() 再 start()"：队列整体暂停时，下一条任务可能是暂停
+        状态下才创建的；此时新 runner 必须带着暂停启动，否则它会先跑完第一个
+        检查点之后才停住。
         """
-        if self.state in ("running", "paused"):
-            return  # 已在运行
+        if self._started or self.state == "stopped":
+            return  # 已在运行 / 已被停止，不能再启动
         if not steps:
             raise ValueError("TaskRunner.start() 需要一个非空步骤列表")
 
+        start_paused = self.state == "paused"
         self._steps = list(steps)
         self.total_steps = len(self._steps)
         self.current_step = -1
         self.current_label = ""
         self.error_msg = ""
         self.paused_for_review = False
-        self.state = "running"
-        self._pause_event.set()
         self._stop_event.clear()
+        if start_paused:
+            self._pause_event.clear()
+        else:
+            self._pause_event.set()
+        self.state = "paused" if start_paused else "running"
+        self._started = True
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def pause(self, for_review: bool = False):
-        if self.state == "running":
+        # idle 也允许：调用方可能想在 start() 之前就带着暂停启动
+        if self.state in ("idle", "running"):
             self._pause_event.clear()
             self.paused_for_review = for_review
             self.state = "paused"
@@ -133,8 +144,12 @@ class TaskRunner:
             self.state = "running"
 
     def stop(self):
-        """请求停止：任务会在下一个检查点退出。"""
-        if self.state in ("running", "paused"):
+        """请求停止：任务会在下一个检查点退出。
+
+        idle 也允许：停止请求可能赶在 start() 之前到达（队列正在停止）。
+        此时 start() 会保持 stopped，任务一步都不会跑。
+        """
+        if self.state in ("idle", "running", "paused"):
             self._stop_event.set()
             self._pause_event.set()  # 若正暂停，先解除阻塞让线程能退出
             self.paused_for_review = False
@@ -158,6 +173,10 @@ class TaskRunner:
             self.error_msg = ""
             self.paused_for_review = False
             self._steps = []
+            self._thread = None
+            self._started = False
+            self._stop_event.clear()
+            self._pause_event.set()
 
     # ------ 只读属性 ------
 

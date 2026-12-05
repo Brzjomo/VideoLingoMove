@@ -37,6 +37,12 @@ class TestQueuePersistence(unittest.TestCase):
         loaded = task_queue.load_queue(self.path)
         self.assertEqual(loaded[0].status, task_queue.PENDING)
 
+    def test_paused_becomes_pending(self):
+        """整批暂停时关掉程序，重启后不能停在「已暂停」上，要回到排队中。"""
+        task_queue.save_queue([task_queue.QueueItem(path="x.mp4", status=task_queue.PAUSED)], self.path)
+        loaded = task_queue.load_queue(self.path)
+        self.assertEqual(loaded[0].status, task_queue.PENDING)
+
     def test_missing_file_is_empty(self):
         self.assertEqual(task_queue.load_queue(self.path), [])
 
@@ -52,8 +58,15 @@ class TestQueuePersistence(unittest.TestCase):
         self.assertEqual(task_queue.load_queue(self.path)[0].status, task_queue.PENDING)
 
     def test_status_labels_cover_all(self):
-        for status in (task_queue.PENDING, task_queue.RUNNING, task_queue.DONE, task_queue.FAILED, task_queue.STOPPED):
+        for status in (task_queue.PENDING, task_queue.RUNNING, task_queue.PAUSED,
+                       task_queue.DONE, task_queue.FAILED, task_queue.STOPPED):
             self.assertIn(status, task_queue.STATUS_LABELS)
+
+    def test_paused_label_is_distinct(self):
+        self.assertNotEqual(task_queue.STATUS_LABELS[task_queue.PAUSED],
+                            task_queue.STATUS_LABELS[task_queue.PENDING])
+        self.assertNotEqual(task_queue.STATUS_LABELS[task_queue.PAUSED],
+                            task_queue.STATUS_LABELS[task_queue.RUNNING])
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ import datetime as _dt
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: 三类 token，与 config.yaml 里的键名一致
@@ -357,6 +358,72 @@ def _tokens_text(tokens: Dict[str, int]) -> str:
     return f"{tokens['input_cache_miss']:,} / {tokens['input_cache_hit']:,}"
 
 
+def _as_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def summarize_entries(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """把台账 entries 汇总成与 `Ledger.summary()` 同口径的字典。
+
+    独立成纯函数，是为了能直接回读归档的 `cost_ledger.json`（旧文件可能缺
+    `summary` 段或字段类型不对），也方便测试；缺字段按 0 处理，不抛异常。
+    """
+    totals = {kind: 0 for kind in KINDS}
+    tiers = {tier: 0 for tier in TIERS}
+    groups: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    amount = 0.0
+    calls = 0
+    for entry in entries or ():
+        if not isinstance(entry, dict):
+            continue
+        calls += 1
+        entry_tokens = entry.get("tokens")
+        entry_tokens = entry_tokens if isinstance(entry_tokens, dict) else {}
+        for kind in KINDS:
+            totals[kind] += _as_int(entry_tokens.get(kind))
+        entry_amount = _as_float(entry.get("amount"))
+        amount += entry_amount
+        tier = str(entry.get("tier") or "")
+        if tier in tiers:
+            tiers[tier] += 1
+        stage = str(entry.get("stage") or "").strip() or "(未标注)"
+        if stage not in groups:
+            groups[stage] = {
+                "stage": stage,
+                "calls": 0,
+                "tokens": {kind: 0 for kind in KINDS},
+                "amount": 0.0,
+            }
+            order.append(stage)
+        group = groups[stage]
+        group["calls"] += 1
+        for kind in KINDS:
+            group["tokens"][kind] += _as_int(entry_tokens.get(kind))
+        group["amount"] = round(group["amount"] + entry_amount, 6)
+
+    total_input = totals["input_cache_hit"] + totals["input_cache_miss"]
+    return {
+        "calls": calls,
+        "tokens": totals,
+        "cache_hit_rate": round(totals["input_cache_hit"] / total_input, 6)
+        if total_input else 0.0,
+        "tiers": tiers,
+        "amount": round(amount, 6),
+        "by_stage": [groups[stage] for stage in order],
+    }
+
+
 @dataclass
 class Ledger:
     """一个视频的调用台账：逐次记录，按阶段汇总。"""
@@ -435,17 +502,10 @@ class Ledger:
         return [groups[stage] for stage in order]
 
     def summary(self) -> Dict[str, Any]:
-        totals = self.tokens()
-        return {
-            "video": self.video,
-            "currency": self.pricing.get("currency", "CNY"),
-            "calls": len(self.entries),
-            "tokens": totals,
-            "cache_hit_rate": round(self.cache_hit_rate(), 6),
-            "tiers": self.tier_counts(),
-            "amount": self.amount,
-            "by_stage": self.by_stage(),
-        }
+        data = summarize_entries(self.entries)
+        data["video"] = self.video
+        data["currency"] = self.pricing.get("currency", "CNY")
+        return data
 
     # -- 落盘 --
     def to_json(self, indent: int = 2) -> str:
@@ -618,3 +678,168 @@ def write_report(path: Optional[str] = None, *, video: str = "", duration: str =
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
     return text
+
+
+# ------------------------------------------------------- 归档结果的回读 ----
+# `engine.archive_results()` 会把 output/log/cost_ledger.json、cost_report.txt、
+# cost.txt 和 task.json 复制到 results/<视频名>/details/。下面两个函数只读这些
+# 文件，不依赖运行期单例，供「费用明细」窗口和测试使用。
+
+def load_ledger_data(path: str | Path) -> Optional[Dict[str, Any]]:
+    """读回 `Ledger.to_json()` 落盘的台账；文件缺失或结构不合法返回 None。"""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entries = data.get("entries")
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        return None
+    summary = data.get("summary")
+    if summary is None:
+        summary = {}
+    if not isinstance(summary, dict):
+        return None
+    data["entries"] = entries
+    data["summary"] = summary
+    return data
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}小时{minutes}分{secs}秒"
+    if minutes:
+        return f"{minutes}分{secs}秒"
+    return f"{secs}秒"
+
+
+def read_archived_cost(
+    result_dir: str | Path | None,
+    *,
+    video: str = "",
+    amount: float = 0.0,
+    seconds: float = 0.0,
+) -> Dict[str, Any]:
+    """读取归档结果里的费用信息，返回「费用明细」窗口直接可用的字典。
+
+    优先级：
+      1. `details/cost_ledger.json`（逐次调用台账，最详细）；
+      2. `details/task.json` 里的总费用（旧结果没有台账时）；
+      3. 调用方给的金额（队列行里记录的 `amount`）。
+
+    `notes` 里列出降级原因，窗口底部会原样显示，避免把「没有台账」误当成
+    「没有花钱」。函数不抛异常：窗口永远能打开。
+    """
+    notes: List[str] = []
+    root = Path(result_dir) if result_dir else None
+    details = root / "details" if root is not None else None
+
+    task: Dict[str, Any] = {}
+    task_path = details / "task.json" if details is not None else None
+    if task_path is not None and task_path.is_file():
+        try:
+            loaded = json.loads(task_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                task = loaded
+        except (OSError, ValueError) as error:
+            notes.append(f"task.json 读取失败：{type(error).__name__}")
+
+    ledger_path: Optional[Path] = None
+    candidates: List[Path] = []
+    if details is not None:
+        candidates.extend([details / "cost_ledger.json", details / "log" / "cost_ledger.json"])
+    if root is not None:
+        candidates.append(root / "cost_ledger.json")
+    for candidate in candidates:
+        if candidate.is_file():
+            ledger_path = candidate
+            break
+
+    data = load_ledger_data(ledger_path) if ledger_path is not None else None
+    if ledger_path is not None and data is None:
+        notes.append(f"台账文件无法解析：{ledger_path.name}")
+    entries: List[Dict[str, Any]] = list(data.get("entries", [])) if data else []
+    summary = summarize_entries(entries)
+    saved_summary = data.get("summary", {}) if data else {}
+
+    currency = str(saved_summary.get("currency") or "CNY")
+    video_name = str(
+        task.get("video") or video or saved_summary.get("video") or ""
+    )
+    try:
+        total_seconds = float(task.get("seconds") or seconds or 0.0)
+    except (TypeError, ValueError):
+        total_seconds = 0.0
+
+    task_amount = _as_float(task.get("amount")) if task else 0.0
+    if summary["calls"]:
+        total = float(summary["amount"])
+        source = "ledger"
+    elif data is not None:
+        # 台账能读但里面没有调用：以台账为准（0 元），task.json 的金额只作提示
+        total = 0.0
+        source = "ledger"
+        if task_amount:
+            notes.append(f"台账里没有调用记录；task.json 记录的总费用为 {task_amount:.4f}。")
+        else:
+            notes.append("台账里没有调用记录（本次没有产生费用）。")
+    elif task and "amount" in task:
+        total = task_amount
+        source = "task"
+        notes.append("该结果没有逐次调用台账，只显示 task.json 里的总费用。")
+    elif amount:
+        total = _as_float(amount)
+        source = "queue"
+        notes.append("该结果还没有归档台账，只显示队列里记录的费用。")
+    else:
+        total = 0.0
+        source = "none"
+        if root is None or not root.is_dir():
+            notes.append("该任务还没有归档结果目录，暂时没有费用信息。")
+        else:
+            notes.append("没有找到费用信息（可能没有发生 LLM 调用）。")
+
+    report_text = ""
+    report_path: Optional[Path] = None
+    if details is not None:
+        for name in ("cost_report.txt", "cost.txt"):
+            candidate = details / name
+            if candidate.is_file():
+                try:
+                    report_text = candidate.read_text(encoding="utf-8")
+                    report_path = candidate
+                except OSError as error:
+                    notes.append(f"{name} 读取失败：{type(error).__name__}")
+                break
+    if not report_text and entries:
+        try:
+            report_text = Ledger(video=video_name, entries=entries).report(
+                video=video_name, duration=_format_duration(total_seconds))
+        except Exception:  # noqa: BLE001 - 报表只是附加信息，生成失败不影响窗口
+            report_text = ""
+
+    return {
+        "video": video_name,
+        "result_dir": str(root) if root is not None else "",
+        "source": source,
+        "currency": currency,
+        "amount": round(total, 6),
+        "calls": summary["calls"],
+        "tokens": summary["tokens"],
+        "cache_hit_rate": summary["cache_hit_rate"],
+        "tiers": summary["tiers"],
+        "by_stage": summary["by_stage"],
+        "entries": entries,
+        "seconds": total_seconds,
+        "ledger_path": str(ledger_path) if ledger_path is not None else "",
+        "report_path": str(report_path) if report_path is not None else "",
+        "report_text": report_text,
+        "notes": notes,
+    }

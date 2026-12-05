@@ -15,6 +15,7 @@
 import datetime as dt
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 import sys
 import tempfile
@@ -432,3 +433,149 @@ class TestLedgerRuntime(unittest.TestCase):
         self.assertIsNotNone(pricing.active_ledger())
         pricing.reset()
         self.assertIsNone(pricing.active_ledger(create=False))
+class TestArchivedCost(unittest.TestCase):
+    """回读 results/<名>/details 里归档的费用：台账优先，旧结果退回 task.json。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "results" / "demo"
+        self.details = self.root / "details"
+        self.details.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _ledger(self, entries):
+        ledger = pricing.Ledger(video="demo.mp4")
+        for entry in entries:
+            ledger.entries.append(entry)
+        return ledger
+
+    def test_reads_archived_ledger(self):
+        ledger = self._ledger([
+            pricing.cost(cache_hit=1_000, cache_miss=2_000, output=300,
+                         at=OFF, tier="off_peak", stage="summary"),
+            pricing.cost(cache_hit=500, cache_miss=4_000, output=700,
+                         at=PEAK, tier="peak", stage="translate"),
+        ])
+        (self.details / "cost_ledger.json").write_text(ledger.to_json(), encoding="utf-8")
+        (self.details / "task.json").write_text(
+            json.dumps({"video": "demo.mp4", "amount": 9.9, "seconds": 123.0}),
+            encoding="utf-8")
+
+        report = pricing.read_archived_cost(self.root, video="ignored.mp4", amount=8.8)
+        self.assertEqual(report["source"], "ledger")
+        self.assertEqual(report["video"], "demo.mp4")
+        self.assertEqual(report["calls"], 2)
+        self.assertEqual(report["tiers"], {"peak": 1, "off_peak": 1})
+        self.assertEqual([group["stage"] for group in report["by_stage"]],
+                         ["summary", "translate"])
+        self.assertAlmostEqual(report["amount"], ledger.amount, places=6)
+        self.assertAlmostEqual(report["seconds"], 123.0, places=3)
+        self.assertTrue(report["ledger_path"].endswith("cost_ledger.json"))
+        self.assertEqual(report["notes"], [])
+
+    def test_ledger_under_log_subdir_is_found(self):
+        ledger = self._ledger([
+            pricing.cost(cache_hit=1, cache_miss=2, output=3, at=OFF, tier="off_peak"),
+        ])
+        (self.details / "log").mkdir()
+        (self.details / "log" / "cost_ledger.json").write_text(
+            ledger.to_json(), encoding="utf-8")
+        report = pricing.read_archived_cost(self.root)
+        self.assertEqual(report["source"], "ledger")
+        self.assertEqual(report["calls"], 1)
+
+    def test_falls_back_to_task_json(self):
+        (self.details / "task.json").write_text(
+            json.dumps({"video": "demo.mp4", "amount": 0.0123, "seconds": 60.0}),
+            encoding="utf-8")
+        report = pricing.read_archived_cost(self.root, video="demo.mp4", amount=9.9)
+        self.assertEqual(report["source"], "task")
+        self.assertAlmostEqual(report["amount"], 0.0123, places=6)
+        self.assertEqual(report["calls"], 0)
+        self.assertTrue(any("task.json" in note for note in report["notes"]))
+
+    def test_corrupt_ledger_falls_back_and_explains(self):
+        (self.details / "cost_ledger.json").write_text("{not json", encoding="utf-8")
+        (self.details / "task.json").write_text(
+            json.dumps({"amount": 0.5}), encoding="utf-8")
+        report = pricing.read_archived_cost(self.root)
+        self.assertEqual(report["source"], "task")
+        self.assertAlmostEqual(report["amount"], 0.5, places=6)
+        self.assertTrue(any("无法解析" in note for note in report["notes"]))
+
+    def test_empty_ledger_reports_zero(self):
+        (self.details / "cost_ledger.json").write_text(
+            json.dumps({"summary": {"video": "demo.mp4"}, "entries": []}),
+            encoding="utf-8")
+        (self.details / "task.json").write_text(
+            json.dumps({"amount": 0.5}), encoding="utf-8")
+        report = pricing.read_archived_cost(self.root)
+        self.assertEqual(report["source"], "ledger")
+        self.assertEqual(report["amount"], 0.0)
+        self.assertTrue(any("没有调用记录" in note for note in report["notes"]))
+
+    def test_without_result_dir_uses_queue_amount(self):
+        report = pricing.read_archived_cost(None, video="x.mp4", amount=0.25)
+        self.assertEqual(report["source"], "queue")
+        self.assertAlmostEqual(report["amount"], 0.25, places=6)
+        self.assertTrue(any("归档" in note for note in report["notes"]))
+
+    def test_report_file_is_preferred_verbatim(self):
+        ledger = self._ledger([
+            pricing.cost(cache_hit=1, cache_miss=2, output=3, at=OFF, tier="off_peak"),
+        ])
+        (self.details / "cost_ledger.json").write_text(ledger.to_json(), encoding="utf-8")
+        (self.details / "cost_report.txt").write_text("原始报表内容", encoding="utf-8")
+        report = pricing.read_archived_cost(self.root)
+        self.assertEqual(report["report_text"], "原始报表内容")
+        self.assertTrue(report["report_path"].endswith("cost_report.txt"))
+
+    def test_report_is_rebuilt_when_missing(self):
+        ledger = self._ledger([
+            pricing.cost(cache_hit=1_000_000, cache_miss=1_000_000, output=1_000_000,
+                         at=OFF, tier="off_peak", stage="翻译"),
+        ])
+        (self.details / "cost_ledger.json").write_text(ledger.to_json(), encoding="utf-8")
+        report = pricing.read_archived_cost(self.root, seconds=90.0)
+        self.assertIn("视频：", report["report_text"])
+        self.assertIn("总费用：", report["report_text"])
+        self.assertIn("1分30秒", report["report_text"])
+
+
+class TestLedgerFileParsing(unittest.TestCase):
+    def test_load_ledger_data_rejects_garbage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cost_ledger.json"
+            path.write_text("{oops", encoding="utf-8")
+            self.assertIsNone(pricing.load_ledger_data(path))
+            path.write_text(json.dumps({"entries": "nope"}), encoding="utf-8")
+            self.assertIsNone(pricing.load_ledger_data(path))
+            path.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+            self.assertIsNone(pricing.load_ledger_data(path))
+            self.assertIsNone(pricing.load_ledger_data(Path(tmp) / "missing.json"))
+
+    def test_load_ledger_data_accepts_missing_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cost_ledger.json"
+            path.write_text(json.dumps({"entries": []}), encoding="utf-8")
+            data = pricing.load_ledger_data(path)
+            self.assertIsNotNone(data)
+            self.assertEqual(data["entries"], [])
+            self.assertEqual(data["summary"], {})
+
+    def test_summarize_entries_tolerates_missing_fields(self):
+        summary = pricing.summarize_entries([
+            {},
+            {"tokens": {"output": 10}, "amount": 0.01, "stage": "", "tier": "peak"},
+            "not-a-dict",
+            {"tokens": {"input_cache_hit": 30, "input_cache_miss": 70}},
+        ])
+        self.assertEqual(summary["calls"], 3)
+        self.assertEqual(summary["tokens"]["output"], 10)
+        self.assertEqual(summary["tokens"]["input_cache_hit"], 30)
+        self.assertEqual(summary["tiers"]["peak"], 1)
+        self.assertEqual(summary["by_stage"][0]["stage"], "(未标注)")
+        self.assertAlmostEqual(summary["cache_hit_rate"], 0.3, places=6)
+        self.assertAlmostEqual(summary["amount"], 0.01, places=6)

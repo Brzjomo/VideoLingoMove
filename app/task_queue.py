@@ -17,6 +17,7 @@ QUEUE_PATH = ".state/queue.json"
 
 PENDING = "pending"
 RUNNING = "running"
+PAUSED = "paused"
 DONE = "done"
 FAILED = "failed"
 STOPPED = "stopped"
@@ -24,6 +25,7 @@ STOPPED = "stopped"
 STATUS_LABELS = {
     PENDING: "排队中",
     RUNNING: "运行中",
+    PAUSED: "已暂停",
     DONE: "已完成",
     FAILED: "失败",
     STOPPED: "已停止",
@@ -45,8 +47,8 @@ class QueueItem:
     @classmethod
     def from_dict(cls, data: dict) -> "QueueItem":
         status = str(data.get("status", PENDING))
-        if status == RUNNING:
-            status = PENDING  # 上次退出时没跑完
+        if status in (RUNNING, PAUSED):
+            status = PENDING  # 上次退出时没跑完（暂停也视为未开始，不自动续跑）
         if status not in STATUS_LABELS:
             status = PENDING
         return cls(

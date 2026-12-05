@@ -1,4 +1,4 @@
-"""整段（开口到闭口）翻译模式（实验）。
+"""整段（开口到闭口）翻译模式。
 
 设计见 devdocs/05-guides/11-utterance-translation-design.md。
 
@@ -14,7 +14,7 @@ v4.3.16 起：utterance 只作为“上下文容器”，翻译与时间轴都�
 * 按译文宽度把 2–3 分钟整段摊开 → 段内越走越偏、到段边界才重置；
 * 整段一次翻译被 8192 token 截断后仍被当成成功 → 后半段内容直接丢失。
 
-开关：translation.utterance_mode（默认 false）。关闭时完全不进入本模块。
+开关：translation.utterance_mode（模板默认 true；旧配置缺键时按 false 兼容）。关闭时完全不进入本模块。
 """
 
 from __future__ import annotations

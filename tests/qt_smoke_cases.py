@@ -59,6 +59,51 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def skip_srt_case():
+        """设置打开后：源目录已有同名 .srt 的视频不入队；关掉则照常入队。"""
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                for name in ("a.mp4", "b.mp4", "c.mkv"):
+                    (videos / name).write_bytes(b"x")
+                (videos / "a.srt").write_text("1\n", encoding="utf-8")
+
+                def setting(key, default=None):
+                    if key == "subtitle.skip_if_source_has_subtitle":
+                        return True
+                    return default
+
+                with mock.patch("app.main.load_key_or", side_effect=setting):
+                    window.add_paths([str(videos)])
+                names = [Path(item.path).name for item in window.items]
+                assert names == ["b.mp4", "c.mkv"], names
+                assert window.table.rowCount() == 2, window.table.rowCount()
+
+                # 全都已有字幕：不新增，只提示
+                with mock.patch("app.main.load_key_or", side_effect=setting), \
+                        mock.patch("app.main.QMessageBox.information") as info:
+                    window.add_paths([str(videos / "a.mp4")])
+                assert info.call_count == 1, info.call_count
+                assert window.table.rowCount() == 2, window.table.rowCount()
+
+                # 关掉设置：同一个视频照常入队
+                with mock.patch("app.main.load_key_or",
+                                side_effect=lambda key, default=None: default):
+                    window.add_paths([str(videos / "a.mp4")])
+                assert "a.mp4" in [Path(item.path).name for item in window.items]
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     def models_case():
         from app.models_dialog import ModelsDialog
 
@@ -82,6 +127,10 @@ def main() -> int:
         assert hasattr(dialog, "offline_dir")
         assert dialog.backend.currentData() in ("auto", "qwen", "whisper")
         assert hasattr(dialog, "copy_subtitle") and hasattr(dialog, "copy_which")
+        assert hasattr(dialog, "skip_with_subtitle")
+        dialog.skip_with_subtitle.setChecked(True)
+        assert dialog.skip_with_subtitle.isChecked()
+        dialog.skip_with_subtitle.setChecked(False)
         assert hasattr(dialog, "utterance_mode")
         assert hasattr(dialog, "dubbing")
         dialog.copy_subtitle.setChecked(False)
@@ -183,8 +232,163 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def pump_until(predicate, timeout=5.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        app.processEvents()
+        return predicate()
+
+    def pause_stop_case():
+        """整批暂停/停止：暂停后不再偷偷开下一项；停止后「开始」从中断处续跑。"""
+        import threading
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app import engine
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                for name in ("a.mp4", "b.mp4", "c.mp4"):
+                    (videos / name).write_bytes(b"x")
+                window.add_paths([str(videos)])
+                assert window.table.rowCount() == 3, window.table.rowCount()
+
+                calls = []
+                gates = []
+                lock = threading.Lock()
+
+                def fake_run_task(path, progress=None, log=None, on_runner=None):
+                    with lock:
+                        calls.append(Path(path).name)
+                        gate = threading.Event()
+                        gates.append(gate)
+                    gate.wait(10)
+                    return engine.TaskResult(source=str(path), video=Path(path).name,
+                                             ok=True, seconds=1.0, amount=0.0)
+
+                with mock.patch("app.engine.run_task", side_effect=fake_run_task):
+                    window.start_queue()
+                    assert pump_until(lambda: calls == ["a.mp4"]), calls
+
+                    # 暂停：当前项与后面所有排队项都显示「已暂停」
+                    window.toggle_pause()
+                    assert window.worker.paused
+                    assert window.btn_pause.text() == "继续", window.btn_pause.text()
+                    statuses = [item.status for item in window.items]
+                    assert statuses == [queue_mod.PAUSED] * 3, statuses
+
+                    # 当前项在暂停后才结束：不能再自动开下一项
+                    gates[0].set()
+                    assert pump_until(lambda: window.items[0].status == queue_mod.DONE), \
+                        window.items[0].status
+                    time.sleep(0.2)
+                    app.processEvents()
+                    assert calls == ["a.mp4"], f"暂停期间不应开始其它任务：{calls}"
+
+                    # 继续：从第二项接着跑
+                    window.toggle_pause()
+                    assert not window.worker.paused
+                    assert pump_until(lambda: calls == ["a.mp4", "b.mp4"]), calls
+
+                    # 停止：其余项标成「已停止」，当前项收尾后整批结束
+                    window.stop_queue()
+                    assert window.items[2].status == queue_mod.STOPPED, window.items[2].status
+                    gates[1].set()
+                    assert pump_until(
+                        lambda: window.worker is not None and not window.worker.isRunning()), \
+                        "停止后队列线程应退出"
+                    assert window.items[0].status == queue_mod.DONE
+                    assert window.items[2].status == queue_mod.STOPPED
+
+                    # 再点「开始」：只从中断的第三项继续，不重跑已完成项
+                    window.start_queue()
+                    assert pump_until(lambda: calls == ["a.mp4", "b.mp4", "c.mp4"]), calls
+                    gates[2].set()
+                    assert pump_until(
+                        lambda: window.worker is not None and not window.worker.isRunning()
+                        and [item.status for item in window.items] == [queue_mod.DONE] * 3,
+                    ), [item.status for item in window.items]
+                    assert [item.status for item in window.items] == [queue_mod.DONE] * 3, \
+                        [item.status for item in window.items]
+                window.persist_queue()
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
+    def cost_case():
+        """费用明细窗口：读归档台账、按阶段/逐次展示，主窗口右键入口能打开。"""
+        import datetime as dt
+        import json
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app.cost_dialog import CostDialog
+        from app.main import MainWindow
+        from core import pricing
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                root = Path(tmp) / "results" / "demo"
+                details = root / "details"
+                details.mkdir(parents=True)
+                ledger = pricing.Ledger(video="demo.mp4")
+                ledger.add("summary", cache_hit=1_000, cache_miss=200, output=300,
+                           at=dt.datetime(2026, 3, 4, 3, 0), tier="off_peak")
+                ledger.add("utterance_translate", cache_hit=100, cache_miss=2_000, output=400,
+                           at=dt.datetime(2026, 3, 4, 3, 5), tier="off_peak")
+                (details / "cost_ledger.json").write_text(
+                    ledger.to_json(), encoding="utf-8")
+                (details / "task.json").write_text(json.dumps({
+                    "video": "demo.mp4", "amount": round(ledger.amount, 3),
+                    "seconds": 42.0}), encoding="utf-8")
+                (details / "cost_report.txt").write_text("报表原文", encoding="utf-8")
+
+                dialog = CostDialog(None, root)
+                try:
+                    assert dialog.tabs.count() == 3, dialog.tabs.count()
+                    assert dialog.tabs.widget(0).rowCount() == 2, dialog.tabs.widget(0).rowCount()
+                    assert dialog.tabs.widget(1).rowCount() == 2, dialog.tabs.widget(1).rowCount()
+                    assert dialog.tabs.widget(0).item(0, 0).text() == "术语提取"
+                    assert dialog.tabs.widget(0).item(1, 0).text() == "整段翻译"
+                    text = dialog.as_text()
+                    assert "demo.mp4" in text and "总费用" in text
+                    assert dialog.tabs.widget(2).toPlainText() == "报表原文"
+                finally:
+                    dialog.close()
+
+                # 主窗口右键「费用明细…」：把 exec 打桩，避免阻塞冒烟
+                window = MainWindow()
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                (videos / "demo.mp4").write_bytes(b"x")
+                window.add_paths([str(videos)])
+                window.items[0].result_dir = str(root)
+                window.items[0].amount = ledger.amount
+                window.items[0].seconds = 42.0
+                with mock.patch("app.cost_dialog.CostDialog.exec", return_value=0):
+                    window.show_row_cost(0)
+                assert window._cost_dialog is None
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     ok &= _check("window", window_case)
     ok &= _check("queue", queue_case)
+    ok &= _check("pause-stop", pause_stop_case)
+    ok &= _check("cost", cost_case)
+    ok &= _check("skip-srt", skip_srt_case)
     ok &= _check("models", models_case)
     ok &= _check("settings", settings_case)
     ok &= _check("single-instance", lock_case)

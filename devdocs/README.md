@@ -3,15 +3,15 @@
 > 本目录是给**开发者**看的工程文档（与面向用户的 `README.md`、官网文档 `docs/` 区分开）。
 > 目标：读完本文件 + `00-overview/` 即可理解全局；按需跳转到具体模块文档即可动手改代码。
 
-- 项目：VideoLingo（视频翻译 / 本地化字幕工具），app 版本 `4.3.19`（`app/__init__.py`），配置 schema `3.0.4`
+- 项目：VideoLingo（视频翻译 / 本地化字幕工具），app 版本 `4.3.24`（`app/__init__.py`），配置 schema `3.0.4`
 - 技术栈：Python 3.10–3.13（推荐 3.11）+ torch 2.8.0 + WhisperX 3.8.6 + PySide6 原生窗口（v4 起不再用 Streamlit）+ spaCy 3.8 + OpenAI 兼容 LLM API + FFmpeg 4–7（共享库构建）
 - 环境：**uv 建的项目内 `.venv`**（不再用 conda；`Install.bat` 一键装，`run_native.bat` 启动）
 - 流水线：**字幕链路** step1 → step7，原生 app 在其后追加**可选配音**步骤（`core/dubbing/`）
 - 文档基准：源码 `E:\VideoLingo\VideoLingoMove`，`upgrade/env-torch28` 分支；各文档 front-matter 的 `last_verified` 为准
 
 > ℹ️ **配音功能的状态**：上游的旧配音链路（`core/step8_*`~`core/step12_*`、`core/all_tts_functions/`、
-> `delete_retry_dubbing.py`）已在重构 Round 1 删除；v4.3.0 起用 **Ming-3.0-tts** 重新实现了实验性配音，
-> 作为可选的独立步骤挂在字幕流程之后。设计、音色、混流与音轨落位见
+> `delete_retry_dubbing.py`）已在重构 Round 1 删除；v4.3.0 起用 **Ming-3.0-tts** 重新实现了配音，
+> 作为可选的独立步骤挂在字幕流程之后（v4.3.24 起出厂默认开启，可在设置里关闭）。设计、音色、混流与音轨落位见
 > [`05-guides/12-dubbing-design.md`](05-guides/12-dubbing-design.md)。
 > 旧配置键 `tts_method` / `dub_volume` / `min_subtitle_duration` / `tolerance` 仍不存在。
 
@@ -74,7 +74,7 @@ devdocs/
 │ ├── 07-症状速查.md ← 症状 → 原因 → 确认 → 处置
 │ ├── 09-上游3.2.0差异与移植清单.md ← 上游合并前的差异评估与移植优先级
 │ ├── 10-v4原生重构方案.md ← v4 目标形态、价格引擎、安装器与施工顺序
-│ ├── 11-utterance-translation-design.md ← 整段翻译模式（实验）
+│ ├── 11-utterance-translation-design.md ← 整段翻译模式（默认开）
 │ └── 12-dubbing-design.md ← Ming-3.0-tts 配音、音轨落位与混流
 └── 06-batch-and-tools/ ← 周边工具
  ├── 01-批量音频提取工具.md
@@ -172,7 +172,7 @@ devdocs/
 | [`07-症状速查.md`](05-guides/07-症状速查.md) | ~7K | 症状 → 原因 → 确认命令 → 处置；含三个缓存位置的区分 |
 | [`09-上游3.2.0差异与移植清单.md`](05-guides/09-上游3.2.0差异与移植清单.md) | ~14K | 上游 3.0.4→3.2.0 的 95 个提交逐项评估、213 处冲突实测、P0/P1/P2 移植清单与依赖兼容结论 |
 | [`10-v4原生重构方案.md`](05-guides/10-v4原生重构方案.md) | ~14K | v4 锁定决策、config v4、价目与报表、模型管理、安装器防破坏、S0–S5 施工顺序 |
-| [`11-utterance-translation-design.md`](05-guides/11-utterance-translation-design.md) | ~8K | 整段（开口到闭口）翻译模式（实验）：保留整段上下文、逐句锚定词级时间轴（v4.3.16） |
+| [`11-utterance-translation-design.md`](05-guides/11-utterance-translation-design.md) | ~8K | 整段（开口到闭口）翻译模式（v4.3.24 起默认开）：保留整段上下文、逐句锚定词级时间轴（v4.3.16） |
 | [`12-dubbing-design.md`](05-guides/12-dubbing-design.md) | ~15K | Ming-3.0-tts 配音：音色来源、时间适配、`dub.srt`/`dub.wav`、混流与音轨落位（auto / replace） |
 
 ### 06-batch-and-tools —— 周边工具

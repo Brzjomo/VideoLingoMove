@@ -20,7 +20,6 @@ import io
 import math
 import platform
 import re
-import subprocess
 import time
 import unicodedata
 import wave
@@ -33,6 +32,7 @@ from rich import print as rprint
 from core.config_utils import load_key, load_key_or
 from easy_util import check_cancel
 from core.speech_edges import trim_speech_windows
+from core.subprocess_utils import run_hidden
 
 
 def _setting(key, default=None):
@@ -277,7 +277,7 @@ def load_audio_segment(path, start, end):
     """
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start), "-i", str(path),
            "-t", str(end - start), "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1"]
-    proc = subprocess.run(cmd, capture_output=True)
+    proc = run_hidden(cmd, capture_output=True)
     if proc.returncode:
         stderr = proc.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"FFmpeg could not decode {path} ({start}-{end}s): {stderr or f'exit code {proc.returncode}'}")

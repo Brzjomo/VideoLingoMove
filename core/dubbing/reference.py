@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from core.subprocess_utils import run_hidden
 
 
 REFERENCE_MIN = 5.0
@@ -96,7 +97,7 @@ def extract_reference(media: Path, out_dir: Path, repo: str = "",
         "-i", str(source), "-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le",
         str(output),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = run_hidden(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0 or not output.is_file():
         raise RuntimeError(f"截取音色参考失败：{proc.stderr[-500:]}")
     (out_dir / "reference.txt").write_text(text, encoding="utf-8")

@@ -1,4 +1,4 @@
-"""出厂默认值：识别语言 auto，只开 LLM 断句优化。"""
+"""出厂默认值：自动识别语言、LLM 断句、整段翻译、配音副音轨、纯译文字幕回拷、跳过已有字幕。"""
 
 import os
 import sys
@@ -20,8 +20,12 @@ class TestDefaultConfig(unittest.TestCase):
         self.assertFalse(data["transcription_only"])
         self.assertTrue(data["llm_sentence_split"])
         self.assertFalse(data["subtitle"]["polish_translation"])
-        self.assertFalse(data["subtitle"]["copy_to_source_dir"])
-        self.assertEqual(data["subtitle"]["copy_to_source_which"], "trans_src")
+        # v4.3.24 起的出厂默认（与设置页截图一致）
+        self.assertTrue(data["subtitle"]["copy_to_source_dir"])
+        self.assertEqual(data["subtitle"]["copy_to_source_which"], "trans")
+        self.assertTrue(data["subtitle"].get("skip_if_source_has_subtitle"))
+        self.assertTrue(data["translation"]["utterance_mode"])
+        self.assertTrue(data["dubbing"]["enabled"])
         self.assertEqual(str(data["resolution"]), "0x0")
 
 

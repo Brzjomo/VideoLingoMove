@@ -38,12 +38,12 @@ transcription_only: false
 # 注意：关闭后「翻译」相关的 LLM 调用不受影响，只是不做断句优化。
 llm_sentence_split: true
 
-# 实验：整段（ASR segment）翻译，再按译文切字幕/分时间（默认关）
+# 整段（ASR segment）翻译，再按译文切字幕/分时间（默认开）
 translation:
-  utterance_mode: false
+  utterance_mode: true
 # 配音（Ming-3.0-tts）：生成副音轨，保留原音
 dubbing:
-  enabled: false
+  enabled: true
   provider: ming
   ming_repo: 'M:\Ming-3.0-tts'
   ming_python: 'M:\Ming-3.0-tts\venv_tiny\Scripts\python.exe'
@@ -142,14 +142,18 @@ subtitle:
   # 所以关掉开关重跑 step6 即恢复未润色字幕。侧边栏"✨ 字幕润色（可选，会额外调用 LLM）"面板可切换。
   # 成本：每 20 行一批调用一次 + 每个有改动的批次一次审校调用；关着时零调用。
   polish_translation: false
-  # 输出后把「翻译-原文」双语字幕复制回视频所在目录（视频同名 .srt，播放器可直接加载）
+  # 输出后把选定的字幕复制回视频所在目录（视频同名 .srt，播放器可直接加载）
   # 按译文合并被源文断词切碎的相邻行（翻译模式有效；仅转录不启用）
   merge_translation_fragments: true
   # C 方案：日/韩→中文时只按译文宽度/标点切，原文允许超宽（原文只做时间映射）
   translation_first_split: true
-  copy_to_source_dir: false
-  # 复制哪份：trans_src = 译文在上（推荐）；src_trans = 原文在上
-  copy_to_source_which: 'trans_src'
+  copy_to_source_dir: true
+  # 复制哪份：trans = 纯译文字幕（默认）；trans_src = 译文在上；src_trans = 原文在上
+  copy_to_source_which: 'trans'
+  # 拖入文件/文件夹时，如果视频同目录下已有同名 .srt，就跳过该视频（不加入队列）。
+  # 适合批量处理时跳过已经配好字幕的视频；默认开，可在设置窗口「语言与字幕」里切换。
+  # 只影响新入队；已在队列里的任务不受影响。
+  skip_if_source_has_subtitle: true
   # 润色时是否允许模型**思考**（默认 true）。2026-09-21 实测（deepseek-flash，20 行一批）：
   #   开：约 1,200 prompt + 19,400 completion（其中 18,800 是 reasoning）——润色只做最小改动；
   #   关：约 1,220 + 568（−91% tokens），但模型会明显更激进地压缩、会丢词

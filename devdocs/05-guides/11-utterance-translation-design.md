@@ -7,7 +7,7 @@ last_verified: 2026-12-03
 
 # 整段（开口到闭口）翻译模式设计方案
 
-> 状态：**实验实现**（默认关）。实现见 `core/utterance_mode.py`，开关 `translation.utterance_mode`；待真实长视频验收后再考虑默认。
+> 状态：**已实现（默认开）**。实现见 `core/utterance_mode.py`，开关 `translation.utterance_mode`（v4.3.24 起出厂默认开；旧配置缺键仍按关处理）。
 >
 > 目标：保留“整段上下文翻译”的质量优势，但把**翻译单元与时间锚点下放到 ASR 句子**：
 > 连续若干句作为一批一起翻译（保留上下文），结果一句对一句；时间用句子首尾词的真实时间，
@@ -39,7 +39,7 @@ ASR 词级时间戳
 
 ### 范围
 
-- 新增可选模式 `translation.utterance_mode`，默认 **false**；
+- 新增模式 `translation.utterance_mode`（v4.3.24 起出厂默认 **true**；旧配置缺键按 false 兼容）；
 - 仅对本地 ASR（Qwen / Whisper）的词级时间戳生效；
 - 先支持“翻译模式”（`transcription_only=false`）；仅转录模式不需要翻译，保持原逻辑；
 - 首版优先日/韩→中文，其他语言走同一算法但需样本验收。
@@ -207,7 +207,7 @@ utterance 不再整体送模型，而是先拆成**句子单元**（`core/uttera
 
 ```yaml
 translation:
-  utterance_mode: false   # 默认关；开启后走本文链路
+  utterance_mode: true   # 默认开（v4.3.24 起）；关闭后走逐句链路
 ```
 
 批大小是模块常量（`CALL_MAX_CHARS=1200`、`CALL_MAX_UNITS=12`、`SENTENCE_MAX_CHARS=240`），

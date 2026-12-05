@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import time
 from functools import partial
 from pathlib import Path
@@ -109,6 +110,16 @@ class DropZone(QFrame):
 
 
 class QueueWorker(QThread):
+    """串行跑一批任务；暂停/停止作用于整个队列，而不是当前这一项。
+
+    为什么要在队列层再放一道闸门：`core.task_runner.TaskRunner` 的暂停只对
+    当前任务有效。当前项如果在暂停请求到达前刚好跑完（例如最后一步是压制，
+    或暂停点落在收尾阶段），旧实现会直接开始下一项，用户按一次「暂停」只能
+    停住一项。这里用 `_resume_event` 把线程停在"开始下一项"之前，当前项结束
+    也不会偷偷开下一条；`_keep_runner` 还会让暂停期间新建的 runner 带着暂停
+    启动，避免它先跑出第一个检查点。
+    """
+
     log = Signal(str)
     updated = Signal(int, dict)
     done = Signal()
@@ -117,55 +128,114 @@ class QueueWorker(QThread):
         super().__init__(parent)
         self.items = list(items)
         self.task = task
+        # 重新配音是单条一次性任务，不是整批队列：暂停/停止不要牵连列表里其它项
+        self.is_batch = task is None
         self._runner = None
+        self._current_index = -1
+        self._lock = threading.Lock()
+        self._paused = False
+        self._stop_requested = False
+        self._resume_event = threading.Event()
+        self._resume_event.set()
+
+    # ------------------------------------------------------------ 状态 ----
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def current_index(self) -> int:
+        """正在跑的队列下标；-1 表示还没开始下一项（暂停或收尾）。"""
+        return self._current_index
+
+    # ------------------------------------------------------------ 执行 ----
 
     def run(self):  # noqa: D401 - QThread 入口
         from app import engine, task_queue as queue_mod
 
         task = self.task or engine.run_task
-        for index, path in self.items:
-            self.updated.emit(index, {"status": queue_mod.RUNNING})
+        try:
+            for index, path in self.items:
+                if not self._wait_until_runnable():
+                    break
+                self._current_index = index
+                self.updated.emit(index, {"status": queue_mod.RUNNING})
 
-            def progress(fraction, label, _index=index):
-                self.updated.emit(_index, {"progress": fraction, "label": label})
+                def progress(fraction, label, _index=index):
+                    self.updated.emit(_index, {"progress": fraction, "label": label})
 
-            try:
-                result = task(
-                    path, progress=progress, log=self.log.emit, on_runner=self._keep_runner
-                )
-                status = queue_mod.DONE if result.ok else (
-                    queue_mod.STOPPED if result.error == "已停止" else queue_mod.FAILED)
-                self.updated.emit(index, {
-                    "status": status,
-                    "elapsed": result.seconds,
-                    "amount": result.amount,
-                    "result_dir": result.result_dir,
-                    "error": result.error,
-                    "progress": 1.0 if result.ok else 0.0,
-                })
-            except Exception as error:  # noqa: BLE001 - 单个任务失败不能拖垮队列
-                self.log.emit(f"任务异常：{type(error).__name__}: {error}")
-                self.updated.emit(index, {"status": queue_mod.FAILED, "error": str(error)})
-        self.done.emit()
+                try:
+                    result = task(
+                        path, progress=progress, log=self.log.emit, on_runner=self._keep_runner
+                    )
+                    status = queue_mod.DONE if result.ok else (
+                        queue_mod.STOPPED if result.error == "已停止" else queue_mod.FAILED)
+                    self.updated.emit(index, {
+                        "status": status,
+                        "elapsed": result.seconds,
+                        "amount": result.amount,
+                        "result_dir": result.result_dir,
+                        "error": result.error,
+                        "progress": 1.0 if result.ok else 0.0,
+                    })
+                except Exception as error:  # noqa: BLE001 - 单个任务失败不能拖垮队列
+                    self.log.emit(f"任务异常：{type(error).__name__}: {error}")
+                    self.updated.emit(index, {"status": queue_mod.FAILED, "error": str(error)})
+                finally:
+                    self._current_index = -1
+        finally:
+            self._current_index = -1
+            self.done.emit()
+
+    def _wait_until_runnable(self) -> bool:
+        """整批暂停闸门；返回 False 表示整批已被停止。"""
+        while True:
+            if self._stop_requested:
+                return False
+            if self._resume_event.wait(0.2):
+                return not self._stop_requested
+
+    # ------------------------------------------------------------ 控制 ----
 
     def _keep_runner(self, runner) -> None:
-        self._runner = runner
+        # 与 pause_or_resume()/stop() 用同一把锁串行化：暂停/停止可能赶在
+        # runner 创建之前到达，这里补在新 runner 上，否则它会先跑完第一个
+        # 检查点才响应。
+        with self._lock:
+            self._runner = runner
+            if self._stop_requested:
+                runner.stop()
+            elif self._paused:
+                runner.pause()
 
     def pause_or_resume(self) -> bool:
-        runner = self._runner
-        if runner is None:
-            return False
-        if runner.state == "paused":
-            runner.resume()
-            return False
-        if runner.state == "running":
-            runner.pause()
-            return True
-        return False
+        """切换整批暂停；返回 True 表示现在处于暂停。"""
+        with self._lock:
+            if self._stop_requested:
+                return False
+            self._paused = not self._paused
+            paused = self._paused
+            if paused:
+                self._resume_event.clear()
+            else:
+                self._resume_event.set()
+            runner = self._runner
+            if runner is not None:
+                if paused:
+                    runner.pause()
+                else:
+                    runner.resume()
+        return paused
 
     def stop(self) -> None:
-        if self._runner is not None:
-            self._runner.stop()
+        with self._lock:
+            self._stop_requested = True
+            self._paused = False
+            self._resume_event.set()  # 闸门前等待时也要能退出
+            runner = self._runner
+            if runner is not None:
+                runner.stop()
 
 
 def format_duration(seconds) -> str:
@@ -188,6 +258,7 @@ class MainWindow(QMainWindow):
         self.worker: QueueWorker | None = None
         self._redub_row = -1
         self._redub_previous_status = ""
+        self._cost_dialog = None
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -307,9 +378,29 @@ class MainWindow(QMainWindow):
         from app import task_queue as queue_mod
         from app.ingest import expand_paths
 
-        found = expand_paths(paths)
+        # 「源文件旁已有同名 .srt 就跳过」：只影响新入队，不动已在队列里的任务
+        skip_with_subtitle = bool(
+            load_key_or("subtitle.skip_if_source_has_subtitle", False))
+        skipped: list = []
+        found = expand_paths(
+            paths, skip_with_subtitle=skip_with_subtitle, skipped=skipped)
+        if skipped:
+            self.append_log(
+                f"已跳过 {len(skipped)} 个已有同名字幕的视频"
+                f"（subtitle.skip_if_source_has_subtitle = true）：")
+            for path in skipped[:10]:
+                self.append_log(f"  · {Path(path).name}")
+            if len(skipped) > 10:
+                self.append_log(f"  … 另有 {len(skipped) - 10} 个")
         if not found:
-            QMessageBox.information(self, "没有可处理的文件", "拖入的内容里没有受支持的视频/音频格式。")
+            if skipped:
+                QMessageBox.information(
+                    self, "都已有字幕，已跳过",
+                    f"找到的 {len(skipped)} 个视频旁边都有同名 .srt，按设置已全部跳过。\n"
+                    "如需处理它们，请在「设置」里关闭「已有字幕的视频跳过」。")
+            else:
+                QMessageBox.information(
+                    self, "没有可处理的文件", "拖入的内容里没有受支持的视频/音频格式。")
             return
         existing = {str(Path(item.path)) for item in self.items}
         added = 0
@@ -321,7 +412,10 @@ class MainWindow(QMainWindow):
             added += 1
         self.rebuild_table()
         self.persist_queue()
-        self.statusBar().showMessage(f"已加入 {added} 个任务，共 {len(self.items)} 个")
+        message = f"已加入 {added} 个任务，共 {len(self.items)} 个"
+        if skipped:
+            message += f"；跳过 {len(skipped)} 个已有字幕的视频"
+        self.statusBar().showMessage(message)
 
     # ------------------------------------------------------------ 队列表格 ----
 
@@ -374,6 +468,61 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(0)
         for item in self.items:
             self._append_row(item)
+
+    def _refresh_status_cell(self, row: int) -> None:
+        """按 item.status 重画状态列（保留 tooltip 里的错误/结果目录）。"""
+        from app import task_queue as queue_mod
+
+        if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
+            return
+        cell = self.table.item(row, 1)
+        if cell is None:
+            return
+        item = self.items[row]
+        cell.setText(queue_mod.STATUS_LABELS.get(item.status, item.status))
+        if item.result_dir:
+            cell.setToolTip(f"{item.error}\n{item.result_dir}".strip())
+        else:
+            cell.setToolTip(item.error)
+
+    def _set_item_status(self, row: int, status: str) -> None:
+        if row < 0 or row >= len(self.items):
+            return
+        self.items[row].status = status
+        self._refresh_status_cell(row)
+
+    def _set_queue_paused(self, paused: bool) -> None:
+        """整批暂停/继续：把列表里所有还没结束的项一起改状态。
+
+        暂停时「排队中」的项也显示「已暂停」，恢复时回到「排队中」；正在跑的
+        那一项恢复成「运行中」，不会重新排队。
+        """
+        from app import task_queue as queue_mod
+
+        worker = self.worker
+        current = worker.current_index if worker is not None else -1
+        for row, item in enumerate(self.items):
+            if paused:
+                if item.status in (queue_mod.PENDING, queue_mod.RUNNING):
+                    self._set_item_status(row, queue_mod.PAUSED)
+            elif item.status == queue_mod.PAUSED:
+                self._set_item_status(
+                    row, queue_mod.RUNNING if row == current else queue_mod.PENDING)
+        self.update_queue_summary()
+        self.persist_queue()
+
+    def _normalize_queue_statuses(self) -> None:
+        """队列线程结束后不留「运行中/已暂停」：没有线程跑它们，就该回到排队中。"""
+        from app import task_queue as queue_mod
+
+        changed = False
+        for row, item in enumerate(self.items):
+            if item.status in (queue_mod.PAUSED, queue_mod.RUNNING):
+                item.status = queue_mod.PENDING
+                self._refresh_status_cell(row)
+                changed = True
+        if changed:
+            self.update_queue_summary()
 
     def _selected_row(self) -> int:
         return self.table.currentRow()
@@ -452,10 +601,11 @@ class MainWindow(QMainWindow):
         from app import task_queue as queue_mod
 
         retried = 0
-        for item in self.items:
-            if item.status in (queue_mod.FAILED, queue_mod.STOPPED):
+        for row, item in enumerate(self.items):
+            if item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED):
                 item.status = queue_mod.PENDING
                 item.error = ""
+                self._refresh_status_cell(row)
                 retried += 1
         if retried:
             self.rebuild_table()
@@ -488,6 +638,9 @@ class MainWindow(QMainWindow):
         open_video.triggered.connect(lambda: self.open_row_file(row, "video"))
         open_srt = QAction("打开字幕", self)
         open_srt.triggered.connect(lambda: self.open_row_file(row, "srt"))
+        cost = QAction("费用明细…", self)
+        cost.setToolTip("查看该视频逐阶段、逐次调用的费用（读取 results 里的台账）")
+        cost.triggered.connect(lambda: self.show_row_cost(row))
         redub = QAction("重新配音…", self)
         redub.setEnabled(bool(self.items[row].result_dir)
                          and Path(self.items[row].result_dir).is_dir())
@@ -500,9 +653,33 @@ class MainWindow(QMainWindow):
         up.triggered.connect(lambda: self.move_selected(-1))
         down = QAction("下移", self)
         down.triggered.connect(lambda: self.move_selected(1))
-        for action in (open_dir, open_video, open_srt, redub, remove, retry, up, down):
+        for action in (open_dir, open_video, open_srt, cost):
+            menu.addAction(action)
+        menu.addSeparator()
+        for action in (redub, remove, retry, up, down):
             menu.addAction(action)
         menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def show_row_cost(self, row: int) -> None:
+        """右键「费用明细…」：读取该行结果目录里归档的台账并展示。"""
+        from app.cost_dialog import CostDialog
+
+        if row < 0 or row >= len(self.items):
+            return
+        item = self.items[row]
+        video = Path(item.path).name if item.path else ""
+        dialog = CostDialog(
+            self,
+            Path(item.result_dir) if item.result_dir else None,
+            video=video,
+            amount=float(item.amount or 0.0),
+            seconds=float(item.seconds or 0.0),
+        )
+        self._cost_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._cost_dialog = None
 
     def redub_row(self, row: int) -> None:
         """按结果目录里的既有字幕重新合成配音，不重新转录/翻译。"""
@@ -633,12 +810,20 @@ class MainWindow(QMainWindow):
 
         if self.worker is not None and self.worker.isRunning():
             return
-        runnable = [(index, item.path) for index, item in enumerate(self.items)
-                    if item.status == queue_mod.PENDING]
+        # 「开始」会从被中断的地方继续：排队中 + 上次暂停/停止留下的项都重新排队，
+        # 已完成的不重跑；失败项仍要用户显式「重试失败」。
+        runnable = []
+        for index, item in enumerate(self.items):
+            if item.status in (queue_mod.PENDING, queue_mod.STOPPED, queue_mod.PAUSED):
+                if item.status != queue_mod.PENDING:
+                    item.status = queue_mod.PENDING
+                    item.error = ""
+                runnable.append((index, item.path))
         if not runnable:
             QMessageBox.information(self, "没有待处理任务", "队列里只有已完成/失败任务；可先「重试失败」或拖入新文件。")
             return
         self.log_view.clear()
+        self.rebuild_table()
         self.worker = QueueWorker(runnable, self)
         self.worker.log.connect(self.append_log)
         self.worker.updated.connect(self.on_task_update)
@@ -648,6 +833,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setEnabled(True)
         self.btn_stop.setEnabled(True)
         self.btn_pause.setText("暂停")
+        self.statusBar().showMessage(f"开始处理 {len(runnable)} 个任务")
 
     def on_task_update(self, index: int, data: dict) -> None:
         from app import task_queue as queue_mod
@@ -666,7 +852,7 @@ class MainWindow(QMainWindow):
             bar = self.table.cellWidget(row, 2)
             if isinstance(bar, QProgressBar):
                 bar.setValue(int(float(data["progress"]) * 100))
-        if "label" in data:
+        if "label" in data and item.status != queue_mod.PAUSED:
             self.table.item(row, 1).setText(str(data["label"]))
         if "elapsed" in data:
             item.seconds = float(data["elapsed"])
@@ -683,11 +869,13 @@ class MainWindow(QMainWindow):
         if item.result_dir:
             self.table.item(row, 1).setToolTip(f"{item.error}\n{item.result_dir}".strip())
         if final and index == self._redub_row:
-            # 重新配音失败不应把已完成任务改回失败；保留状态并把错误放进 tooltip
-            if item.status == queue_mod.FAILED and self._redub_previous_status == queue_mod.DONE:
+            # 重新配音失败/中断不应把已完成任务改回失败或已停止，
+            # 否则再点「开始」会把整条流水线重跑一遍。
+            if (item.status in (queue_mod.FAILED, queue_mod.STOPPED)
+                    and self._redub_previous_status == queue_mod.DONE):
                 item.status = queue_mod.DONE
                 self.table.item(row, 1).setText(queue_mod.STATUS_LABELS[queue_mod.DONE])
-                self.table.item(row, 1).setToolTip(f"重新配音失败：{item.error}")
+                self.table.item(row, 1).setToolTip(f"重新配音中断：{item.error or '已停止'}")
             self._redub_row = -1
             self._redub_previous_status = ""
         self.update_queue_summary()
@@ -708,7 +896,8 @@ class MainWindow(QMainWindow):
             total_seconds += float(item.seconds or 0)
             if item.status == queue_mod.DONE:
                 progress_values.append(100.0)
-            elif item.status == queue_mod.RUNNING and index < self.table.rowCount():
+            elif item.status in (queue_mod.RUNNING, queue_mod.PAUSED) \
+                    and index < self.table.rowCount():
                 bar = self.table.cellWidget(index, 2)
                 progress_values.append(float(bar.value()) if isinstance(bar, QProgressBar) else 0.0)
             else:
@@ -722,6 +911,7 @@ class MainWindow(QMainWindow):
     def on_all_done(self) -> None:
         # 注意：这里不要再 clicked.connect(...)——信号在 __init__ 已接好，
         # 每跑完一批再连一次会让按钮点一下执行多次。
+        self._normalize_queue_statuses()
         self.persist_queue()
         self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)
@@ -730,16 +920,39 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("队列处理完毕")
 
     def toggle_pause(self) -> None:
-        if self.worker is None:
+        """暂停/继续整批任务：暂停期间不会再开始下一项。"""
+        worker = self.worker
+        if worker is None or not worker.isRunning():
             return
-        paused = self.worker.pause_or_resume()
+        paused = worker.pause_or_resume()
+        if worker.is_batch:
+            self._set_queue_paused(paused)
         self.btn_pause.setText("继续" if paused else "暂停")
-        self.statusBar().showMessage("已暂停（当前步骤结束后完全停下）" if paused else "已继续")
+        if paused:
+            self.statusBar().showMessage(
+                "已暂停全部任务（当前步骤结束后停下）；点「继续」从中断处接着处理")
+        else:
+            self.statusBar().showMessage("已继续")
 
     def stop_queue(self) -> None:
-        if self.worker is not None:
-            self.worker.stop()
-            self.statusBar().showMessage("已请求停止")
+        """停止整批任务：当前项硬停，其余项标成「已停止」，等「开始」续跑。"""
+        from app import task_queue as queue_mod
+
+        worker = self.worker
+        if worker is None or not worker.isRunning():
+            return
+        worker.stop()
+        if worker.is_batch:
+            for row, item in enumerate(self.items):
+                if item.status in (queue_mod.PENDING, queue_mod.PAUSED):
+                    self._set_item_status(row, queue_mod.STOPPED)
+            self.update_queue_summary()
+            self.persist_queue()
+        # 当前项还在收尾：等 on_all_done 再放开「开始」，避免和旧线程抢 output/
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        self.statusBar().showMessage(
+            "正在停止全部任务…当前任务结束后点「开始」，会从中断的那一项继续")
 
     def open_results(self) -> None:
         from app import engine
@@ -821,6 +1034,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="VideoLingo 原生窗口")
     parser.add_argument("paths", nargs="*", help="启动时预加入的视频/目录")
     args = parser.parse_args(argv)
+
+    # GUI 用 pythonw 启动时没有控制台；给所有子进程（含 whisperx/pydub 内部
+    # 自己调的 ffmpeg）装一个「不弹控制台窗口」的进程级默认值。
+    try:
+        from core.subprocess_utils import install_no_console_default
+
+        install_no_console_default()
+    except Exception:  # noqa: BLE001 - 隐藏窗口失败不应阻止启动
+        pass
 
     app = QApplication(sys.argv[:1])
 

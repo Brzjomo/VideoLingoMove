@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from core.subprocess_utils import popen_hidden
+
 
 class TTSError(RuntimeError):
     pass
@@ -47,7 +49,7 @@ class MingProvider:
         env = os.environ.copy()
         env["TQDM_DISABLE"] = "1"
         env["PYTHONUTF8"] = "1"
-        self.process = subprocess.Popen(
+        self.process = popen_hidden(
             [self.python, str(self.worker_script), "--repo", str(self.repo),
              "--model", self.model, "--device", self.device],
             cwd=str(self.repo),

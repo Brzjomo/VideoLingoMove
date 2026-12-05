@@ -3,8 +3,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import glob
 import json
 import re
-import subprocess
 from core.config_utils import load_key, load_key_or
+from core.subprocess_utils import run_hidden
 
 def sanitize_filename(filename):
     # Remove or replace illegal characters
@@ -32,7 +32,7 @@ def probe_duration(media_file: str) -> float:
     不依赖 librosa：`librosa.get_duration(filename=...)` 在 librosa 1.x 已被
     移除，而 ffmpeg/ffprobe 本来就是本项目的硬依赖。
     """
-    result = subprocess.run(
+    result = run_hidden(
         ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
          '-of', 'default=nw=1:nk=1', media_file],
         capture_output=True, text=True,

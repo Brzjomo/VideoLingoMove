@@ -4,6 +4,7 @@ from typing import Dict, List, Tuple
 from rich import print
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.config_utils import update_key
+from core.subprocess_utils import popen_hidden, run_hidden
 
 AUDIO_DIR = "output/audio"
 RAW_AUDIO_FILE = "output/audio/raw.mp3"  # 向后兼容
@@ -16,7 +17,7 @@ def _ffmpeg_has_encoder(encoder_name: str) -> bool:
     CalledProcessError 让整条流程失败。这里探测一次，缺失时回退到 PCM。
     """
     try:
-        result = subprocess.run(['ffmpeg', '-hide_banner', '-encoders'],
+        result = run_hidden(['ffmpeg', '-hide_banner', '-encoders'],
                                 capture_output=True, text=True, check=False)
     except OSError:
         return False
@@ -43,7 +44,7 @@ def compress_audio(input_file: str, output_file: str):
                 '-c:a', 'pcm_s16le', '-ar', '16000', '-ac', '1',
                 '-f', 'wav', output_file
             ]
-        subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
+        run_hidden(cmd, check=True, stderr=subprocess.PIPE)
         print(f"🗜️ Converted <{input_file}> to <{output_file}> with FFmpeg")
     return output_file
 
@@ -67,7 +68,7 @@ def convert_video_to_audio(video_file: str):
             print("[yellow]⚠️ ffmpeg 缺少 libmp3lame，回退为 WAV(PCM) 编码[/yellow]")
             cmd = common + ['-c:a', 'pcm_s16le', '-ar', '32000', '-ac', '1',
                             '-f', 'wav', RAW_AUDIO_FILE]
-        subprocess.run(cmd, check=True, stderr=subprocess.PIPE)
+        run_hidden(cmd, check=True, stderr=subprocess.PIPE)
         print(f"🎬➡️🎵 Generated MP3 for Whisper: <{RAW_AUDIO_FILE}>\n")
 
 def _detect_silence(audio_file: str, start: float, end: float) -> List[float]:
@@ -77,8 +78,8 @@ def _detect_silence(audio_file: str, start: float, end: float) -> List[float]:
            '-af', 'silencedetect=n=-30dB:d=0.5', 
            '-f', 'null', '-']
     
-    output = subprocess.run(cmd, capture_output=True, text=True, 
-                          encoding='utf-8').stderr
+    output = run_hidden(cmd, capture_output=True, text=True,
+                      encoding='utf-8').stderr
     
     return [float(line.split('silence_end: ')[1].split(' ')[0])
             for line in output.split('\n')
@@ -91,7 +92,7 @@ def get_audio_duration(audio_file: str) -> float:
         raise FileNotFoundError(f"Audio file not found: {audio_file}")
         
     cmd = ['ffmpeg', '-i', audio_file]
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = popen_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stdout, stderr = process.communicate()
     output = stderr.decode('utf-8', errors='ignore')
     

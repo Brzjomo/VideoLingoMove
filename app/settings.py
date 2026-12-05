@@ -128,9 +128,17 @@ class SettingsDialog(QDialog):
         self.copy_which.setEnabled(self.copy_subtitle.isChecked())
         self.copy_subtitle.toggled.connect(self.copy_which.setEnabled)
         lang_form.addRow("复制哪份字幕", self.copy_which)
-        self.utterance_mode = QCheckBox("整段翻译（实验：按 ASR 分段整体翻译，再按译文切字幕）")
+
+        self.skip_with_subtitle = QCheckBox("视频旁已有同名 .srt 时跳过（不加入队列）")
+        self.skip_with_subtitle.setChecked(
+            bool(load_key_or("subtitle.skip_if_source_has_subtitle", False)))
+        self.skip_with_subtitle.setToolTip(
+            "拖入文件/文件夹时，如果同目录下已存在 <视频名>.srt，就不把该视频加入队列；"
+            "适合批量处理时跳过已经配好字幕的视频。对已在队列里的任务不生效。")
+        lang_form.addRow("", self.skip_with_subtitle)
+        self.utterance_mode = QCheckBox("整段翻译（按 ASR 分段整体翻译，再按译文切字幕）")
         self.utterance_mode.setChecked(bool(load_key_or("translation.utterance_mode", False)))
-        self.utterance_mode.setToolTip("关闭时走现有逐句流程；开启后不再先按原文切句")
+        self.utterance_mode.setToolTip("关闭时走逐句流程；开启后不再先按原文切句，按 ASR 分段保留上下文整体翻译")
         lang_form.addRow("", self.utterance_mode)
         dubbing_row = QHBoxLayout()
         self.dubbing = QCheckBox("生成配音（副音轨，保留原音）")
@@ -390,6 +398,7 @@ class SettingsDialog(QDialog):
             "dubbing.enabled": self.dubbing.isChecked(),
             "subtitle.copy_to_source_dir": self.copy_subtitle.isChecked(),
             "subtitle.copy_to_source_which": self.copy_which.currentData() or "trans_src",
+            "subtitle.skip_if_source_has_subtitle": self.skip_with_subtitle.isChecked(),
             "output.results_dir": self.results_dir.text().strip() or "./results",
         }
         if not self._save_prices():

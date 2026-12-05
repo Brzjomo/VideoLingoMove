@@ -99,6 +99,38 @@ class TestIngest(unittest.TestCase):
         self.assertIn(".mp4", extensions)
         self.assertTrue(all(ext.startswith(".") for ext in extensions))
 
+    def test_has_same_name_subtitle(self):
+        self.assertFalse(ingest.has_same_name_subtitle(self.root / "a.mp4"))
+        (self.root / "a.srt").write_text("1\n", encoding="utf-8")
+        self.assertTrue(ingest.has_same_name_subtitle(self.root / "a.mp4"))
+        # 只有同名 stem 才算：语言变体 / 别的视频的字幕都不算
+        (self.root / "sub" / "b.zh.srt").write_text("1\n", encoding="utf-8")
+        self.assertFalse(ingest.has_same_name_subtitle(self.root / "sub" / "b.MKV"))
+        (self.root / "sub" / "b.srt").write_text("1\n", encoding="utf-8")
+        self.assertTrue(ingest.has_same_name_subtitle(self.root / "sub" / "b.MKV"))
+
+    def test_skip_with_subtitle_filters_and_reports(self):
+        (self.root / "a.srt").write_text("1\n", encoding="utf-8")
+        skipped = []
+        found = ingest.expand_paths(
+            [self.root], EXTS, skip_with_subtitle=True, skipped=skipped)
+        self.assertNotIn("a.mp4", [p.name for p in found])
+        self.assertEqual([p.name for p in skipped], ["a.mp4"])
+        # 其余视频照常展开
+        self.assertEqual([p.name for p in found], ["d.mp3", "b.MKV", "c.mov"])
+        # 开关关掉时行为不变
+        found = ingest.expand_paths([self.root], EXTS)
+        self.assertIn("a.mp4", [p.name for p in found])
+
+    def test_skip_with_subtitle_honours_explicit_files(self):
+        (self.root / "a.srt").write_text("1\n", encoding="utf-8")
+        skipped = []
+        found = ingest.expand_paths(
+            [self.root / "a.mp4", self.root / "a.mp4"],
+            EXTS, skip_with_subtitle=True, skipped=skipped)
+        self.assertEqual(found, [])
+        self.assertEqual(len(skipped), 1, "同一个被跳过的文件只报一次")
+
 
 if __name__ == "__main__":
     unittest.main()

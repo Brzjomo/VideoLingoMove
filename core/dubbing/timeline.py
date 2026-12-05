@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,7 @@ import soundfile as sf
 
 from core.config_utils import get_source_language, load_key_or
 from core.subtitle_limits import measure
+from core.subprocess_utils import run_hidden
 
 from .ming import MingProvider, TTSError
 from .reference import extract_reference, resolve_voice
@@ -247,7 +247,7 @@ def default_subtitle(result_dir: Path) -> Optional[Dict[str, Any]]:
 
 
 def _media_duration(path: Path) -> float:
-    proc = subprocess.run(
+    proc = run_hidden(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=nw=1:nk=1", str(path)],
         capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -337,7 +337,7 @@ def _fit_audio(raw: Path, output: Path, ratio: float, gain_db: float = 0.0) -> N
         return
     cmd = ["ffmpeg", "-y", "-i", str(raw), "-filter:a", filters,
            "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", str(output)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = run_hidden(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"配音变速/响度处理失败：{proc.stderr[-300:]}")
 
@@ -349,7 +349,7 @@ def _measure_loudness(path: Path, stream: Optional[str] = None) -> Optional[floa
         cmd += ["-map", stream]
     cmd += ["-af", "ebur128=peak=true", "-f", "null", "-"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
+        proc = run_hidden(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
@@ -377,7 +377,7 @@ def _apply_track_gain(path: Path, gain_db: float) -> None:
     cmd = ["ffmpeg", "-y", "-i", str(path),
            "-filter:a", f"volume={gain_db:.2f}dB,{LIMITER}",
            "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", str(temp)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = run_hidden(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"配音整轨响度处理失败：{proc.stderr[-300:]}")
     os.replace(temp, path)
@@ -481,7 +481,7 @@ def _assemble(scheduled: List[Dict[str, Any]], sample_rate: int, path: Path) -> 
         if sr != sample_rate:
             # resample with ffmpeg to the target rate
             tmp = Path(item["audio"]).with_suffix(".resampled.wav")
-            proc = subprocess.run(
+            proc = run_hidden(
                 ["ffmpeg", "-y", "-i", item["audio"], "-ar", str(sample_rate),
                  "-ac", "1", "-c:a", "pcm_s16le", str(tmp)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -512,7 +512,7 @@ class AudioTrack:
 def _probe_audio_tracks(path: Path) -> List[AudioTrack]:
     """读取原视频的音轨列表，顺序与播放器里的音轨顺序一致。"""
     try:
-        proc = subprocess.run(
+        proc = run_hidden(
             ["ffprobe", "-v", "error", "-select_streams", "a",
              "-show_entries",
              "stream=index,codec_name,channels:stream_tags=language,title"
@@ -662,7 +662,7 @@ def _mux(final_video: Path, dub_wav: Path, output: Path,
     # 先尝试音轨直接 copy（不二次损失）；原音编码与 MP4 不兼容时整体转 AAC
     for copy_audio in (True, False):
         cmd = _mux_command(final_video, dub_wav, output, tracks, plan, copy_audio)
-        proc = subprocess.run(cmd, capture_output=True, text=True,
+        proc = run_hidden(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace")
         if proc.returncode == 0:
             return

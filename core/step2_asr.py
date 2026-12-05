@@ -79,6 +79,7 @@ from core.all_whisper_methods.demucs_vl import demucs_main, RAW_AUDIO_FILE, VOCA
 from core.all_whisper_methods.whisperX_utils import process_transcription, convert_video_to_audio, split_audio, save_results, save_language, compress_audio, compute_normalization_gain, CLEANED_CHUNKS_EXCEL_PATH
 from core.step1_input import find_media_file
 from core.asr_router import resolve_backend, normalize_language, configured_backend
+from core.subprocess_utils import run_hidden
 
 
 #: 本次运行选定的后端（transcribe() 里设置，分段调用时复用，避免每段重复探测）
@@ -134,7 +135,7 @@ def check_hf_mirror() -> str:
             else:
                 cmd = ['ping', '-c', '1', '-W', '3', domain]
             start = time.time()
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = run_hidden(cmd, capture_output=True, text=True)
             response_time = time.time() - start
             if result.returncode == 0:
                 if response_time < best_time:
@@ -266,7 +267,7 @@ def transcribe_audio_with_whisper(audio_file: str, start: float, end: float) -> 
         
         ffmpeg_cmd = f'ffmpeg -y -i "{audio_file}" -ss {start} -t {end-start} -vn -ar 16000 -ac 1 "{temp_audio_path}"'
         rprint(f"[cyan]Executing ffmpeg command: {ffmpeg_cmd}[/cyan]")
-        process = subprocess.run(ffmpeg_cmd, shell=True, capture_output=True, text=True)
+        process = run_hidden(ffmpeg_cmd, shell=True, capture_output=True, text=True)
         
         if process.returncode != 0:
             rprint(f"[red]FFmpeg error: {process.stderr}[/red]")
@@ -400,7 +401,7 @@ def enhance_vocals(target_db=-20.0, asr_engine="whisper"):
             f'-filter:a "volume={gain}dB" '
             f'"{ENHANCED_VOCAL_PATH}"'
         )
-        subprocess.run(ffmpeg_cmd, shell=True, check=True, capture_output=True)
+        run_hidden(ffmpeg_cmd, shell=True, check=True, capture_output=True)
         return ENHANCED_VOCAL_PATH
     except subprocess.CalledProcessError as e:
         print(f"[red]Error enhancing vocals: {e}[/red]")

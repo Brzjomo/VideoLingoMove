@@ -2,6 +2,7 @@ import os, subprocess, time, sys, shutil
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.config_utils import load_key
 from core.step1_input import find_media_file, is_audio_placeholder
+from core.subprocess_utils import popen_hidden, run_hidden
 from rich import print as rprint
 import platform
 
@@ -41,7 +42,7 @@ STAGE_DONE_MARKER = f"{OUTPUT_DIR}/log/subtitle_stage_done.txt"
 
 def check_gpu_available():
     try:
-        result = subprocess.run(['ffmpeg', '-encoders'], capture_output=True, text=True)
+        result = run_hidden(['ffmpeg', '-encoders'], capture_output=True, text=True)
         return 'h264_nvenc' in result.stdout
     except:
         return False
@@ -119,10 +120,14 @@ def merge_subtitles_to_video():
 
     print("🎬 Start merging subtitles to video...")
     start_time = time.time()
-    process = subprocess.Popen(ffmpeg_cmd)
+    # 无控制台窗口时子进程拿不到有效 stderr；显式接管道并由 communicate 排空，
+    # 既避免 ffmpeg 进度写爆管道死锁，也保留失败时的诊断信息。
+    process = popen_hidden(
+        ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace")
 
     try:
-        process.wait()
+        _stdout, stderr = process.communicate()
         if process.returncode == 0:
             print(f"\n✅ Done! Time taken: {time.time() - start_time:.2f} seconds")
             _mark_stage_done()
@@ -130,7 +135,8 @@ def merge_subtitles_to_video():
             # 认真检查 returncode：此前失败只打印一行 ❌ 但流程仍当作成功，
             # 使用者会以为压制好了（见 devdocs 已知问题与技术债 §5.2 G5）。
             raise RuntimeError(
-                f"FFmpeg 压制失败（returncode={process.returncode}）。"
+                f"FFmpeg 压制失败（returncode={process.returncode}）："
+                f"{(stderr or '')[-800:]}"
                 f"请检查 output/src.srt 与 output/trans.srt 是否存在且格式正确。"
             )
     except Exception as e:

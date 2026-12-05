@@ -6,7 +6,9 @@
   跳过 `output/`、`results/`、`_model_cache/` 等产物目录；
 * 同一目录下多选/拖入的多个文件也按自然顺序排；跨目录时保持传入顺序；
 * 去重：按解析后的绝对路径（大小写不敏感，Windows）；
-* 跳过流程自己生成的文件（`output_sub.mp4` 等），避免把成品当输入。
+* 跳过流程自己生成的文件（`output_sub.mp4` 等），避免把成品当输入；
+* 可选（`subtitle.skip_if_source_has_subtitle=true`）：同目录下已有同名 `.srt`
+  的视频直接跳过、不入队。
 """
 
 from __future__ import annotations
@@ -19,6 +21,9 @@ from core.config_utils import load_key_or
 
 #: 路径里的数字块；用于让 "2" 排在 "10" 前面（按字符比较会排反）
 _DIGITS = re.compile(r"(\d+)")
+
+#: 「已有字幕」的判定后缀。Windows 下大小写不敏感，Linux 下补一个大写变体。
+SUBTITLE_SUFFIXES = (".srt", ".SRT")
 
 
 def natural_sort_key(value: object) -> tuple:
@@ -75,26 +80,71 @@ def is_media_file(path: Path, extensions: set | None = None) -> bool:
     return path.suffix.lower() in extensions
 
 
-def expand_paths(paths: Iterable[str | Path], extensions: set | None = None) -> List[Path]:
+def has_same_name_subtitle(path: str | Path,
+                           suffixes: Iterable[str] = SUBTITLE_SUFFIXES) -> bool:
+    """同目录下是否已有与媒体同名的字幕（默认 `<名>.srt`）。
+
+    只认**完全同名**的 stem：`a.mp4` 认 `a.srt`，不认 `a.zh.srt` 或 `a.en.srt`
+    （那些是语言变体，不能说明这条视频已经处理过）。
+    """
+    path = Path(path)
+    stem = path.stem
+    for suffix in suffixes:
+        try:
+            if path.with_name(stem + suffix).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def expand_paths(
+    paths: Iterable[str | Path],
+    extensions: set | None = None,
+    *,
+    skip_with_subtitle: bool = False,
+    skipped: List[Path] | None = None,
+) -> List[Path]:
     """展开文件/目录为去重后的媒体文件列表。
 
     目录内按自然顺序（1、2、3…10）展开；同一目录下多选的多个文件同样按
     自然顺序排，跨目录时保持传入顺序。
+
+    `skip_with_subtitle=True` 时，同目录下已有同名 `.srt` 的媒体被跳过；
+    传入 `skipped` 列表可拿到被跳过的路径（用于在界面上提示数量）。
     """
     extensions = extensions or media_extensions()
     seen: set = set()
+    skipped_seen: set = set()
     result: List[Path] = []
     expanded_directory = False
 
-    def add(path: Path) -> None:
+    def _key(path: Path) -> str:
         try:
-            key = str(path.resolve()).lower()
+            return str(path.resolve()).lower()
         except OSError:
-            key = str(path).lower()
+            return str(path).lower()
+
+    def add(path: Path) -> None:
+        key = _key(path)
         if key in seen:
             return
         seen.add(key)
         result.append(path)
+
+    def skip(path: Path) -> None:
+        key = _key(path)
+        if key in skipped_seen:
+            return
+        skipped_seen.add(key)
+        if skipped is not None:
+            skipped.append(path)
+
+    def accept(path: Path) -> None:
+        if skip_with_subtitle and has_same_name_subtitle(path):
+            skip(path)
+            return
+        add(path)
 
     for raw in paths:
         path = Path(raw)
@@ -107,9 +157,9 @@ def expand_paths(paths: Iterable[str | Path], extensions: set | None = None) -> 
                 if any(part.lower() in SKIP_DIRS for part in item.parts):
                     continue
                 if is_media_file(item, extensions):
-                    add(item)
+                    accept(item)
         elif is_media_file(path, extensions):
-            add(path)
+            accept(path)
     if not expanded_directory:
         result = _natural_when_same_folder(result)
     return result

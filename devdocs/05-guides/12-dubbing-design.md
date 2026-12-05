@@ -7,7 +7,7 @@ last_verified: 2026-12-03
 
 # 配音（Ming-3.0-tts）设计方案
 
-> 状态：**实验实现**（默认关）。目标：在现有字幕流程后增加可选配音，写入成片音轨。
+> 状态：**已实现（默认开）**。目标：在现有字幕流程后增加可选配音，写入成片音轨（v4.3.24 起出厂默认开）。
 > 默认从第 2 轨起找空位插入（原音轨全部保留）；也可配置成替换指定音轨（v4.3.12）。
 
 ## 一、目标与已确认决策
@@ -390,3 +390,24 @@ v4.3.12 追加：
 - 极短/极长 TTS 偶发异常会重试一次，仍异常则任务失败并保留字幕；
 - 自动截取音色仍可能因参考片段不干净而影响音质，优先使用内置/Studio 音色；
 - 独立环境依赖需要安装（当前 `venv_tiny` 已补 inflect/x_transformers/diffusers）。
+
+## 十五、子进程控制台窗口（v4.3.23）
+
+`run_native.bat` 用 `pythonw.exe` 启动 GUI，进程本身**没有控制台**。Windows 上
+每次 `subprocess` 启动 `ffmpeg` / `ffprobe` / 独立 Python worker 时，系统都会给
+子进程新建一个黑色控制台窗口；配音阶段每段音频要跑多次 ffmpeg（裁静音、测
+响度、变速、重采样、混流），于是会接连闪出大量窗口。
+
+统一处理（`core/subprocess_utils.py`）：
+
+- 自己的代码一律用 `run_hidden()` / `popen_hidden()`（Windows 下带
+  `CREATE_NO_WINDOW` + `STARTUPINFO(SW_HIDE)`，其余平台原样透传）；
+- 第三方库（`whisperx.audio.load_audio`、`pydub`）自己调 ffmpeg，改不到它们的
+  代码，由 `app.main()` 入口的 `install_no_console_default()` 给
+  `subprocess.Popen` 装进程级默认值兜底；
+- 显式传了 `creationflags` 的调用保持原样（设置页「体检环境 / 修复」要刻意弹出
+  控制台，故意用 `CREATE_NEW_CONSOLE`）；
+- `step7` 的压制长任务把 stderr 接管道并用 `communicate()` 排空，避免无控制台
+  时写管道死锁，同时把 ffmpeg 错误尾部带进失败信息。
+
+新增 ffmpeg/ffprobe 调用时不要再直接写 `subprocess.run`。
