@@ -35,10 +35,13 @@ def probe_duration(media_file: str, timeout: float | None = None) -> float:
     ``timeout`` 只在后台估算等可降级的场景传：外置盘/网络盘上的 ffprobe 可能
     卡很久，超时应由调用方当成“读不到时长”而不是拖住线程。
     """
+    # Windows 中文环境默认用 GBK 解码；ffprobe 的 stderr 里可能带 UTF-8 文件名
+    # （例如带“–”/重音字符的课程目录），不显式指定会在线程里抛 UnicodeDecodeError。
     result = run_hidden(
         ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
          '-of', 'default=nw=1:nk=1', media_file],
-        capture_output=True, text=True, timeout=timeout,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout,
     )
     try:
         return float((result.stdout or '').strip())

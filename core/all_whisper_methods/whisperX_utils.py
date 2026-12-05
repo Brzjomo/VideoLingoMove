@@ -17,8 +17,10 @@ def _ffmpeg_has_encoder(encoder_name: str) -> bool:
     CalledProcessError 让整条流程失败。这里探测一次，缺失时回退到 PCM。
     """
     try:
-        result = run_hidden(['ffmpeg', '-hide_banner', '-encoders'],
-                                capture_output=True, text=True, check=False)
+        result = run_hidden(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False)
     except OSError:
         return False
     return encoder_name in (result.stdout or '')

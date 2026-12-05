@@ -120,6 +120,19 @@ class MediaInputTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             step1_input.probe_duration(str(self.output / "nope.mp4"))
 
+    def test_probe_duration_decodes_utf8_and_accepts_timeout(self):
+        """中文 Windows 上 ffprobe 的 stderr 可能是 UTF-8，不能按 GBK 硬解。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        with mock.patch.object(step1_input, "run_hidden") as run:
+            run.return_value = SimpleNamespace(stdout="12.5\n", stderr="")
+            self.assertEqual(step1_input.probe_duration("x.mp4", timeout=8), 12.5)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["encoding"], "utf-8")
+        self.assertEqual(kwargs["errors"], "replace")
+        self.assertEqual(kwargs["timeout"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

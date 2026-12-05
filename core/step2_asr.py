@@ -135,7 +135,7 @@ def check_hf_mirror() -> str:
             else:
                 cmd = ['ping', '-c', '1', '-W', '3', domain]
             start = time.time()
-            result = run_hidden(cmd, capture_output=True, text=True)
+            result = run_hidden(cmd, capture_output=True, text=True, errors="replace")
             response_time = time.time() - start
             if result.returncode == 0:
                 if response_time < best_time:
@@ -267,7 +267,9 @@ def transcribe_audio_with_whisper(audio_file: str, start: float, end: float) -> 
         
         ffmpeg_cmd = f'ffmpeg -y -i "{audio_file}" -ss {start} -t {end-start} -vn -ar 16000 -ac 1 "{temp_audio_path}"'
         rprint(f"[cyan]Executing ffmpeg command: {ffmpeg_cmd}[/cyan]")
-        process = run_hidden(ffmpeg_cmd, shell=True, capture_output=True, text=True)
+        process = run_hidden(
+            ffmpeg_cmd, shell=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
         
         if process.returncode != 0:
             rprint(f"[red]FFmpeg error: {process.stderr}[/red]")

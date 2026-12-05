@@ -42,7 +42,9 @@ STAGE_DONE_MARKER = f"{OUTPUT_DIR}/log/subtitle_stage_done.txt"
 
 def check_gpu_available():
     try:
-        result = run_hidden(['ffmpeg', '-encoders'], capture_output=True, text=True)
+        result = run_hidden(
+            ['ffmpeg', '-encoders'], capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
         return 'h264_nvenc' in result.stdout
     except:
         return False
