@@ -260,6 +260,54 @@ class TestCopySubtitleToSource(unittest.TestCase):
                 self.video, self.result, workspace=str(self.root / "output")))
         self.assertFalse(self.video.with_suffix(".srt").exists())
 
+class TestRunTaskEstimateData(unittest.TestCase):
+    """跑任务时记录真实时长/字幕字数，并在原文出现后回调界面。"""
+
+    def test_records_completion_and_reports_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "output"
+            workspace.mkdir()
+            video = root / "clip.mp4"
+            video.write_bytes(b"v")
+            result_dir = root / "results" / "clip"
+            result_dir.mkdir(parents=True)
+            seen = []
+
+            def fake_step():
+                (workspace / "src.srt").write_text("你好\n", encoding="utf-8")
+
+            with mock.patch.object(engine, "build_steps",
+                                   return_value=[("转录（ASR）", fake_step)]), \
+                    mock.patch.object(
+                        engine, "prepare_workspace",
+                        return_value=(video, "video")), \
+                    mock.patch.object(
+                        engine, "archive_results",
+                        return_value=result_dir), \
+                    mock.patch("core.step1_input.probe_duration",
+                               return_value=321.0), \
+                    mock.patch("app.duration_estimate.srt_text_chars",
+                               return_value=123), \
+                    mock.patch("app.duration_estimate.current_profile",
+                               return_value={"dubbing": False}), \
+                    mock.patch("app.duration_estimate.record_completion") as record:
+                result = engine.run_task(
+                    video, workspace=str(workspace), log=lambda message: None,
+                    on_text=lambda duration, chars: seen.append((duration, chars)))
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.duration, 321.0)
+        self.assertEqual(result.chars, 123)
+        self.assertEqual(seen, [(321.0, 123)])
+        self.assertIn("转录（ASR）", result.step_seconds)
+        record.assert_called_once()
+        kwargs = record.call_args.kwargs
+        self.assertEqual(kwargs["seconds"], result.seconds)
+        self.assertEqual(kwargs["duration"], 321.0)
+        self.assertEqual(kwargs["chars"], 123)
+        self.assertEqual(kwargs["result_dir"], str(result_dir))
+
+
 class TestBurnToggle(unittest.TestCase):
     def test_explicit_output_burn_subtitles(self):
         values = {"output.burn_subtitles": False, "resolution": "1920x1080"}

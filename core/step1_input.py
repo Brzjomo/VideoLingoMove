@@ -26,16 +26,19 @@ def is_audio_placeholder(video_file: str) -> bool:
     """
     return os.path.basename(video_file).lower() == AUDIO_PLACEHOLDER_NAME
 
-def probe_duration(media_file: str) -> float:
+def probe_duration(media_file: str, timeout: float | None = None) -> float:
     """用 ffprobe 读取媒体时长（秒）。
 
     不依赖 librosa：`librosa.get_duration(filename=...)` 在 librosa 1.x 已被
     移除，而 ffmpeg/ffprobe 本来就是本项目的硬依赖。
+
+    ``timeout`` 只在后台估算等可降级的场景传：外置盘/网络盘上的 ffprobe 可能
+    卡很久，超时应由调用方当成“读不到时长”而不是拖住线程。
     """
     result = run_hidden(
         ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
          '-of', 'default=nw=1:nk=1', media_file],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=timeout,
     )
     try:
         return float((result.stdout or '').strip())

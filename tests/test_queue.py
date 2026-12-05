@@ -32,6 +32,32 @@ class TestQueuePersistence(unittest.TestCase):
         self.assertEqual(loaded[0].seconds, 12.5)
         self.assertEqual(loaded[1].error, "boom")
 
+    def test_duration_estimate_fields_roundtrip(self):
+        item = task_queue.QueueItem(
+            path="/videos/a.mp4", duration=523.2, chars=7533, chars_source="subtitle",
+            estimate=1450.0, estimate_low=1200.0, estimate_high=1700.0,
+            estimate_note="按 13 条历史", estimate_ready=True)
+        task_queue.save_queue([item], self.path)
+        loaded = task_queue.load_queue(self.path)[0]
+        self.assertEqual(loaded.duration, 523.2)
+        self.assertEqual(loaded.chars, 7533)
+        self.assertEqual(loaded.chars_source, "subtitle")
+        self.assertEqual(loaded.estimate, 1450.0)
+        self.assertEqual(loaded.estimate_low, 1200.0)
+        self.assertEqual(loaded.estimate_high, 1700.0)
+        self.assertEqual(loaded.estimate_note, "按 13 条历史")
+        self.assertTrue(loaded.estimate_ready)
+
+    def test_old_queue_entries_default_estimate_fields(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            '{"items": [{"path": "x.mp4", "status": "done", "seconds": 5}]}',
+            encoding="utf-8")
+        loaded = task_queue.load_queue(self.path)[0]
+        self.assertEqual(loaded.duration, 0.0)
+        self.assertEqual(loaded.estimate, 0.0)
+        self.assertFalse(loaded.estimate_ready)
+
     def test_running_becomes_pending(self):
         task_queue.save_queue([task_queue.QueueItem(path="x.mp4", status=task_queue.RUNNING)], self.path)
         loaded = task_queue.load_queue(self.path)

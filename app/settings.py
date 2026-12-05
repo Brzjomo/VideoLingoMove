@@ -340,8 +340,10 @@ class SettingsDialog(QDialog):
     def _clear_cache(self) -> None:
         from app import cleanup
 
-        answer = QMessageBox.question(self, "清理转录缓存",
-                                      "删除 .cache/asr 下的转录缓存？下次需要重新识别。")
+        answer = QMessageBox.question(
+            self, "清理转录缓存",
+            "删除 .cache/asr 下的转录缓存？下次需要重新识别。\n"
+            "不会影响时长估算历史（.state/estimate_history.json）。")
         if answer == QMessageBox.StandardButton.Yes:
             cleanup.clear_cache()
             self.cache_label.setText(self._cache_text())
@@ -351,7 +353,8 @@ class SettingsDialog(QDialog):
 
         answer = QMessageBox.question(
             self, "清空结果目录",
-            "删除 results 下的所有成片、字幕与台账？此操作不可恢复。")
+            "删除 results 下的所有成片、字幕与台账？此操作不可恢复。\n"
+            "不会影响时长估算历史（.state/estimate_history.json）。")
         if answer == QMessageBox.StandardButton.Yes:
             removed = cleanup.clear_results()
             self.results_label.setText(self._results_text())

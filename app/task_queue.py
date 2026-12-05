@@ -1,6 +1,7 @@
 """任务队列的持久化模型：`.state/queue.json`。
 
-只存“能重新找到任务”的最小信息（路径、状态、结果目录、耗时、费用、错误）。
+只存“能重新找到任务”的最小信息（路径、状态、结果目录、耗时、费用、错误），
+外加列表要显示的媒体时长与预计耗时（v4.3.25；估算细节见 app/duration_estimate.py）。
 启动时恢复为历史状态；`running` 视为上次异常退出，恢复成 `pending`（不自动开跑）。
 """
 
@@ -40,6 +41,16 @@ class QueueItem:
     amount: float = 0.0
     result_dir: str = ""
     error: str = ""
+    # 时长估算（v4.3.25）：duration=源媒体时长，estimate=预计处理耗时。
+    # chars 是估算用的字幕文本量；estimate_ready=False 时界面显示“计算中…”。
+    duration: float = 0.0
+    chars: int = 0
+    chars_source: str = ""
+    estimate: float = 0.0
+    estimate_low: float = 0.0
+    estimate_high: float = 0.0
+    estimate_note: str = ""
+    estimate_ready: bool = False
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -51,6 +62,7 @@ class QueueItem:
             status = PENDING  # 上次退出时没跑完（暂停也视为未开始，不自动续跑）
         if status not in STATUS_LABELS:
             status = PENDING
+        estimate = float(data.get("estimate") or 0)
         return cls(
             path=str(data.get("path", "")),
             status=status,
@@ -58,6 +70,14 @@ class QueueItem:
             amount=float(data.get("amount") or 0),
             result_dir=str(data.get("result_dir", "")),
             error=str(data.get("error", "")),
+            duration=float(data.get("duration") or 0),
+            chars=int(data.get("chars") or 0),
+            chars_source=str(data.get("chars_source", "")),
+            estimate=estimate,
+            estimate_low=float(data.get("estimate_low") or 0),
+            estimate_high=float(data.get("estimate_high") or 0),
+            estimate_note=str(data.get("estimate_note", "")),
+            estimate_ready=bool(data.get("estimate_ready", estimate > 0)),
         )
 
 

@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
+import queue as queue_module
 import sys
 import threading
 import time
@@ -166,9 +168,13 @@ class QueueWorker(QThread):
                     self.updated.emit(_index, {"progress": fraction, "label": label})
 
                 try:
-                    result = task(
-                        path, progress=progress, log=self.log.emit, on_runner=self._keep_runner
-                    )
+                    kwargs = dict(progress=progress, log=self.log.emit,
+                                  on_runner=self._keep_runner)
+                    if self.task is None:
+                        # 只有整条流水线会产出原文 SRT；重新配音任务没有 on_text
+                        kwargs["on_text"] = lambda duration, chars, _index=index: \
+                            self.updated.emit(_index, {"duration": duration, "chars": chars})
+                    result = task(path, **kwargs)
                     status = queue_mod.DONE if result.ok else (
                         queue_mod.STOPPED if result.error == "已停止" else queue_mod.FAILED)
                     self.updated.emit(index, {
@@ -177,6 +183,8 @@ class QueueWorker(QThread):
                         "amount": result.amount,
                         "result_dir": result.result_dir,
                         "error": result.error,
+                        "duration": result.duration,
+                        "chars": result.chars,
                         "progress": 1.0 if result.ok else 0.0,
                     })
                 except Exception as error:  # noqa: BLE001 - 单个任务失败不能拖垮队列
@@ -238,6 +246,122 @@ class QueueWorker(QThread):
                 runner.stop()
 
 
+class DurationWorker(QThread):
+    """后台串行探测视频时长并估算处理耗时。
+
+    为什么单独一个常驻线程：拖入一批视频时每个都要 ffprobe + 读字幕 + 拟合历史，
+    放在 UI 线程会让窗口卡住；放在 QueueWorker 里又会和真正的处理抢队列。这里用
+    一个 ``queue.PriorityQueue`` 串行做，任务互相不阻塞，也不会并发读历史文件。
+
+    结果用 ``estimated(path, info)`` 回主线程；主线程按路径找行，删除/重排都不会
+    把结果贴错行。``bump()`` 让旧代次的在途结果作废（设置变化/新历史数据后重算）。
+    """
+
+    estimated = Signal(str, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 优先级：真实字幕/已知时长的刷新（0）排在普通“按时长估”（1）前面；
+        # 批量拖入很多网络盘视频时，当前正在跑的那条也能尽快用真实字数刷新。
+        self._tasks: "queue_module.PriorityQueue" = queue_module.PriorityQueue()
+        self._sequence = itertools.count()
+        self._pending: set[str] = set()
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._loaded_generation = -1
+        self._stop_requested = False
+        self.start()
+
+    def schedule(self, paths, *, known_duration=None, known_chars=None,
+                 reload_model: bool = False, result_dirs=None) -> None:
+        """排入待估算路径；同一路径的“按时长估算”在途时不重复排。
+
+        ``result_dirs`` 可选 ``{path: result_dir}``：已有归档的条目直接读
+        task.json/字幕，不再探测源视频（外置盘上会快很多）。
+        """
+        tasks = []
+        result_dirs = result_dirs or {}
+        with self._lock:
+            generation = self._generation
+            for path in paths:
+                path = str(path)
+                if known_duration is None and known_chars is None and path in self._pending:
+                    continue
+                self._pending.add(path)
+                priority = 0 if (known_duration is not None
+                                 or known_chars is not None) else 1
+                tasks.append((priority, next(self._sequence),
+                              (generation, path, known_duration, known_chars,
+                               reload_model, result_dirs.get(path))))
+        for task in tasks:
+            self._tasks.put(task)
+
+    def bump(self) -> int:
+        """开启新一代估算：丢弃在途/排队中的旧结果，返回新代次。"""
+        with self._lock:
+            self._generation += 1
+            self._pending.clear()
+            return self._generation
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def _finish(self, path: str) -> None:
+        with self._lock:
+            self._pending.discard(path)
+
+    def run(self):  # noqa: D401 - QThread 入口
+        from app import duration_estimate
+
+        model = None
+        profile = None
+        while not self._stop_requested:
+            try:
+                _priority, _sequence, task = self._tasks.get(timeout=0.2)
+            except queue_module.Empty:
+                continue
+            if task is None:
+                break
+            (generation, path, known_duration, known_chars,
+             _reload_model, result_dir) = task
+            with self._lock:
+                stale = generation < self._generation
+            if stale:
+                self._finish(path)
+                continue
+            try:
+                # 每个代次只重载一次模型：_reestimate_pending() 会给一批任务都带
+                # reload_model=True，逐条重扫历史/重拟合会白费很多 IO；同时保证
+                # 设置变化后新入队的任务（即使 reload_model=False）也会用新设置。
+                if model is None or self._loaded_generation != generation:
+                    duration_estimate.ensure_history()
+                    model = duration_estimate.load_model(force=True)
+                    # 同一批任务共用一次设置快照，避免每条都重新解析 config.yaml
+                    profile = duration_estimate.current_profile()
+                    self._loaded_generation = generation
+                info = duration_estimate.estimate_path(
+                    path, model=model, profile=profile,
+                    known_duration=known_duration, known_chars=known_chars,
+                    result_dir=result_dir)
+            except Exception as error:  # noqa: BLE001 - 单个估算失败不能拖垮线程
+                info = {"path": str(path),
+                        "error": f"{type(error).__name__}: {error}"}
+            with self._lock:
+                stale = generation < self._generation
+            self._finish(path)
+            if stale:
+                continue
+            info["generation"] = generation
+            self.estimated.emit(str(path), info)
+
+    def stop(self) -> None:
+        self._stop_requested = True
+        self._tasks.put((0, -1, None))
+        self.wait(10000)
+
+
 def format_duration(seconds) -> str:
     """秒数 → HH:MM:SS（小时不封顶）。"""
     try:
@@ -253,12 +377,24 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"VideoLingo {__version__}")
-        self.resize(1040, 760)
+        self.resize(1240, 800)
         self.items: list = []  # list[queue.QueueItem]
         self.worker: QueueWorker | None = None
         self._redub_row = -1
         self._redub_previous_status = ""
         self._cost_dialog = None
+        self.duration_worker = DurationWorker(self)
+        self.duration_worker.estimated.connect(self.on_estimate_ready)
+        # 队列总计里「预计完成时间」是墙钟时间：每秒刷新一次，处理中的那一项
+        # 用实时 elapsed（扣掉暂停）更新剩余，完成时间才不会每秒往后漂。
+        self._run_path = ""
+        self._run_started_at = 0.0
+        self._run_paused_total = 0.0
+        self._run_paused_since = 0.0
+        self.summary_timer = QTimer(self)
+        self.summary_timer.setInterval(1000)
+        self.summary_timer.timeout.connect(self.update_queue_summary)
+        self.summary_timer.start()
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -292,11 +428,22 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.source_language)
         layout.addLayout(buttons)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["文件", "状态", "进度", "耗时", "费用"])
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(
+            ["文件", "视频时长", "状态", "进度", "耗时", "速度(时长/耗时)", "预计耗时", "费用"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in (1, 2, 3, 4):
-            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        for column in range(1, 8):
+            self.table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents)
+        header_tips = {
+            1: "源视频/音频的总时长（ffprobe）",
+            5: "视频时长 ÷ 处理耗时；1.00× = 实时，数值越大处理越快",
+            6: "按字幕文本长度 + 历史处理数据 + 当前设置估算；新增视频后后台自动计算",
+        }
+        for column, tip in header_tips.items():
+            header_item = self.table.horizontalHeaderItem(column)
+            if header_item is not None:
+                header_item.setToolTip(tip)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         # 整行选中：Ctrl/Shift 可多选，「删除选中」一次删掉所有选中行
@@ -404,14 +551,19 @@ class MainWindow(QMainWindow):
             return
         existing = {str(Path(item.path)) for item in self.items}
         added = 0
+        added_paths = []
         for path in found:
             if str(path) in existing:
                 continue
             self.items.append(queue_mod.QueueItem(path=str(path)))
             existing.add(str(path))
             added += 1
+            added_paths.append(str(path))
         self.rebuild_table()
         self.persist_queue()
+        if added_paths:
+            # 新增视频：后台探测时长并按历史数据算一次预计耗时
+            self.duration_worker.schedule(added_paths)
         message = f"已加入 {added} 个任务，共 {len(self.items)} 个"
         if skipped:
             message += f"；跳过 {len(skipped)} 个已有字幕的视频"
@@ -430,6 +582,8 @@ class MainWindow(QMainWindow):
             self.items = restored
             self.rebuild_table()
             self.append_log(f"已恢复上次队列：{len(restored)} 个任务（不会自动开始）")
+            # 旧队列没有时长/估算字段：补算缺失项（已有结果的直接读 task.json）
+            self._schedule_estimates(self.items, only_missing=True)
 
     def persist_queue(self) -> None:
         from app import task_queue as queue_mod
@@ -438,6 +592,45 @@ class MainWindow(QMainWindow):
             queue_mod.save_queue(self.items)
         except Exception as error:  # noqa: BLE001 - 持久化失败不能影响处理
             self.append_log(f"⚠️ 队列保存失败：{type(error).__name__}: {error}")
+
+    def _duration_text(self, item) -> str:
+        if item.duration > 0:
+            return format_duration(item.duration)
+        from app import task_queue as queue_mod
+
+        if (not item.estimate_ready
+                and item.status in (queue_mod.PENDING, queue_mod.RUNNING, queue_mod.PAUSED)):
+            return "…"
+        return "-"
+
+    def _speed_text(self, item) -> str:
+        if item.duration > 0 and item.seconds > 0:
+            return f"{item.duration / item.seconds:.2f}×"
+        return "-"
+
+    def _estimate_text(self, item) -> str:
+        if item.estimate > 0:
+            return f"≈{format_duration(item.estimate)}"
+        from app import task_queue as queue_mod
+
+        if (not item.estimate_ready
+                and item.status in (queue_mod.PENDING, queue_mod.RUNNING, queue_mod.PAUSED)):
+            return "计算中…"
+        return "-"
+
+    def _speed_tooltip(self, item) -> str:
+        if item.duration > 0 and item.seconds > 0:
+            return (f"视频 {format_duration(item.duration)} ÷ 处理 {format_duration(item.seconds)}"
+                    f" = {item.duration / item.seconds:.2f}×\n"
+                    "1.00× = 实时；越大处理越快")
+        return "处理完成后显示（视频时长 ÷ 处理耗时）"
+
+    def _estimate_tooltip(self, item) -> str:
+        lines = [item.estimate_note] if item.estimate_note else []
+        if item.seconds and item.duration:
+            lines.append(f"实际：{format_duration(item.seconds)}"
+                         f"（视频 {format_duration(item.duration)}）")
+        return "\n".join(lines) or "正在计算预计处理时长…"
 
     def _append_row(self, item) -> None:
         from app import task_queue as queue_mod
@@ -448,26 +641,69 @@ class MainWindow(QMainWindow):
         name_item = QTableWidgetItem(name)
         name_item.setToolTip(item.path)
         self.table.setItem(row, 0, name_item)
+        duration_item = QTableWidgetItem(self._duration_text(item))
+        duration_item.setToolTip(item.path)
+        self.table.setItem(row, 1, duration_item)
         status_item = QTableWidgetItem(queue_mod.STATUS_LABELS.get(item.status, item.status))
         if item.error:
             status_item.setToolTip(item.error)
-        self.table.setItem(row, 1, status_item)
+        self.table.setItem(row, 2, status_item)
         bar = QProgressBar()
         bar.setRange(0, 100)
         bar.setValue(100 if item.status == queue_mod.DONE else 0)
-        self.table.setCellWidget(row, 2, bar)
-        self.table.setItem(row, 3, QTableWidgetItem(
-            format_duration(item.seconds) if item.seconds else "-"))
+        self.table.setCellWidget(row, 3, bar)
         self.table.setItem(row, 4, QTableWidgetItem(
+            format_duration(item.seconds) if item.seconds else "-"))
+        speed_item = QTableWidgetItem(self._speed_text(item))
+        speed_item.setToolTip(self._speed_tooltip(item))
+        self.table.setItem(row, 5, speed_item)
+        estimate_item = QTableWidgetItem(self._estimate_text(item))
+        estimate_item.setToolTip(self._estimate_tooltip(item))
+        self.table.setItem(row, 6, estimate_item)
+        self.table.setItem(row, 7, QTableWidgetItem(
             f"{item.amount:.3f} 元" if item.amount else "-"))
         if item.result_dir:
             status_item.setToolTip(f"{item.error}\n{item.result_dir}".strip())
         self.update_queue_summary()
 
+    def _update_duration_cell(self, row: int) -> None:
+        if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
+            return
+        item = self.items[row]
+        cell = self.table.item(row, 1)
+        if cell is not None:
+            cell.setText(self._duration_text(item))
+            cell.setToolTip(item.path)
+
+    def _update_speed_cell(self, row: int) -> None:
+        if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
+            return
+        item = self.items[row]
+        cell = self.table.item(row, 5)
+        if cell is not None:
+            cell.setText(self._speed_text(item))
+            cell.setToolTip(self._speed_tooltip(item))
+
+    def _update_estimate_cell(self, row: int) -> None:
+        if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
+            return
+        item = self.items[row]
+        cell = self.table.item(row, 6)
+        if cell is not None:
+            cell.setText(self._estimate_text(item))
+            cell.setToolTip(self._estimate_tooltip(item))
+
+    def _row_for_path(self, path: str) -> int:
+        for index, item in enumerate(self.items):
+            if item.path == path:
+                return index
+        return -1
+
     def rebuild_table(self) -> None:
         self.table.setRowCount(0)
         for item in self.items:
             self._append_row(item)
+        self.update_queue_summary()
 
     def _refresh_status_cell(self, row: int) -> None:
         """按 item.status 重画状态列（保留 tooltip 里的错误/结果目录）。"""
@@ -475,7 +711,7 @@ class MainWindow(QMainWindow):
 
         if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
             return
-        cell = self.table.item(row, 1)
+        cell = self.table.item(row, 2)
         if cell is None:
             return
         item = self.items[row]
@@ -733,6 +969,7 @@ class MainWindow(QMainWindow):
             subtitle_path=str(dialog.subtitle_path),
             result_dir=str(result_dir),
         )
+        self._end_run()
         self.worker = QueueWorker([(row, str(dialog.video_path))], self, task=task)
         self.worker.log.connect(self.append_log)
         self.worker.updated.connect(self.on_task_update)
@@ -822,6 +1059,7 @@ class MainWindow(QMainWindow):
         if not runnable:
             QMessageBox.information(self, "没有待处理任务", "队列里只有已完成/失败任务；可先「重试失败」或拖入新文件。")
             return
+        self._end_run()
         self.log_view.clear()
         self.rebuild_table()
         self.worker = QueueWorker(runnable, self)
@@ -846,71 +1084,302 @@ class MainWindow(QMainWindow):
         status = data.get("status")
         if isinstance(status, str) and status in queue_mod.STATUS_LABELS:
             item.status = status
-            self.table.item(row, 1).setText(queue_mod.STATUS_LABELS[status])
+            self.table.item(row, 2).setText(queue_mod.STATUS_LABELS[status])
             final = status in (queue_mod.DONE, queue_mod.FAILED, queue_mod.STOPPED)
+            if status == queue_mod.RUNNING and index != self._redub_row:
+                self._begin_run(item)
+            if final and item.path == self._run_path:
+                self._end_run()
         if "progress" in data:
-            bar = self.table.cellWidget(row, 2)
+            bar = self.table.cellWidget(row, 3)
             if isinstance(bar, QProgressBar):
                 bar.setValue(int(float(data["progress"]) * 100))
         if "label" in data and item.status != queue_mod.PAUSED:
-            self.table.item(row, 1).setText(str(data["label"]))
-        if "elapsed" in data:
+            self.table.item(row, 2).setText(str(data["label"]))
+        if "elapsed" in data and index != self._redub_row:
+            # 重新配音只重跑配音，不能把整条流水线的历史耗时覆盖成几分钟
             item.seconds = float(data["elapsed"])
-            self.table.item(row, 3).setText(format_duration(item.seconds))
+            self.table.item(row, 4).setText(format_duration(item.seconds))
+            self._update_speed_cell(row)
+        if "duration" in data:
+            duration = float(data["duration"] or 0)
+            if duration > 0:
+                item.duration = duration
+                self._update_duration_cell(row)
+                self._update_speed_cell(row)
+        if "chars" in data:
+            chars = int(data["chars"] or 0)
+            if chars > 0:
+                item.chars = chars
+                item.chars_source = "subtitle"
+                # 真实字幕出来了：用实际文本量重新估一次（不等待任务结束）
+                if item.duration > 0:
+                    self.duration_worker.schedule(
+                        [item.path], known_duration=item.duration, known_chars=item.chars,
+                        reload_model=False,
+                        result_dirs={item.path: item.result_dir}
+                        if item.result_dir else None)
         if "amount" in data and index != self._redub_row:
             item.amount = float(data["amount"])
-            self.table.item(row, 4).setText(f"{item.amount:.3f} 元")
+            self.table.item(row, 7).setText(f"{item.amount:.3f} 元")
         if "result_dir" in data:
             item.result_dir = str(data["result_dir"] or "")
         if "error" in data:
             item.error = str(data["error"] or "")
         if item.error:
-            self.table.item(row, 1).setToolTip(item.error)
+            self.table.item(row, 2).setToolTip(item.error)
         if item.result_dir:
-            self.table.item(row, 1).setToolTip(f"{item.error}\n{item.result_dir}".strip())
+            self.table.item(row, 2).setToolTip(f"{item.error}\n{item.result_dir}".strip())
         if final and index == self._redub_row:
             # 重新配音失败/中断不应把已完成任务改回失败或已停止，
             # 否则再点「开始」会把整条流水线重跑一遍。
             if (item.status in (queue_mod.FAILED, queue_mod.STOPPED)
                     and self._redub_previous_status == queue_mod.DONE):
                 item.status = queue_mod.DONE
-                self.table.item(row, 1).setText(queue_mod.STATUS_LABELS[queue_mod.DONE])
-                self.table.item(row, 1).setToolTip(f"重新配音中断：{item.error or '已停止'}")
+                self.table.item(row, 2).setText(queue_mod.STATUS_LABELS[queue_mod.DONE])
+                self.table.item(row, 2).setToolTip(f"重新配音中断：{item.error or '已停止'}")
             self._redub_row = -1
             self._redub_previous_status = ""
         self.update_queue_summary()
         if final:
             self.persist_queue()
+            if item.status == queue_mod.DONE:
+                self._on_item_final(row)
+
+    def on_estimate_ready(self, path: str, info) -> None:
+        """后台估算结果：按路径找行（删除/重排后也不会贴错）。"""
+        if not isinstance(info, dict):
+            return
+        generation = int(info.get("generation", -1) or 0)
+        if generation < self.duration_worker.generation:
+            return  # 设置/历史已经变化，旧代次结果丢弃
+        row = self._row_for_path(str(path))
+        if row < 0:
+            return
+        item = self.items[row]
+        if info.get("error"):
+            if not item.estimate_ready:
+                item.estimate_ready = True
+                item.estimate_note = f"估算失败：{info['error']}"
+                self._update_estimate_cell(row)
+                self.persist_queue()
+                self.update_queue_summary()
+            return
+        duration = float(info.get("duration") or 0)
+        if duration > 0:
+            item.duration = duration
+            self._update_duration_cell(row)
+        chars = int(info.get("chars") or 0)
+        chars_source = str(info.get("chars_source") or "")
+        # 结果到达顺序不固定：真实字幕 > 归档原文 > 按时长估算。低优先级的结果
+        # 只能补时长，不能把已经更准的字数/估算覆盖掉。
+        priority = {"known": 3, "subtitle": 3, "archive": 2, "duration": 1, "none": 0}
+        if priority.get(chars_source, 0) < priority.get(item.chars_source, 0):
+            self._update_speed_cell(row)
+            self._update_estimate_cell(row)
+            self.persist_queue()
+            self.update_queue_summary()
+            return
+        if chars > 0:
+            item.chars = chars
+            item.chars_source = chars_source
+        estimate = float(info.get("estimate") or 0)
+        if estimate > 0:
+            item.estimate = estimate
+            item.estimate_low = float(info.get("low") or 0)
+            item.estimate_high = float(info.get("high") or 0)
+            item.estimate_note = str(info.get("note") or "")
+            item.estimate_ready = True
+        elif not item.estimate_ready:
+            item.estimate_ready = True
+            item.estimate_note = str(info.get("note") or "无法估算该视频")
+        self._update_speed_cell(row)
+        self._update_estimate_cell(row)
+        self.persist_queue()
+        self.update_queue_summary()
+
+    def _schedule_estimates(self, items, *, only_missing: bool = True) -> None:
+        paths = []
+        result_dirs = {}
+        for item in items:
+            if only_missing and item.duration > 0 and item.estimate_ready:
+                continue
+            paths.append(item.path)
+            if item.result_dir:
+                result_dirs[item.path] = item.result_dir
+        if paths:
+            self.duration_worker.schedule(paths, result_dirs=result_dirs)
+
+    def _reestimate_pending(self) -> None:
+        """设置或历史变化后，后台重算所有未完成项的预计耗时。"""
+        from app import task_queue as queue_mod
+
+        self.duration_worker.bump()
+        pending = [item for item in self.items if item.status != queue_mod.DONE]
+        if pending:
+            result_dirs = {item.path: item.result_dir
+                           for item in pending if item.result_dir}
+            self.duration_worker.schedule([item.path for item in pending],
+                                          reload_model=True,
+                                          result_dirs=result_dirs)
+
+    def _on_item_final(self, row: int) -> None:
+        """一项任务刚完成：历史已更新，重算排队中的项，并刷新本项的真实字数。"""
+        from app import task_queue as queue_mod
+
+        if row < 0 or row >= len(self.items):
+            return
+        self.duration_worker.bump()
+        item = self.items[row]
+        pending = [entry for entry in self.items if entry.status != queue_mod.DONE]
+        if (item.status == queue_mod.DONE and item.duration > 0
+                and item.chars > 0 and item.chars_source == "subtitle"):
+            self.duration_worker.schedule(
+                [item.path], known_duration=item.duration, known_chars=item.chars,
+                reload_model=True,
+                result_dirs={item.path: item.result_dir} if item.result_dir else None)
+        if pending:
+            result_dirs = {entry.path: entry.result_dir
+                           for entry in pending if entry.result_dir}
+            self.duration_worker.schedule([entry.path for entry in pending],
+                                          reload_model=True,
+                                          result_dirs=result_dirs)
+
+    def _begin_run(self, item) -> None:
+        if self._run_path == item.path and self._run_started_at > 0:
+            return
+        self._run_path = item.path
+        self._run_started_at = time.time()
+        self._run_paused_total = 0.0
+        self._run_paused_since = 0.0
+        # 失败/停止过的条目可能还留着上一次的 seconds；重试开始时先清掉，
+        # 否则总计里的“实际耗时 + 本次实时耗时”会重复计算。
+        if item.seconds:
+            item.seconds = 0.0
+            row = self._row_for_path(item.path)
+            if row >= 0:
+                cell = self.table.item(row, 4)
+                if cell is not None:
+                    cell.setText("-")
+                self._update_speed_cell(row)
+        worker = self.worker
+        if worker is not None and getattr(worker, "paused", False):
+            self._run_paused_since = time.time()
+
+    def _end_run(self) -> None:
+        self._run_path = ""
+        self._run_started_at = 0.0
+        self._run_paused_total = 0.0
+        self._run_paused_since = 0.0
+
+    def _live_elapsed(self) -> float:
+        """当前运行项从开始到现在的实际耗时（扣掉暂停时间）。"""
+        from app import task_queue as queue_mod
+
+        if not self._run_path or self._run_started_at <= 0:
+            return 0.0
+        row = self._row_for_path(self._run_path)
+        if row < 0:
+            return 0.0
+        if self.items[row].status not in (queue_mod.RUNNING, queue_mod.PAUSED):
+            return 0.0
+        now = time.time()
+        paused = self._run_paused_total
+        if self._run_paused_since:
+            paused += now - self._run_paused_since
+        return max(0.0, now - self._run_started_at - paused)
 
     def update_queue_summary(self) -> None:
         from app import task_queue as queue_mod
 
-        if len(self.items) < 2:
+        if not self.items:
             self.queue_summary.setVisible(False)
             return
+        now = time.time()
+        live = self._live_elapsed()
         progress_values = []
         total_amount = 0.0
         total_seconds = 0.0
+        estimated_total = 0.0
+        remaining = 0.0
+        unknown = 0
         for index, item in enumerate(self.items):
             total_amount += float(item.amount or 0)
             total_seconds += float(item.seconds or 0)
+            if item.status in (queue_mod.DONE, queue_mod.FAILED):
+                # 已完成/失败的任务没有“未来耗时”，预计总耗时用实际值。
+                estimated_total += float(item.seconds or 0)
+            else:
+                estimate = float(item.estimate or 0)
+                if estimate <= 0:
+                    unknown += 1
+                    if item.status == queue_mod.RUNNING and item.path == self._run_path:
+                        estimated_total += live
+                else:
+                    is_current = (item.path == self._run_path
+                                  and item.status in (queue_mod.RUNNING, queue_mod.PAUSED))
+                    if is_current:
+                        elapsed = min(estimate, live)
+                        estimated_total += max(estimate, live)
+                        remaining += max(0.0, estimate - elapsed)
+                    else:
+                        estimated_total += estimate
+                        remaining += estimate
             if item.status == queue_mod.DONE:
                 progress_values.append(100.0)
             elif item.status in (queue_mod.RUNNING, queue_mod.PAUSED) \
                     and index < self.table.rowCount():
-                bar = self.table.cellWidget(index, 2)
+                bar = self.table.cellWidget(index, 3)
                 progress_values.append(float(bar.value()) if isinstance(bar, QProgressBar) else 0.0)
             else:
                 progress_values.append(0.0)
+        total_seconds += live
         average = sum(progress_values) / len(progress_values) if progress_values else 0.0
+        worker = self.worker
+        paused = (bool(worker is not None and worker.isRunning()
+                       and getattr(worker, "paused", False))
+                  or any(item.status == queue_mod.PAUSED for item in self.items))
+        if paused:
+            eta_text = "已暂停"
+        elif remaining > 0:
+            eta_at = now + remaining
+            eta_struct = time.localtime(eta_at)
+            today = time.localtime(now)
+            if (eta_struct.tm_year, eta_struct.tm_yday) != (today.tm_year, today.tm_yday):
+                formatted = time.strftime("%m-%d %H:%M", eta_struct)
+            else:
+                formatted = time.strftime("%H:%M:%S", eta_struct)
+            eta_text = ("≥" if unknown else "") + formatted
+        elif unknown:
+            eta_text = "待估算"
+        else:
+            eta_text = "—"
+        prefix = "≥" if unknown else ""
+        if estimated_total <= 0 and unknown:
+            total_text = "待估算"
+        else:
+            total_text = prefix + format_duration(estimated_total)
         self.queue_summary.setText(
             f"总进度 {average:.0f}%    总花费 {total_amount:.3f} 元    "
-            f"总耗时 {format_duration(total_seconds)}")
+            f"总耗时 {format_duration(total_seconds)}    "
+            f"预计总耗时 {total_text}    "
+            f"预计完成 {eta_text}")
+        tips = [
+            "预计总耗时 = 已完成/失败任务的实际耗时 + 未完成任务的预计耗时",
+            f"预计剩余 {format_duration(remaining)}",
+            "预计完成时间 = 当前时刻 + 预计剩余（队列暂停时显示“已暂停”）",
+        ]
+        if paused:
+            tips.append("队列已暂停；恢复后按剩余工作量继续")
+        if unknown:
+            tips.append(f"{unknown} 项还没有预计耗时，合计/完成时间只是下限")
+        self.queue_summary.setToolTip("\n".join(tips))
         self.queue_summary.setVisible(True)
 
     def on_all_done(self) -> None:
         # 注意：这里不要再 clicked.connect(...)——信号在 __init__ 已接好，
         # 每跑完一批再连一次会让按钮点一下执行多次。
+        self._end_run()
         self._normalize_queue_statuses()
         self.persist_queue()
         self.btn_start.setEnabled(True)
@@ -918,6 +1387,13 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(False)
         self.btn_pause.setText("暂停")
         self.statusBar().showMessage("队列处理完毕")
+        # 停止后仍有未处理项：用刚归档的新样本刷新它们的预计耗时。
+        # 全部完成时不要 bump，否则会把 _on_item_final 刚排的真实字数估算作废。
+        from app import task_queue as queue_mod
+
+        if any(item.status != queue_mod.DONE for item in self.items):
+            self._reestimate_pending()
+        self.update_queue_summary()
 
     def toggle_pause(self) -> None:
         """暂停/继续整批任务：暂停期间不会再开始下一项。"""
@@ -925,6 +1401,12 @@ class MainWindow(QMainWindow):
         if worker is None or not worker.isRunning():
             return
         paused = worker.pause_or_resume()
+        if paused:
+            if self._run_path and not self._run_paused_since:
+                self._run_paused_since = time.time()
+        elif self._run_paused_since:
+            self._run_paused_total += time.time() - self._run_paused_since
+            self._run_paused_since = 0.0
         if worker.is_batch:
             self._set_queue_paused(paused)
         self.btn_pause.setText("继续" if paused else "暂停")
@@ -933,6 +1415,7 @@ class MainWindow(QMainWindow):
                 "已暂停全部任务（当前步骤结束后停下）；点「继续」从中断处接着处理")
         else:
             self.statusBar().showMessage("已继续")
+        self.update_queue_summary()
 
     def stop_queue(self) -> None:
         """停止整批任务：当前项硬停，其余项标成「已停止」，等「开始」续跑。"""
@@ -1016,6 +1499,8 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self)
         if dialog.exec():
             self.append_log("设置已保存（config.yaml）。")
+            # 配音/仅转录/压制等设置会改变估算，后台刷新所有未完成项
+            self._reestimate_pending()
 
     def closeEvent(self, event):  # noqa: N802
         dialog = getattr(self, "_models_dialog", None)
@@ -1026,6 +1511,12 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(5000)
+        worker = getattr(self, "duration_worker", None)
+        if worker is not None:
+            worker.stop()
+        timer = getattr(self, "summary_timer", None)
+        if timer is not None:
+            timer.stop()
         self.persist_queue()
         super().closeEvent(event)
 

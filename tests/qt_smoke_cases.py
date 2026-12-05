@@ -267,7 +267,8 @@ def main() -> int:
                 gates = []
                 lock = threading.Lock()
 
-                def fake_run_task(path, progress=None, log=None, on_runner=None):
+                def fake_run_task(path, progress=None, log=None, on_runner=None,
+                                  on_text=None):
                     with lock:
                         calls.append(Path(path).name)
                         gate = threading.Event()
@@ -384,7 +385,44 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def estimate_columns_case():
+        """列表新增的三列 + 数值格式 + 新增视频自动排估算。"""
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                headers = [window.table.horizontalHeaderItem(index).text()
+                           for index in range(window.table.columnCount())]
+                assert headers == ["文件", "视频时长", "状态", "进度", "耗时",
+                                   "速度(时长/耗时)", "预计耗时", "费用"], headers
+
+                item = queue_mod.QueueItem(path="a.mp4", duration=600.0, seconds=1500.0)
+                assert window._speed_text(item) == "0.40×", window._speed_text(item)
+                item.estimate = 1800.0
+                item.estimate_ready = True
+                assert window._estimate_text(item).startswith("≈"), window._estimate_text(item)
+
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                (videos / "new.mp4").write_bytes(b"x")
+                with mock.patch.object(window.duration_worker, "schedule") as schedule:
+                    window.add_paths([str(videos / "new.mp4")])
+                assert schedule.called, "新增视频应自动排入后台估算"
+                summary = window.queue_summary.text()
+                assert "预计总耗时" in summary and "预计完成" in summary, summary
+                assert not window.queue_summary.isHidden(), "有任务时底部总计应显示"
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     ok &= _check("window", window_case)
+    ok &= _check("estimate-columns", estimate_columns_case)
     ok &= _check("queue", queue_case)
     ok &= _check("pause-stop", pause_stop_case)
     ok &= _check("cost", cost_case)

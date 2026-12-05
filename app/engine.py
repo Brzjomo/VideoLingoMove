@@ -37,6 +37,11 @@ class TaskResult:
     seconds: float = 0.0
     amount: float = 0.0
     video: str = ""
+    # 时长估算用（v4.3.25）：媒体时长、原文字幕字数、配音步骤实际耗时、各步骤耗时
+    duration: float = 0.0
+    chars: int = 0
+    dubbing_seconds: float = 0.0
+    step_seconds: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -48,6 +53,11 @@ class TaskResult:
             "seconds": round(self.seconds, 1),
             "amount": round(self.amount, 4),
             "video": self.video,
+            "duration": round(float(self.duration or 0), 3),
+            "chars": int(self.chars or 0),
+            "dubbing_seconds": round(float(self.dubbing_seconds or 0), 3),
+            "step_seconds": {str(key): round(float(value), 3)
+                             for key, value in (self.step_seconds or {}).items()},
         }
 
 
@@ -516,12 +526,17 @@ def run_task(
     source: str | Path,
     *,
     progress: Optional[Callable[[float, str], None]] = None,
+    on_text: Optional[Callable[[float, int], None]] = None,
     log: Callable[[str], None] = print,
     on_runner=None,
     workspace: str = "output",
     archive: bool = True,
 ) -> TaskResult:
-    """跑完一个视频（阻塞，直到完成/停止/失败）。GUI 在后台线程里调用它。"""
+    """跑完一个视频（阻塞，直到完成/停止/失败）。GUI 在后台线程里调用它。
+
+    ``on_text(duration, chars)`` 在原文出现后回调一次（ASR/字幕落盘后），
+    让界面能用真实文本量刷新估算；回调失败不影响任务。
+    """
     from core import pricing
     from core.task_runner import TaskRunner
 
@@ -544,19 +559,73 @@ def run_task(
         import easy_util as _eu
         _eu.start_time = started  # 让 step6 的"耗时"显示真实值（无头运行时原本是 0）
         log(f"开始处理：{source.name}（{media_type}）")
+        try:  # 时长探测失败不影响任务，只是估算列显示“-”
+            # 用估算模块的带缓存版本：入队时 DurationWorker 已经探测过的时长
+            # 这里直接复用，避免对网络盘/外置盘再跑一次 ffprobe。
+            from app import duration_estimate
+
+            result.duration = duration_estimate.probe_media_duration(media)
+        except Exception:  # noqa: BLE001
+            result.duration = 0.0
     except Exception as error:  # noqa: BLE001 - 准备失败直接回报
         result.error = f"准备输入失败：{type(error).__name__}: {error}"
         result.seconds = time.time() - started
         log(result.error)
         return result
 
+    # 记录“这次运行用的是哪套设置”，供时长估算区分配音/仅转录/压制等组合。
+    try:
+        from app import duration_estimate
+
+        run_profile = duration_estimate.current_profile()
+    except Exception:  # noqa: BLE001
+        run_profile = {}
+
+    text_reported = {"done": False}
+
+    def maybe_report_text() -> None:
+        """原文 SRT 一旦出现，就用真实字数回调界面一次（只回调一次）。"""
+        if text_reported["done"]:
+            return
+        try:
+            from app import duration_estimate
+
+            subtitle = Path(workspace) / "src.srt"
+            if not subtitle.is_file():
+                return
+            chars = duration_estimate.srt_text_chars(subtitle)
+            if chars <= 0:
+                return
+            result.chars = chars
+            text_reported["done"] = True
+            if on_text is not None:
+                try:
+                    on_text(result.duration, chars)
+                except Exception:  # noqa: BLE001 - 界面回调失败不能影响任务
+                    pass
+        except Exception:  # noqa: BLE001
+            return
+
     try:
         steps = build_steps()
+
+        def timed(label: str, func):
+            def wrapped():
+                step_started = time.time()
+                try:
+                    func()
+                finally:
+                    result.step_seconds[label] = time.time() - step_started
+                    maybe_report_text()
+
+            return wrapped
+
+        timed_steps = [(label, timed(label, func)) for label, func in steps]
         runner = TaskRunner()
         if on_runner is not None:
             on_runner(runner)
         log("步骤：" + " → ".join(label for label, _ in steps))
-        runner.start(steps)
+        runner.start(timed_steps)
 
         last = -1.0
         while runner.is_active:
@@ -581,6 +650,24 @@ def run_task(
     except Exception as error:  # noqa: BLE001 - 兜底，避免后台线程静默死掉
         result.error = f"{type(error).__name__}: {error}"
 
+    # 保险：即使最后一步之后才落盘 src.srt，也再检查一次真实字数。
+    maybe_report_text()
+
+    # ffprobe 读不到时长（网络盘超时/文件异常）时，用本次产出的字幕结束时间兜底，
+    # 至少让列表的“视频时长/速度”和估算历史有值。
+    if result.duration <= 0:
+        try:
+            from app import duration_estimate
+
+            for name in ("src.srt", "trans.srt", "trans_src.srt"):
+                subtitle = Path(workspace) / name
+                if subtitle.is_file():
+                    result.duration = duration_estimate.srt_end_seconds(subtitle)
+                    if result.duration > 0:
+                        break
+        except Exception:  # noqa: BLE001
+            pass
+
     result.seconds = time.time() - started
     try:
         pricing.write_report(video=result.video, duration=f"{int(result.seconds)}s")
@@ -600,6 +687,38 @@ def run_task(
             log(f"产物已归档：{result.result_dir}")
         except Exception as error:  # noqa: BLE001
             log(f"归档失败：{type(error).__name__}: {error}")
+
+    # 配音步骤的真实耗时：有步骤计时就用计时；旧路径/无计时时退回 clips 时间跨度。
+    if not result.dubbing_seconds:
+        for label, seconds in (result.step_seconds or {}).items():
+            if "配音" in str(label):
+                result.dubbing_seconds += max(0.0, float(seconds or 0))
+    if (not result.dubbing_seconds and result.ok and run_profile.get("dubbing")
+            and result.result_dir):
+        try:
+            from app import duration_estimate
+
+            result.dubbing_seconds = duration_estimate.clip_span(
+                Path(result.result_dir) / RESULT_DETAILS_DIR / "dubbing" / "clips")
+        except Exception:  # noqa: BLE001
+            result.dubbing_seconds = 0.0
+
+    # 成功任务才进历史（失败/停止的耗时没有统计意义）。写盘失败不能影响出片。
+    if result.ok:
+        try:
+            from app import duration_estimate
+
+            duration_estimate.record_completion(
+                source=source,
+                seconds=result.seconds,
+                duration=result.duration,
+                chars=result.chars,
+                dubbing_seconds=result.dubbing_seconds,
+                profile=run_profile,
+                result_dir=result.result_dir,
+            )
+        except Exception as error:  # noqa: BLE001
+            log(f"[warn] 记录时长估算样本失败：{type(error).__name__}: {error}")
 
     if result.ok:
         copy_subtitle_if_enabled(source, result, workspace, log)
