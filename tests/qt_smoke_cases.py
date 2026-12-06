@@ -407,6 +407,10 @@ def main() -> int:
                 item.estimate = 1800.0
                 item.estimate_ready = True
                 assert window._estimate_text(item).startswith("≈"), window._estimate_text(item)
+                # 实际已超过原预估时，剩余不能归零（否则预计总耗时永远等于总耗时）
+                assert window._current_remaining(180, 221, 0.92) > 0
+                assert window._current_remaining(180, 300, 0.0) > 0
+                assert window._current_remaining(180, 100, 0.5) > 0
 
                 videos = Path(tmp) / "videos"
                 videos.mkdir()

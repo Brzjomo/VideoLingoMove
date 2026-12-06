@@ -1289,6 +1289,35 @@ class MainWindow(QMainWindow):
             paused += now - self._run_paused_since
         return max(0.0, now - self._run_started_at - paused)
 
+    def _current_remaining(self, estimate: float, live: float,
+                           progress: float) -> float:
+        """当前项剩余耗时：超过原预估后按实际进度外推，而不是归零。
+
+        进度来自 `TaskRunner` 的“当前步骤 + 半步”比例；它是粗粒度的，所以只在
+        已用时间超过原预估时优先用实际速率，否则保留原预估剩余（保守）。外推
+        结果限幅，避免刚开始第一步时算出几小时的荒唐 ETA。
+        """
+        estimate = max(0.0, float(estimate or 0))
+        live = max(0.0, float(live or 0))
+        progress = max(0.0, min(1.0, float(progress or 0)))
+        rate = 0.0
+        if progress >= 0.02 and live > 0:
+            rate = live * (1.0 - progress) / progress
+        if estimate <= 0:
+            # 没有预估时只能按实际速率推；限幅避免第一步就爆炸。
+            return min(rate, max(live * 2.0, 600.0)) if rate > 0 else 0.0
+        rate_cap = max(estimate * 1.5, 600.0)
+        rate = min(rate, rate_cap)
+        if live >= estimate:
+            if rate > 0:
+                return rate
+            # 进度还没起步但已经超时：按超过程度/原预估的 25% 给一个下限。
+            overrun = live - estimate
+            return min(max(overrun, estimate * 0.25), max(estimate, 300.0))
+        progress_plan = (estimate * (1.0 - progress)
+                         if progress >= 0.02 else max(0.0, estimate - live))
+        return max(progress_plan, rate)
+
     def update_queue_summary(self) -> None:
         from app import task_queue as queue_mod
 
@@ -1297,6 +1326,28 @@ class MainWindow(QMainWindow):
             return
         now = time.time()
         live = self._live_elapsed()
+
+        # 先找到当前项及其实际进度；后面按它校正剩余时间。
+        current_item = None
+        current_progress = 0.0
+        for index, item in enumerate(self.items):
+            if (item.path == self._run_path
+                    and item.status in (queue_mod.RUNNING, queue_mod.PAUSED)):
+                current_item = item
+                if index < self.table.rowCount():
+                    bar = self.table.cellWidget(index, 3)
+                    if isinstance(bar, QProgressBar):
+                        current_progress = max(0.0, min(1.0, bar.value() / 100.0))
+                break
+        current_estimate = float(current_item.estimate or 0) if current_item else 0.0
+        current_remaining = (self._current_remaining(
+            current_estimate, live, current_progress) if current_item else 0.0)
+        # 当前项实际比原预估慢时，后续未完成项也按同一速度系数放大（限幅）。
+        slowdown = 1.0
+        if current_item is not None and current_estimate > 0:
+            projected = live + current_remaining
+            slowdown = min(2.5, max(1.0, projected / current_estimate))
+
         progress_values = []
         total_amount = 0.0
         total_seconds = 0.0
@@ -1306,25 +1357,24 @@ class MainWindow(QMainWindow):
         for index, item in enumerate(self.items):
             total_amount += float(item.amount or 0)
             total_seconds += float(item.seconds or 0)
+            is_current = (current_item is not None and item.path == current_item.path
+                          and item.status in (queue_mod.RUNNING, queue_mod.PAUSED))
             if item.status in (queue_mod.DONE, queue_mod.FAILED):
                 # 已完成/失败的任务没有“未来耗时”，预计总耗时用实际值。
                 estimated_total += float(item.seconds or 0)
+            elif is_current:
+                estimated_total += live + current_remaining
+                remaining += current_remaining
+                if current_estimate <= 0:
+                    unknown += 1
             else:
                 estimate = float(item.estimate or 0)
                 if estimate <= 0:
                     unknown += 1
-                    if item.status == queue_mod.RUNNING and item.path == self._run_path:
-                        estimated_total += live
                 else:
-                    is_current = (item.path == self._run_path
-                                  and item.status in (queue_mod.RUNNING, queue_mod.PAUSED))
-                    if is_current:
-                        elapsed = min(estimate, live)
-                        estimated_total += max(estimate, live)
-                        remaining += max(0.0, estimate - elapsed)
-                    else:
-                        estimated_total += estimate
-                        remaining += estimate
+                    adjusted = estimate * slowdown
+                    estimated_total += adjusted
+                    remaining += adjusted
             if item.status == queue_mod.DONE:
                 progress_values.append(100.0)
             elif item.status in (queue_mod.RUNNING, queue_mod.PAUSED) \
@@ -1369,6 +1419,12 @@ class MainWindow(QMainWindow):
             f"预计剩余 {format_duration(remaining)}",
             "预计完成时间 = 当前时刻 + 预计剩余（队列暂停时显示“已暂停”）",
         ]
+        if current_item is not None:
+            tips.append(
+                f"当前任务进度 {current_progress * 100:.0f}%，已用 {format_duration(live)}，"
+                f"按实际进度外推剩余 {format_duration(current_remaining)}")
+        if slowdown > 1.01:
+            tips.append(f"后续任务按当前实际速度系数 ×{slowdown:.2f} 校正")
         if paused:
             tips.append("队列已暂停；恢复后按剩余工作量继续")
         if unknown:
