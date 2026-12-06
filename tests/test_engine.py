@@ -122,6 +122,21 @@ class TestArchive(unittest.TestCase):
         self.assertEqual(metadata["error"], "boom")
         self.assertEqual(metadata["error_step"], "翻译")
         self.assertTrue((target / engine.RESULT_DETAILS_DIR / "run.log").is_file())
+    def test_skipped_archive_has_suffix_and_flag(self):
+        source = self.root / "music.mp4"
+        source.write_bytes(b"v")
+        result = engine.TaskResult(
+            source=str(source), skipped=True, error="未检测到人声/字幕文本",
+            error_step="转录（ASR）")
+        target = engine.archive_results(
+            source, result, workspace=str(self.workspace), skipped=True)
+        self.assertTrue(target.name.endswith("_skipped"))
+        metadata = json.loads(
+            (target / engine.RESULT_DETAILS_DIR / "task.json").read_text(
+                encoding="utf-8"))
+        self.assertTrue(metadata["skipped"])
+        self.assertIn("未检测到人声", metadata["error"])
+
     def test_archive_skips_video_when_direct_write(self):
         source = self.root / "tutorial.mp4"
         source.write_bytes(b"v")

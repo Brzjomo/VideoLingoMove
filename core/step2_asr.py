@@ -73,6 +73,7 @@ import numpy as np
 
 from core.config_utils import load_key, load_key_or
 import easy_util as eu
+from core.task_runner import SkipTask
 from core import align_model as align_model_utils
 from core.all_whisper_methods import transcription_cache
 from core.all_whisper_methods.demucs_vl import demucs_main, RAW_AUDIO_FILE, VOCAL_AUDIO_FILE
@@ -409,6 +410,23 @@ def enhance_vocals(target_db=-20.0, asr_engine="whisper"):
         print(f"[red]Error enhancing vocals: {e}[/red]")
         return VOCAL_AUDIO_FILE
 
+def _segments_have_text(segments) -> bool:
+    """判断 ASR 是否真的识别出了文字（纯音乐/静音会返回空 segments）。
+
+    不同后端字段略有差异：whisper 的 segment 有 `text`，对齐后还有 `words`；
+    这里两者都看，避免把“只有空壳 segment”误判成有语音。
+    """
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        if str(segment.get("text", "") or "").strip():
+            return True
+        for word in segment.get("words", []) or []:
+            if isinstance(word, dict) and str(word.get("word", "") or "").strip():
+                return True
+    return False
+
+
 def _save_asr_segments(segments):
     """保留 ASR 自己的 segment 边界，供整段翻译模式使用。"""
     try:
@@ -478,10 +496,16 @@ def transcribe():
     if cache_key:
         cached = transcription_cache.read_result(cache_key, "complete")
         if cached:
+            segments = cached['result'].get('segments', [])
+            if not _segments_have_text(segments):
+                _save_asr_segments([])
+                raise SkipTask("未检测到人声/字幕文本（可能是纯音乐或静音）")
             rprint("[green]♻️ 命中转录缓存：跳过音频分离与识别，直接复用结果[/green]")
             save_language(cached.get('language'))
-            _save_asr_segments(cached['result']['segments'])
-            df = process_transcription({'segments': cached['result']['segments']})
+            _save_asr_segments(segments)
+            df = process_transcription({'segments': segments})
+            if df.empty or "text" not in df.columns:
+                raise SkipTask("转录结果没有可用的字幕文本")
             save_results(df)
             return
 
@@ -550,15 +574,23 @@ def transcribe():
 
     # 写"完整结果"条目。语言取各分段里第一个非空值。
     language = next((r.get('language') for r in all_results if r.get('language')), None)
-    if language:
-        # Qwen 分支不会自己写 detected_language；下游 prompts 依赖它
-        save_language(language)
     if cache_key:
         transcription_cache.write_result(cache_key, "complete", combined_result, language)
 
     _save_asr_segments(combined_result['segments'])
+    if not _segments_have_text(combined_result['segments']):
+        # 有音轨但没有人声（纯音乐/环境音/静音）：不是失败，而是没有可翻译内容。
+        # 缓存空结果，重试时快速跳过，不再重跑 90 秒 ASR；不要用音乐误判的语言
+        # 改写用户的 whisper.language 设置。
+        rprint("[yellow]⚠️ ASR 未识别到任何人声文本，任务标记为「已跳过」[/yellow]")
+        raise SkipTask("未检测到人声/字幕文本（可能是纯音乐或静音）")
+    if language:
+        # Qwen 分支不会自己写 detected_language；下游 prompts 依赖它
+        save_language(language)
     # step6 Process df
     df = process_transcription(combined_result)
+    if df.empty or "text" not in df.columns:
+        raise SkipTask("转录结果没有可用的字幕文本")
     save_results(df)
         
 if __name__ == "__main__":

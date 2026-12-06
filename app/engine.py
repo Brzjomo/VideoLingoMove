@@ -37,6 +37,8 @@ class TaskResult:
     seconds: float = 0.0
     amount: float = 0.0
     video: str = ""
+    #: 没有可处理内容（纯音乐/静音）而主动跳过；不是失败
+    skipped: bool = False
     # 时长估算用（v4.3.25）：媒体时长、原文字幕字数、配音步骤实际耗时、各步骤耗时
     duration: float = 0.0
     chars: int = 0
@@ -53,6 +55,7 @@ class TaskResult:
             "seconds": round(self.seconds, 1),
             "amount": round(self.amount, 4),
             "video": self.video,
+            "skipped": bool(self.skipped),
             "duration": round(float(self.duration or 0), 3),
             "chars": int(self.chars or 0),
             "dubbing_seconds": round(float(self.dubbing_seconds or 0), 3),
@@ -223,15 +226,18 @@ def _result_target(base: str) -> Path:
 
 
 def archive_results(source: Path, result: TaskResult, workspace: str = "output",
-                    failed: bool = False) -> Path:
+                    failed: bool = False, skipped: bool = False) -> Path:
     """把 workdir 的产物复制到 `results/<视频名>/`，重名时加时间后缀。
 
     失败/停止的任务也归档（`_failed` 后缀），否则 output/ 会被下一条任务清空，
-    用户连排查用的 srt/xlsx/日志都拿不到。
+    用户连排查用的 srt/xlsx/日志都拿不到。没有语音而跳过的用 `_skipped`，
+    与真正的失败区分开。
     """
     work = Path(workspace)
     base = sanitize_name(Path(source).stem)
-    if failed:
+    if skipped:
+        base += "_skipped"
+    elif failed:
         base += "_failed"
     target = _result_target(base)
     if target.exists():
@@ -640,6 +646,12 @@ def run_task(
             result.ok = True
             if progress is not None:
                 progress(1.0, "完成")
+        elif runner.state == "skipped":
+            result.skipped = True
+            result.error = runner.skip_reason or "没有可处理的内容，已跳过"
+            result.error_step = runner.current_label or ""
+            if progress is not None:
+                progress(1.0, "已跳过")
         elif runner.state == "stopped":
             result.error = "已停止"
             result.error_step = runner.current_label or ""
@@ -682,8 +694,10 @@ def run_task(
 
     if archive and prepared:
         try:
-            result.result_dir = str(archive_results(source, result, workspace=workspace,
-                                                    failed=not result.ok))
+            result.result_dir = str(archive_results(
+                source, result, workspace=workspace,
+                failed=not result.ok and not result.skipped,
+                skipped=result.skipped))
             log(f"产物已归档：{result.result_dir}")
         except Exception as error:  # noqa: BLE001
             log(f"归档失败：{type(error).__name__}: {error}")
@@ -723,6 +737,8 @@ def run_task(
     if result.ok:
         copy_subtitle_if_enabled(source, result, workspace, log)
         log(f"完成：{source.name}（{_format_elapsed(result.seconds)}，约 {result.amount:.3f} 元）")
+    elif result.skipped:
+        log(f"跳过：{source.name}（{result.error}）")
     else:
         log(f"失败：{source.name}：{result.error}")
     _cleanup_staging(workspace)

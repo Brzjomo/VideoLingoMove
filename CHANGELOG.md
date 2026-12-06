@@ -27,6 +27,10 @@
 - `app/engine.py` 记录每个步骤的真实耗时、媒体时长、原文字数和配音步骤耗时（写入
   `task.json`），并通过 `on_text` 回调把真实字数实时交给界面。
 - `app/task_queue.py` 的 `QueueItem` 增加时长/字数/估算字段，兼容旧 `queue.json`。
+- **无语音视频正确处理**：有音轨但没有人声（纯音乐/静音）时，ASR 返回空 segments
+  不再触发 `KeyError: 'text'`；新增 `SkipTask`/`已跳过` 状态，不当作失败、不进入重试、
+  不计入估算历史，产物归档到 `results/<名>_skipped/`，状态提示写明原因；
+  旧队列里因空 ASR 报 `KeyError: 'text'` 的失败项，启动时会自动迁移为「已跳过」。
 - **忽略 macOS 元数据文件**：拖入从 macOS 拷贝的课程目录时，`._Overview.mp4` 这类
   AppleDouble 文件以前会被当成视频入队（ffprobe 读不出时长，列表显示 `-`）；
   现在 `app/ingest.py` 在入队时过滤 `._*`、`__MACOSX/`，`load_queue()` 也会在恢复

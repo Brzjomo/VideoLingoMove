@@ -175,8 +175,14 @@ class QueueWorker(QThread):
                         kwargs["on_text"] = lambda duration, chars, _index=index: \
                             self.updated.emit(_index, {"duration": duration, "chars": chars})
                     result = task(path, **kwargs)
-                    status = queue_mod.DONE if result.ok else (
-                        queue_mod.STOPPED if result.error == "已停止" else queue_mod.FAILED)
+                    if getattr(result, "skipped", False):
+                        status = queue_mod.SKIPPED
+                    elif result.ok:
+                        status = queue_mod.DONE
+                    elif result.error == "已停止":
+                        status = queue_mod.STOPPED
+                    else:
+                        status = queue_mod.FAILED
                     self.updated.emit(index, {
                         "status": status,
                         "elapsed": result.seconds,
@@ -185,7 +191,7 @@ class QueueWorker(QThread):
                         "error": result.error,
                         "duration": result.duration,
                         "chars": result.chars,
-                        "progress": 1.0 if result.ok else 0.0,
+                        "progress": 1.0 if (result.ok or getattr(result, "skipped", False)) else 0.0,
                     })
                 except Exception as error:  # noqa: BLE001 - 单个任务失败不能拖垮队列
                     self.log.emit(f"任务异常：{type(error).__name__}: {error}")
@@ -650,7 +656,7 @@ class MainWindow(QMainWindow):
         self.table.setItem(row, 2, status_item)
         bar = QProgressBar()
         bar.setRange(0, 100)
-        bar.setValue(100 if item.status == queue_mod.DONE else 0)
+        bar.setValue(100 if item.status in (queue_mod.DONE, queue_mod.SKIPPED) else 0)
         self.table.setCellWidget(row, 3, bar)
         self.table.setItem(row, 4, QTableWidgetItem(
             format_duration(item.seconds) if item.seconds else "-"))
@@ -799,7 +805,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "正在处理", "先停止当前任务再修改队列。")
             return
         before = len(self.items)
-        self.items = [item for item in self.items if item.status != queue_mod.DONE]
+        self.items = [item for item in self.items
+                      if item.status not in (queue_mod.DONE, queue_mod.SKIPPED)]
         self.rebuild_table()
         self.persist_queue()
         self.statusBar().showMessage(f"已清空 {before - len(self.items)} 个已完成任务")
@@ -816,12 +823,14 @@ class MainWindow(QMainWindow):
             return
         pending = sum(1 for item in self.items if item.status == queue_mod.PENDING)
         done = sum(1 for item in self.items if item.status == queue_mod.DONE)
+        skipped = sum(1 for item in self.items if item.status == queue_mod.SKIPPED)
         failed = sum(1 for item in self.items
                      if item.status in (queue_mod.FAILED, queue_mod.STOPPED))
         answer = QMessageBox.question(
             self, "清空列表",
             f"将移除队列中的 {len(self.items)} 个任务"
-            f"（未开始 {pending} / 已完成 {done} / 失败或停止 {failed}）。\n"
+            f"（未开始 {pending} / 已完成 {done} / 已跳过 {skipped} / "
+            f"失败或停止 {failed}）。\n"
             "已归档的结果文件不会被删除。确定清空吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
@@ -1085,7 +1094,8 @@ class MainWindow(QMainWindow):
         if isinstance(status, str) and status in queue_mod.STATUS_LABELS:
             item.status = status
             self.table.item(row, 2).setText(queue_mod.STATUS_LABELS[status])
-            final = status in (queue_mod.DONE, queue_mod.FAILED, queue_mod.STOPPED)
+            final = status in (queue_mod.DONE, queue_mod.SKIPPED,
+                               queue_mod.FAILED, queue_mod.STOPPED)
             if status == queue_mod.RUNNING and index != self._redub_row:
                 self._begin_run(item)
             if final and item.path == self._run_path:
@@ -1215,7 +1225,8 @@ class MainWindow(QMainWindow):
         from app import task_queue as queue_mod
 
         self.duration_worker.bump()
-        pending = [item for item in self.items if item.status != queue_mod.DONE]
+        pending = [item for item in self.items
+                   if item.status not in (queue_mod.DONE, queue_mod.SKIPPED)]
         if pending:
             result_dirs = {item.path: item.result_dir
                            for item in pending if item.result_dir}
@@ -1231,7 +1242,8 @@ class MainWindow(QMainWindow):
             return
         self.duration_worker.bump()
         item = self.items[row]
-        pending = [entry for entry in self.items if entry.status != queue_mod.DONE]
+        pending = [entry for entry in self.items
+                   if entry.status not in (queue_mod.DONE, queue_mod.SKIPPED)]
         if (item.status == queue_mod.DONE and item.duration > 0
                 and item.chars > 0 and item.chars_source == "subtitle"):
             self.duration_worker.schedule(
@@ -1359,8 +1371,8 @@ class MainWindow(QMainWindow):
             total_seconds += float(item.seconds or 0)
             is_current = (current_item is not None and item.path == current_item.path
                           and item.status in (queue_mod.RUNNING, queue_mod.PAUSED))
-            if item.status in (queue_mod.DONE, queue_mod.FAILED):
-                # 已完成/失败的任务没有“未来耗时”，预计总耗时用实际值。
+            if item.status in (queue_mod.DONE, queue_mod.SKIPPED, queue_mod.FAILED):
+                # 已完成/已跳过/失败的任务没有“未来耗时”，预计总耗时用实际值。
                 estimated_total += float(item.seconds or 0)
             elif is_current:
                 estimated_total += live + current_remaining
@@ -1375,7 +1387,7 @@ class MainWindow(QMainWindow):
                     adjusted = estimate * slowdown
                     estimated_total += adjusted
                     remaining += adjusted
-            if item.status == queue_mod.DONE:
+            if item.status in (queue_mod.DONE, queue_mod.SKIPPED):
                 progress_values.append(100.0)
             elif item.status in (queue_mod.RUNNING, queue_mod.PAUSED) \
                     and index < self.table.rowCount():
@@ -1447,7 +1459,8 @@ class MainWindow(QMainWindow):
         # 全部完成时不要 bump，否则会把 _on_item_final 刚排的真实字数估算作废。
         from app import task_queue as queue_mod
 
-        if any(item.status != queue_mod.DONE for item in self.items):
+        if any(item.status not in (queue_mod.DONE, queue_mod.SKIPPED)
+               for item in self.items):
             self._reestimate_pending()
         self.update_queue_summary()
 

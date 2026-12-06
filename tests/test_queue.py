@@ -1,5 +1,6 @@
 """队列持久化：重启恢复、运行中→排队中、坏文件不炸。"""
 
+import json
 import os
 import sys
 import tempfile
@@ -95,8 +96,32 @@ class TestQueuePersistence(unittest.TestCase):
 
     def test_status_labels_cover_all(self):
         for status in (task_queue.PENDING, task_queue.RUNNING, task_queue.PAUSED,
-                       task_queue.DONE, task_queue.FAILED, task_queue.STOPPED):
+                       task_queue.DONE, task_queue.SKIPPED,
+                       task_queue.FAILED, task_queue.STOPPED):
             self.assertIn(status, task_queue.STATUS_LABELS)
+
+    def test_legacy_keyerror_text_migrates_to_skipped(self):
+        result_dir = self.path.parent / "results" / "music_failed"
+        details = result_dir / "details"
+        details.mkdir(parents=True)
+        (details / "asr_segments.json").write_text("[]", encoding="utf-8")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            '{"items": [{"path": "music.mp4", "status": "failed",'
+            ' "error": "KeyError: \'text\'",'
+            ' "result_dir": ' + json.dumps(str(result_dir)) + '}]}',
+            encoding="utf-8")
+        loaded = task_queue.load_queue(self.path)[0]
+        self.assertEqual(loaded.status, task_queue.SKIPPED)
+        self.assertIn("未检测到人声", loaded.error)
+
+    def test_skipped_status_survives_roundtrip(self):
+        task_queue.save_queue([
+            task_queue.QueueItem(path="music.mp4", status=task_queue.SKIPPED,
+                                 error="未检测到人声/字幕文本")], self.path)
+        loaded = task_queue.load_queue(self.path)[0]
+        self.assertEqual(loaded.status, task_queue.SKIPPED)
+        self.assertEqual(task_queue.STATUS_LABELS[loaded.status], "已跳过")
 
     def test_paused_label_is_distinct(self):
         self.assertNotEqual(task_queue.STATUS_LABELS[task_queue.PAUSED],

@@ -21,6 +21,7 @@ PENDING = "pending"
 RUNNING = "running"
 PAUSED = "paused"
 DONE = "done"
+SKIPPED = "skipped"
 FAILED = "failed"
 STOPPED = "stopped"
 
@@ -29,6 +30,7 @@ STATUS_LABELS = {
     RUNNING: "运行中",
     PAUSED: "已暂停",
     DONE: "已完成",
+    SKIPPED: "已跳过",
     FAILED: "失败",
     STOPPED: "已停止",
 }
@@ -100,8 +102,33 @@ def load_queue(path: str | os.PathLike | None = None) -> List[QueueItem]:
             continue
         if _is_ignored_queue_path(str(entry.get("path", ""))):
             continue  # 旧版本可能把 macOS 的 ._xxx.mp4 当成视频入队
-        items.append(QueueItem.from_dict(entry))
+        items.append(QueueItem.from_dict(_migrate_legacy_no_speech(entry)))
     return items
+
+
+NO_SPEECH_REASON = "未检测到人声/字幕文本（可能是纯音乐或静音）"
+
+
+def _migrate_legacy_no_speech(entry: dict) -> dict:
+    """把旧版本因空 ASR 结果报 `KeyError: 'text'` 的记录改成「已跳过」。"""
+    if entry.get("status") != FAILED:
+        return entry
+    if "KeyError: 'text'" not in str(entry.get("error", "")):
+        return entry
+    result_dir = str(entry.get("result_dir", "") or "")
+    if not result_dir:
+        return entry
+    segments_path = Path(result_dir) / "details" / "asr_segments.json"
+    try:
+        segments = json.loads(segments_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return entry
+    if segments != []:
+        return entry
+    migrated = dict(entry)
+    migrated["status"] = SKIPPED
+    migrated["error"] = NO_SPEECH_REASON
+    return migrated
 
 
 def _is_ignored_queue_path(path: str) -> bool:

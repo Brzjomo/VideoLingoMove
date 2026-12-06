@@ -232,6 +232,50 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def skipped_case():
+        """纯音乐/音频无人声：QueueWorker 应显示「已跳过」且不进入失败重试。"""
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app import engine
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                video = videos / "music.mp4"
+                video.write_bytes(b"x")
+                window.add_paths([str(video)])
+                fake = engine.TaskResult(
+                    source=str(video), video=video.name, skipped=True,
+                    error="未检测到人声/字幕文本（可能是纯音乐或静音）",
+                    seconds=2.0)
+                with mock.patch("app.engine.run_task", return_value=fake):
+                    window.start_queue()
+                    assert pump_until(
+                        lambda: window.items[0].status == queue_mod.SKIPPED), \
+                        window.items[0].status
+                    app.processEvents()
+                item = window.items[0]
+                assert item.status == queue_mod.SKIPPED
+                assert window.table.item(0, 2).text() == "已跳过"
+                bar = window.table.cellWidget(0, 3)
+                assert bar is not None and bar.value() == 100
+                window.retry_failed()
+                assert item.status == queue_mod.SKIPPED, "已跳过不应进入失败重试"
+
+                window.persist_queue()
+                second = MainWindow()
+                assert second.items[0].status == queue_mod.SKIPPED
+                second.close()
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     def pump_until(predicate, timeout=5.0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -421,6 +465,16 @@ def main() -> int:
                 summary = window.queue_summary.text()
                 assert "预计总耗时" in summary and "预计完成" in summary, summary
                 assert not window.queue_summary.isHidden(), "有任务时底部总计应显示"
+
+                skipped = queue_mod.QueueItem(
+                    path="music.mp4", status=queue_mod.SKIPPED, seconds=12.0,
+                    duration=60.0, error="未检测到人声/字幕文本")
+                window.items.append(skipped)
+                window.rebuild_table()
+                row = len(window.items) - 1
+                assert window.table.item(row, 2).text() == "已跳过"
+                bar = window.table.cellWidget(row, 3)
+                assert bar is not None and bar.value() == 100
                 window.close()
             finally:
                 queue_mod.QUEUE_PATH = old_path
@@ -428,6 +482,7 @@ def main() -> int:
     ok &= _check("window", window_case)
     ok &= _check("estimate-columns", estimate_columns_case)
     ok &= _check("queue", queue_case)
+    ok &= _check("skipped", skipped_case)
     ok &= _check("pause-stop", pause_stop_case)
     ok &= _check("cost", cost_case)
     ok &= _check("skip-srt", skip_srt_case)

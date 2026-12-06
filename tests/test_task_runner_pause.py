@@ -13,7 +13,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.task_runner import TaskRunner  # noqa: E402
+from core.task_runner import SkipTask, TaskRunner  # noqa: E402
 
 
 class TestRunnerPreStartControls(unittest.TestCase):
@@ -88,6 +88,23 @@ class TestRunnerPreStartControls(unittest.TestCase):
             release.set()
             runner.stop()
             runner.wait(2)
+
+
+class TestRunnerSkip(unittest.TestCase):
+    def test_skip_task_is_not_an_error(self):
+        runner = TaskRunner()
+        ran = []
+
+        def asr():
+            raise SkipTask("未检测到人声/字幕文本")
+
+        runner.start([("转录（ASR）", asr), ("翻译", lambda: ran.append("x"))])
+        self.assertTrue(runner.wait(2))
+        self.assertEqual(runner.state, "skipped", runner.error_msg)
+        self.assertEqual(runner.skip_reason, "未检测到人声/字幕文本")
+        self.assertEqual(ran, [], "跳过后续步骤不应继续执行")
+        self.assertTrue(runner.is_done)
+        self.assertEqual(runner.progress, 1.0)
 
 
 if __name__ == "__main__":

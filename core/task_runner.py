@@ -7,7 +7,7 @@ core/ 下，`st_components/task_runner.py` 只是兼容垫片。
     runner = TaskRunner.get(st.session_state)
     runner.start([("转录", step2_asr.transcribe), ...])
     runner.pause() / runner.resume() / runner.stop()
-    runner.state  # idle | running | paused | stopped | completed | error
+    runner.state  # idle | running | paused | stopped | completed | error | skipped
 
 为什么需要它：早期是在界面线程里同步跑整条流程，唯一的
 "中止"手段是杀掉服务进程。长视频的 Whisper 识别与多轮翻译动辄十几分钟，
@@ -27,16 +27,25 @@ class StopTask(Exception):
     """用户请求停止时抛出，用于从 core 里的长循环中脱身。"""
 
 
+class SkipTask(Exception):
+    """任务本身没有可处理内容（例如纯音乐/静音视频没有语音）时抛出。
+
+    与 StopTask/普通异常不同：这不是失败，界面应显示「已跳过」而不是「失败」，
+    也不应计入失败重试或估算历史。
+    """
+
+
 @dataclass
 class TaskRunner:
     """在后台线程里顺序执行多个步骤，并支持暂停/停止。"""
 
     # 对外只读状态
-    state: str = "idle"  # idle | running | paused | stopped | completed | error
+    state: str = "idle"  # idle | running | paused | stopped | completed | error | skipped
     current_step: int = -1  # 0 起，-1 表示尚未开始
     total_steps: int = 0
     current_label: str = ""
     error_msg: str = ""
+    skip_reason: str = ""
     paused_for_review: bool = False  # 由"等待人工确认"触发的暂停（区分于用户手动暂停）
 
     # 内部状态
@@ -118,6 +127,7 @@ class TaskRunner:
         self.current_step = -1
         self.current_label = ""
         self.error_msg = ""
+        self.skip_reason = ""
         self.paused_for_review = False
         self._stop_event.clear()
         if start_paused:
@@ -171,6 +181,7 @@ class TaskRunner:
             self.total_steps = 0
             self.current_label = ""
             self.error_msg = ""
+            self.skip_reason = ""
             self.paused_for_review = False
             self._steps = []
             self._thread = None
@@ -186,14 +197,14 @@ class TaskRunner:
 
     @property
     def is_done(self) -> bool:
-        return self.state in ("completed", "stopped", "error")
+        return self.state in ("completed", "stopped", "error", "skipped")
 
     @property
     def progress(self) -> float:
         """0.0 ~ 1.0；未完成的当前步骤只算半步，避免最后一步（如配音）一开始就 100%。"""
         if self.total_steps == 0:
             return 0.0
-        if self.state == "completed":
+        if self.state in ("completed", "skipped"):
             return 1.0
         if self.current_step < 0:
             return 0.0
@@ -223,6 +234,9 @@ class TaskRunner:
             self.state = "completed"
         except StopTask:
             self.state = "stopped"
+        except SkipTask as e:
+            self.skip_reason = str(e) or "没有可处理的内容"
+            self.state = "skipped"
         except Exception as e:
             self.error_msg = f"{type(e).__name__}: {e}"
             self.state = "error"
