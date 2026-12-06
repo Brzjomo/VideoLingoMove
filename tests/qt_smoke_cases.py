@@ -232,6 +232,38 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def done_summary_case():
+        """结束后保留最后一次预计完成，并显示实际完成时间与偏差。"""
+        import app.task_queue as queue_mod
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                now = time.time()
+                window.items = [queue_mod.QueueItem(
+                    path="done.mp4", status=queue_mod.DONE, seconds=600.0,
+                    duration=1200.0)]
+                window._predicted_finish_at = now - 120.0
+                window._actual_finished_at = now
+                window.rebuild_table()
+                window.update_queue_summary()
+                text = window.queue_summary.text()
+                assert "完成时间" in text, text
+                assert "预计完成 —" not in text, text
+                assert "晚 00:02:00" in text, text
+                assert "预计完成保留最后一次预测" in window.queue_summary.toolTip()
+                window.persist_queue()
+                second = MainWindow()
+                assert "完成时间" in second.queue_summary.text()
+                assert "预计完成 —" not in second.queue_summary.text()
+                second.close()
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     def skipped_case():
         """纯音乐/音频无人声：QueueWorker 应显示「已跳过」且不进入失败重试。"""
         from unittest import mock
@@ -487,6 +519,7 @@ def main() -> int:
     ok &= _check("window", window_case)
     ok &= _check("estimate-columns", estimate_columns_case)
     ok &= _check("queue", queue_case)
+    ok &= _check("done-summary", done_summary_case)
     ok &= _check("skipped", skipped_case)
     ok &= _check("pause-stop", pause_stop_case)
     ok &= _check("cost", cost_case)

@@ -115,6 +115,17 @@ class TestQueuePersistence(unittest.TestCase):
         self.assertEqual(loaded.status, task_queue.SKIPPED)
         self.assertIn("未检测到人声", loaded.error)
 
+    def test_finish_times_roundtrip(self):
+        task_queue.save_queue(
+            [task_queue.QueueItem(path="a.mp4", status=task_queue.DONE)],
+            self.path, finished_at=2000.0, estimated_finish_at=1900.0)
+        items, meta = task_queue.load_queue_state(self.path)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(meta["finished_at"], 2000.0)
+        self.assertEqual(meta["estimated_finish_at"], 1900.0)
+        # load_queue 兼容旧调用，只返回条目
+        self.assertEqual(len(task_queue.load_queue(self.path)), 1)
+
     def test_skipped_status_survives_roundtrip(self):
         task_queue.save_queue([
             task_queue.QueueItem(path="music.mp4", status=task_queue.SKIPPED,

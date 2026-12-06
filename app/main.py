@@ -412,6 +412,9 @@ class MainWindow(QMainWindow):
         self._step_elapsed = 0.0
         self._step_index = -1
         self._total_steps = 0
+        # 结束后保留最后一次“预计完成”时间，并记录实际完成时间用于对比。
+        self._predicted_finish_at = 0.0
+        self._actual_finished_at = 0.0
         self.summary_timer = QTimer(self)
         self.summary_timer.setInterval(1000)
         self.summary_timer.timeout.connect(self.update_queue_summary)
@@ -580,6 +583,10 @@ class MainWindow(QMainWindow):
             existing.add(str(path))
             added += 1
             added_paths.append(str(path))
+        if added:
+            # 队列不再处于“上一批已结束”的状态，清掉旧的完成/预计完成记录
+            self._actual_finished_at = 0.0
+            self._predicted_finish_at = 0.0
         self.rebuild_table()
         self.persist_queue()
         if added_paths:
@@ -596,9 +603,11 @@ class MainWindow(QMainWindow):
         from app import task_queue as queue_mod
 
         try:
-            restored = queue_mod.load_queue()
+            restored, meta = queue_mod.load_queue_state()
         except Exception:
-            restored = []
+            restored, meta = [], {}
+        self._actual_finished_at = float(meta.get("finished_at") or 0)
+        self._predicted_finish_at = float(meta.get("estimated_finish_at") or 0)
         if restored:
             self.items = restored
             self.rebuild_table()
@@ -610,7 +619,10 @@ class MainWindow(QMainWindow):
         from app import task_queue as queue_mod
 
         try:
-            queue_mod.save_queue(self.items)
+            queue_mod.save_queue(
+                self.items,
+                finished_at=self._actual_finished_at or None,
+                estimated_finish_at=self._predicted_finish_at or None)
         except Exception as error:  # noqa: BLE001 - 持久化失败不能影响处理
             self.append_log(f"⚠️ 队列保存失败：{type(error).__name__}: {error}")
 
@@ -853,6 +865,8 @@ class MainWindow(QMainWindow):
             return
         removed = len(self.items)
         self.items = []
+        self._actual_finished_at = 0.0
+        self._predicted_finish_at = 0.0
         self.rebuild_table()
         self.persist_queue()
         self.statusBar().showMessage(f"已清空列表（{removed} 个任务）")
@@ -861,6 +875,10 @@ class MainWindow(QMainWindow):
         from app import task_queue as queue_mod
 
         retried = 0
+        if any(item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED)
+               for item in self.items):
+            self._actual_finished_at = 0.0
+            self._predicted_finish_at = 0.0
         for row, item in enumerate(self.items):
             if item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED):
                 item.status = queue_mod.PENDING
@@ -1084,6 +1102,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "没有待处理任务", "队列里只有已完成/失败任务；可先「重试失败」或拖入新文件。")
             return
         self._end_run()
+        self._predicted_finish_at = 0.0
+        self._actual_finished_at = 0.0
         self.log_view.clear()
         self.rebuild_table()
         self.worker = QueueWorker(runnable, self)
@@ -1382,6 +1402,16 @@ class MainWindow(QMainWindow):
                          if progress >= 0.02 else max(0.0, estimate - live))
         return max(progress_plan, rate)
 
+    @staticmethod
+    def _format_clock(timestamp: float, now: float | None = None) -> str:
+        if timestamp <= 0:
+            return "—"
+        moment = time.localtime(timestamp)
+        today = time.localtime(now if now is not None else time.time())
+        if (moment.tm_year, moment.tm_yday) != (today.tm_year, today.tm_yday):
+            return time.strftime("%m-%d %H:%M", moment)
+        return time.strftime("%H:%M:%S", moment)
+
     def update_queue_summary(self) -> None:
         from app import task_queue as queue_mod
 
@@ -1454,40 +1484,79 @@ class MainWindow(QMainWindow):
                 progress_values.append(0.0)
         total_seconds += live
         average = sum(progress_values) / len(progress_values) if progress_values else 0.0
+        all_finished = all(
+            item.status in (queue_mod.DONE, queue_mod.SKIPPED, queue_mod.FAILED)
+            for item in self.items)
         worker = self.worker
         paused = (bool(worker is not None and worker.isRunning()
                        and getattr(worker, "paused", False))
                   or any(item.status == queue_mod.PAUSED for item in self.items))
-        if paused:
-            eta_text = "已暂停"
-        elif remaining > 0:
-            eta_at = now + remaining
-            eta_struct = time.localtime(eta_at)
-            today = time.localtime(now)
-            if (eta_struct.tm_year, eta_struct.tm_yday) != (today.tm_year, today.tm_yday):
-                formatted = time.strftime("%m-%d %H:%M", eta_struct)
+        actual_text = ""
+        if all_finished:
+            # 结束后不再用 “—” 覆盖最后一次预测；实际完成时间用于回看偏差。
+            if self._actual_finished_at <= 0:
+                self._actual_finished_at = now
+            if self._predicted_finish_at > 0:
+                eta_text = self._format_clock(self._predicted_finish_at, now)
+            elif unknown:
+                eta_text = "待估算"
             else:
-                formatted = time.strftime("%H:%M:%S", eta_struct)
-            eta_text = ("≥" if unknown else "") + formatted
-        elif unknown:
-            eta_text = "待估算"
+                eta_text = "—"
+            actual_text = self._format_clock(self._actual_finished_at, now)
+            if self._predicted_finish_at > 0:
+                pred_day = time.localtime(self._predicted_finish_at)[:3]
+                actual_day = time.localtime(self._actual_finished_at)[:3]
+                if pred_day != actual_day:
+                    # 跨天时两边都带日期，避免“预计 23:58 / 完成 00:00”看着像倒退
+                    eta_text = time.strftime(
+                        "%m-%d %H:%M", time.localtime(self._predicted_finish_at))
+                    actual_text = time.strftime(
+                        "%m-%d %H:%M", time.localtime(self._actual_finished_at))
+                diff = self._actual_finished_at - self._predicted_finish_at
+                if abs(diff) < 1.0:
+                    gap = "准时"
+                else:
+                    gap = f"{'晚' if diff > 0 else '早'} {format_duration(abs(diff))}"
+                actual_text += f"（{gap}）"
         else:
-            eta_text = "—"
+            self._actual_finished_at = 0.0
+            if paused:
+                eta_text = "已暂停"
+            elif remaining > 0:
+                eta_at = now + remaining
+                self._predicted_finish_at = eta_at
+                eta_text = ("≥" if unknown else "") + self._format_clock(eta_at, now)
+            elif unknown:
+                eta_text = "待估算"
+            else:
+                eta_text = "—"
         prefix = "≥" if unknown else ""
         if estimated_total <= 0 and unknown:
             total_text = "待估算"
         else:
             total_text = prefix + format_duration(estimated_total)
-        self.queue_summary.setText(
+        summary_text = (
             f"总进度 {average:.0f}%    总花费 {total_amount:.3f} 元    "
             f"总耗时 {format_duration(total_seconds)}    "
             f"预计总耗时 {total_text}    "
             f"预计完成 {eta_text}")
+        if all_finished and actual_text:
+            summary_text += f"    完成时间 {actual_text}"
+        self.queue_summary.setText(summary_text)
         tips = [
             "预计总耗时 = 已完成/失败任务的实际耗时 + 未完成任务的预计耗时",
             f"预计剩余 {format_duration(remaining)}",
             "预计完成时间 = 当前时刻 + 预计剩余（队列暂停时显示“已暂停”）",
         ]
+        if all_finished:
+            tips.append("队列已结束：预计完成保留最后一次预测，完成时间是实际结束时间")
+            if self._predicted_finish_at > 0:
+                diff = self._actual_finished_at - self._predicted_finish_at
+                if abs(diff) < 1.0:
+                    tips.append("实际与预计基本一致")
+                else:
+                    tips.append(f"实际比预计{'晚' if diff > 0 else '早'} "
+                                f"{format_duration(abs(diff))}")
         if current_item is not None:
             tips.append(
                 f"当前任务进度 {current_progress * 100:.0f}%，已用 {format_duration(live)}，"
@@ -1512,6 +1581,15 @@ class MainWindow(QMainWindow):
         # 每跑完一批再连一次会让按钮点一下执行多次。
         self._end_run()
         self._normalize_queue_statuses()
+        from app import task_queue as queue_mod
+        all_finished = all(
+            item.status in (queue_mod.DONE, queue_mod.SKIPPED, queue_mod.FAILED)
+            for item in self.items)
+        if all_finished:
+            if self._actual_finished_at <= 0:
+                self._actual_finished_at = time.time()
+        else:
+            self._actual_finished_at = 0.0
         self.persist_queue()
         self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)

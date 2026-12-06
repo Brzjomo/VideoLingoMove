@@ -343,7 +343,8 @@ class TestTorchWheelRetention(unittest.TestCase):
     """
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        # 下载线程可能比测试晚一拍落盘；Windows 上 rm 目录会偶发“不是空的”。
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self._tmp.cleanup)
         self.dir = pathlib.Path(self._tmp.name) / "_downloads"
         self.dir.mkdir(parents=True)

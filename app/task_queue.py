@@ -4,6 +4,8 @@
 外加列表要显示的媒体时长与预计耗时（v4.3.25；估算细节见 app/duration_estimate.py）。
 启动时恢复为历史状态；`running` 视为上次异常退出，恢复成 `pending`（不自动开跑）。
 旧队列里若有 macOS `._*` 元数据条目，读取时直接丢弃（它们不是视频）。
+队列级还会保存 `finished_at`（实际完成时间）和 `estimated_finish_at`（最后一次预计完成），
+用于结束后对比预计偏差；读取时用 `load_queue_state()` 一并返回。
 """
 
 from __future__ import annotations
@@ -88,14 +90,16 @@ def queue_path(path: str | os.PathLike | None = None) -> Path:
     return Path(path or QUEUE_PATH)
 
 
-def load_queue(path: str | os.PathLike | None = None) -> List[QueueItem]:
+def load_queue_state(path: str | os.PathLike | None = None
+                     ) -> tuple[List[QueueItem], dict]:
+    """读取条目与队列级时间元数据（完成时间/最后预计完成时间）。"""
     target = queue_path(path)
     if not target.is_file():
-        return []
+        return [], {}
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], {}
     items = []
     for entry in data.get("items", []) if isinstance(data, dict) else []:
         if not isinstance(entry, dict) or not entry.get("path"):
@@ -103,7 +107,18 @@ def load_queue(path: str | os.PathLike | None = None) -> List[QueueItem]:
         if _is_ignored_queue_path(str(entry.get("path", ""))):
             continue  # 旧版本可能把 macOS 的 ._xxx.mp4 当成视频入队
         items.append(QueueItem.from_dict(_migrate_legacy_no_speech(entry)))
-    return items
+    meta = {}
+    if isinstance(data, dict):
+        for key in ("finished_at", "estimated_finish_at"):
+            try:
+                meta[key] = float(data.get(key) or 0)
+            except (TypeError, ValueError):
+                meta[key] = 0.0
+    return items, meta
+
+
+def load_queue(path: str | os.PathLike | None = None) -> List[QueueItem]:
+    return load_queue_state(path)[0]
 
 
 NO_SPEECH_REASON = "未检测到人声/字幕文本（可能是纯音乐或静音）"
@@ -142,10 +157,16 @@ def _is_ignored_queue_path(path: str) -> bool:
         return name.startswith("._") or name in {".ds_store", "thumbs.db", "desktop.ini"}
 
 
-def save_queue(items: List[QueueItem], path: str | os.PathLike | None = None) -> None:
+def save_queue(items: List[QueueItem], path: str | os.PathLike | None = None,
+               *, finished_at: float | None = None,
+               estimated_finish_at: float | None = None) -> None:
     target = queue_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = {"items": [item.as_dict() for item in items]}
+    if finished_at:
+        payload["finished_at"] = float(finished_at)
+    if estimated_finish_at:
+        payload["estimated_finish_at"] = float(estimated_finish_at)
     fd, tmp = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
