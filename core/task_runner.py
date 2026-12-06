@@ -46,6 +46,11 @@ class TaskRunner:
     current_label: str = ""
     error_msg: str = ""
     skip_reason: str = ""
+    #: 当前步骤内部的进度（0~1）；长步骤（配音）会按 TTS 组数上报，None 表示未知
+    subprogress: Optional[float] = None
+    step_started_at: float = 0.0
+    step_paused_total: float = 0.0
+    _step_pause_started: float = 0.0
     paused_for_review: bool = False  # 由"等待人工确认"触发的暂停（区分于用户手动暂停）
 
     # 内部状态
@@ -104,6 +109,18 @@ class TaskRunner:
         runner.pause(for_review=True)
         return True
 
+    @classmethod
+    def report_subprogress(cls, fraction: float) -> None:
+        """当前步骤内部进度（如配音 291/715）；没有活跃 runner 时静默忽略。"""
+        runner = cls._current
+        if runner is None or runner.state != "running":
+            return
+        try:
+            value = float(fraction)
+        except (TypeError, ValueError):
+            return
+        runner.subprogress = max(0.0, min(1.0, value))
+
     # ------ 控制接口 ------
 
     def start(self, steps: List[Tuple[str, Callable]]):
@@ -128,6 +145,10 @@ class TaskRunner:
         self.current_label = ""
         self.error_msg = ""
         self.skip_reason = ""
+        self.subprogress = None
+        self.step_started_at = 0.0
+        self.step_paused_total = 0.0
+        self._step_pause_started = 0.0
         self.paused_for_review = False
         self._stop_event.clear()
         if start_paused:
@@ -143,12 +164,19 @@ class TaskRunner:
     def pause(self, for_review: bool = False):
         # idle 也允许：调用方可能想在 start() 之前就带着暂停启动
         if self.state in ("idle", "running"):
+            if (self.state == "running" and self.step_started_at > 0
+                    and self._step_pause_started <= 0):
+                self._step_pause_started = time.time()
             self._pause_event.clear()
             self.paused_for_review = for_review
             self.state = "paused"
 
     def resume(self):
         if self.state == "paused":
+            if self._step_pause_started > 0:
+                self.step_paused_total += max(
+                    0.0, time.time() - self._step_pause_started)
+                self._step_pause_started = 0.0
             self._pause_event.set()
             self.paused_for_review = False
             self.state = "running"
@@ -182,6 +210,10 @@ class TaskRunner:
             self.current_label = ""
             self.error_msg = ""
             self.skip_reason = ""
+            self.subprogress = None
+            self.step_started_at = 0.0
+            self.step_paused_total = 0.0
+            self._step_pause_started = 0.0
             self.paused_for_review = False
             self._steps = []
             self._thread = None
@@ -201,14 +233,28 @@ class TaskRunner:
 
     @property
     def progress(self) -> float:
-        """0.0 ~ 1.0；未完成的当前步骤只算半步，避免最后一步（如配音）一开始就 100%。"""
+        """0.0 ~ 1.0；步骤内部有细进度时用细进度，否则按半步估算。"""
         if self.total_steps == 0:
             return 0.0
         if self.state in ("completed", "skipped"):
             return 1.0
         if self.current_step < 0:
             return 0.0
-        return min((self.current_step + 0.5) / self.total_steps, 1.0)
+        # 无细进度时按半步；有细进度时从半步平滑走到整步结束，
+        # 避免刚进入配音（291/715）时进度条从 91.7% 突然掉到 83%。
+        fraction = 0.5 if self.subprogress is None else 0.5 + 0.5 * self.subprogress
+        return min((self.current_step + fraction) / self.total_steps, 1.0)
+
+    @property
+    def step_elapsed(self) -> float:
+        """当前步骤已用时间（扣掉暂停）；未开始/已结束时为 0。"""
+        if self.step_started_at <= 0 or self.state not in ("running", "paused"):
+            return 0.0
+        now = time.time()
+        paused = self.step_paused_total
+        if self._step_pause_started > 0:
+            paused += now - self._step_pause_started
+        return max(0.0, now - self.step_started_at - paused)
 
     # ------ 内部实现 ------
 
@@ -229,6 +275,10 @@ class TaskRunner:
 
                 self.current_step = i
                 self.current_label = label
+                self.subprogress = None
+                self.step_started_at = time.time()
+                self.step_paused_total = 0.0
+                self._step_pause_started = 0.0
                 func()
 
             self.state = "completed"

@@ -455,6 +455,11 @@ def main() -> int:
                 assert window._current_remaining(180, 221, 0.92) > 0
                 assert window._current_remaining(180, 300, 0.0) > 0
                 assert window._current_remaining(180, 100, 0.5) > 0
+                # 配音 291/715 ≈ 40.7%，步骤已用 200s → 剩余约 291s
+                dub_remaining = window._current_remaining(
+                    180, 600, 0.92, step_elapsed=200, step_progress=0.407,
+                    is_last_step=True)
+                assert abs(dub_remaining - 200 * 0.593 / 0.407) < 1.0, dub_remaining
 
                 videos = Path(tmp) / "videos"
                 videos.mkdir()

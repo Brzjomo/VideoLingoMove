@@ -90,6 +90,29 @@ class TestRunnerPreStartControls(unittest.TestCase):
             runner.wait(2)
 
 
+class TestRunnerSubprogress(unittest.TestCase):
+    def test_report_subprogress_inside_last_step(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def step():
+            TaskRunner.report_subprogress(0.5)
+            started.set()
+            release.wait(5)
+
+        runner = TaskRunner()
+        runner.start([("配音（副音轨）", step)])
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertEqual(runner.subprogress, 0.5)
+            # 单步任务：0.5 基础半步 + 0.5×细进度 = 0.75，而不是旧版固定 0.5
+            self.assertAlmostEqual(runner.progress, 0.75, places=3)
+            self.assertGreaterEqual(runner.step_elapsed, 0.0)
+        finally:
+            release.set()
+            runner.wait(2)
+
+
 class TestRunnerSkip(unittest.TestCase):
     def test_skip_task_is_not_an_error(self):
         runner = TaskRunner()

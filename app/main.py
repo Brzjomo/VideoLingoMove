@@ -165,7 +165,18 @@ class QueueWorker(QThread):
                 self.updated.emit(index, {"status": queue_mod.RUNNING})
 
                 def progress(fraction, label, _index=index):
-                    self.updated.emit(_index, {"progress": fraction, "label": label})
+                    runner = self._runner
+                    raw = getattr(runner, "subprogress", None) if runner else None
+                    self.updated.emit(_index, {
+                        "progress": fraction,
+                        "label": label,
+                        # 步骤内细进度（配音 291/715）；-1 表示当前步骤没有
+                        "subprogress": -1.0 if raw is None else float(raw),
+                        "step_elapsed": float(getattr(runner, "step_elapsed", 0.0) or 0.0)
+                        if runner else 0.0,
+                        "step_index": int(getattr(runner, "current_step", -1)) if runner else -1,
+                        "total_steps": int(getattr(runner, "total_steps", 0)) if runner else 0,
+                    })
 
                 try:
                     kwargs = dict(progress=progress, log=self.log.emit,
@@ -397,6 +408,10 @@ class MainWindow(QMainWindow):
         self._run_started_at = 0.0
         self._run_paused_total = 0.0
         self._run_paused_since = 0.0
+        self._subprogress = -1.0
+        self._step_elapsed = 0.0
+        self._step_index = -1
+        self._total_steps = 0
         self.summary_timer = QTimer(self)
         self.summary_timer.setInterval(1000)
         self.summary_timer.timeout.connect(self.update_queue_summary)
@@ -1104,6 +1119,26 @@ class MainWindow(QMainWindow):
             bar = self.table.cellWidget(row, 3)
             if isinstance(bar, QProgressBar):
                 bar.setValue(int(float(data["progress"]) * 100))
+        if "subprogress" in data:
+            try:
+                self._subprogress = float(data.get("subprogress"))
+            except (TypeError, ValueError):
+                self._subprogress = -1.0
+        if "step_elapsed" in data:
+            try:
+                self._step_elapsed = max(0.0, float(data.get("step_elapsed") or 0))
+            except (TypeError, ValueError):
+                self._step_elapsed = 0.0
+        if "step_index" in data:
+            try:
+                self._step_index = int(data.get("step_index"))
+            except (TypeError, ValueError):
+                self._step_index = -1
+        if "total_steps" in data:
+            try:
+                self._total_steps = int(data.get("total_steps") or 0)
+            except (TypeError, ValueError):
+                self._total_steps = 0
         if "label" in data and item.status != queue_mod.PAUSED:
             self.table.item(row, 2).setText(str(data["label"]))
         if "elapsed" in data and index != self._redub_row:
@@ -1264,6 +1299,10 @@ class MainWindow(QMainWindow):
         self._run_started_at = time.time()
         self._run_paused_total = 0.0
         self._run_paused_since = 0.0
+        self._subprogress = -1.0
+        self._step_elapsed = 0.0
+        self._step_index = -1
+        self._total_steps = 0
         # 失败/停止过的条目可能还留着上一次的 seconds；重试开始时先清掉，
         # 否则总计里的“实际耗时 + 本次实时耗时”会重复计算。
         if item.seconds:
@@ -1283,6 +1322,10 @@ class MainWindow(QMainWindow):
         self._run_started_at = 0.0
         self._run_paused_total = 0.0
         self._run_paused_since = 0.0
+        self._subprogress = -1.0
+        self._step_elapsed = 0.0
+        self._step_index = -1
+        self._total_steps = 0
 
     def _live_elapsed(self) -> float:
         """当前运行项从开始到现在的实际耗时（扣掉暂停时间）。"""
@@ -1302,16 +1345,25 @@ class MainWindow(QMainWindow):
         return max(0.0, now - self._run_started_at - paused)
 
     def _current_remaining(self, estimate: float, live: float,
-                           progress: float) -> float:
+                           progress: float, *,
+                           step_elapsed: float = 0.0,
+                           step_progress: float = -1.0,
+                           is_last_step: bool = False) -> float:
         """当前项剩余耗时：超过原预估后按实际进度外推，而不是归零。
 
-        进度来自 `TaskRunner` 的“当前步骤 + 半步”比例；它是粗粒度的，所以只在
-        已用时间超过原预估时优先用实际速率，否则保留原预估剩余（保守）。外推
-        结果限幅，避免刚开始第一步时算出几小时的荒唐 ETA。
+        如果最后一步（配音）能拿到“已合成组数/总组数”的细进度，就直接用
+        该步骤自己的已用时间和细进度外推；否则退回步骤进度/原预估。
         """
         estimate = max(0.0, float(estimate or 0))
         live = max(0.0, float(live or 0))
         progress = max(0.0, min(1.0, float(progress or 0)))
+        step_elapsed = max(0.0, float(step_elapsed or 0))
+        step_progress = float(step_progress or -1.0)
+        if (is_last_step and step_elapsed > 0
+                and 0.02 <= step_progress <= 1.0):
+            if step_progress >= 0.999:
+                return 0.0
+            return step_elapsed * (1.0 - step_progress) / step_progress
         rate = 0.0
         if progress >= 0.02 and live > 0:
             rate = live * (1.0 - progress) / progress
@@ -1352,8 +1404,13 @@ class MainWindow(QMainWindow):
                         current_progress = max(0.0, min(1.0, bar.value() / 100.0))
                 break
         current_estimate = float(current_item.estimate or 0) if current_item else 0.0
+        is_last_step = (self._step_index >= 0 and self._total_steps > 0
+                        and self._step_index == self._total_steps - 1)
         current_remaining = (self._current_remaining(
-            current_estimate, live, current_progress) if current_item else 0.0)
+            current_estimate, live, current_progress,
+            step_elapsed=self._step_elapsed,
+            step_progress=self._subprogress,
+            is_last_step=is_last_step) if current_item else 0.0)
         # 当前项实际比原预估慢时，后续未完成项也按同一速度系数放大（限幅）。
         slowdown = 1.0
         if current_item is not None and current_estimate > 0:
@@ -1435,6 +1492,12 @@ class MainWindow(QMainWindow):
             tips.append(
                 f"当前任务进度 {current_progress * 100:.0f}%，已用 {format_duration(live)}，"
                 f"按实际进度外推剩余 {format_duration(current_remaining)}")
+            if (is_last_step and self._subprogress >= 0
+                    and self._step_elapsed > 0):
+                tips.append(
+                    f"最后一步细进度 {self._subprogress * 100:.0f}%，"
+                    f"步骤已用 {format_duration(self._step_elapsed)}，"
+                    f"按已完成组数外推剩余")
         if slowdown > 1.01:
             tips.append(f"后续任务按当前实际速度系数 ×{slowdown:.2f} 校正")
         if paused:

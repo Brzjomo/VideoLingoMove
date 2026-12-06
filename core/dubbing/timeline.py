@@ -18,6 +18,7 @@ import soundfile as sf
 from core.config_utils import get_source_language, load_key_or
 from core.subtitle_limits import measure
 from core.subprocess_utils import run_hidden
+from core.task_runner import TaskRunner
 
 from .ming import MingProvider, TTSError
 from .reference import extract_reference, resolve_voice
@@ -858,6 +859,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     f"{trimmed_duration:.2f}s"
                     + ("（缓存）" if cached else "")
                     + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
+            # 让队列用“已合成组数/总组数”算配音剩余，而不是只靠步骤数。
+            # 留 1% 给最后的对齐/拼轨，避免最后一组刚完成就显示剩余 0。
+            TaskRunner.report_subprogress(
+                min(0.99, (index + 1) / max(1, len(groups))))
         _save_tts_manifest(DUB_DIR, voice_key, used_cache)
         if cache_dir and cache_hits:
             log(f"TTS 复用：{cache_hits}/{len(groups)} 组未变，跳过合成")
