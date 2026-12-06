@@ -1,5 +1,29 @@
 # 更新日志
 
+## v4.3.26 — 2026-12-06
+
+处理时长预估/完成时间的准确性修正，以及无人声视频、macOS 元数据、中文路径解码的修复。
+
+- **配音最后一步按组数预估**：`TaskRunner` 支持步骤内细进度；配音每合成一组调用
+  `report_subprogress((i+1)/N)`，总计行用「配音已用时间 × 剩余组数 / 已完成组数」
+  外推剩余，不再因步骤进度固定而每秒漂移；中途暂停的步骤时间也会扣除。
+- **超时后不再把剩余归零**：当前项实际耗时超过原预估时，按当前进度外推剩余时间，
+  并给后续未完成项乘实际速度系数（限幅 2.5×）；悬停总计行可看当前进度、已用时间、
+  外推剩余和速度系数。
+- **无语音视频正确处理**：有音轨但没有人声（纯音乐/静音）时，ASR 返回空 segments
+  不再触发 `KeyError: 'text'`；新增 `SkipTask`/`已跳过` 状态，不当作失败、不进入重试、
+  不计入估算历史，产物归档到 `results/<名>_skipped/`，状态提示写明原因；
+  旧队列里因空 ASR 报 `KeyError: 'text'` 的失败项，启动时会自动迁移为「已跳过」。
+- **忽略 macOS 元数据文件**：拖入从 macOS 拷贝的课程目录时，`._Overview.mp4` 这类
+  AppleDouble 文件以前会被当成视频入队（ffprobe 读不出时长，列表显示 `-`）；
+  现在 `app/ingest.py` 在入队时过滤 `._*`、`__MACOSX/`，`load_queue()` 也会在恢复
+  旧队列时丢掉这类条目。
+- **中文路径解码**：ffprobe/ffmpeg 的 stderr 改为 `encoding="utf-8", errors="replace"`，
+  避免 Windows 默认 GBK 解码含 `–` 的目录名时抛 `UnicodeDecodeError`。
+- 新增 `test_no_speech` / `test_task_runner` 细进度等回归用例；全量 559 例测试通过。
+
+---
+
 ## v4.3.25 — 2026-12-05
 
 队列列表新增「视频时长」「处理速度」「预计耗时」三列，并加入后台自动时长估算。
@@ -10,12 +34,6 @@
 - **底部总计新增**：在「总耗时」旁显示「预计总耗时」和「预计完成时间」，每秒动态刷新；
   处理中的条目按实时 elapsed（扣掉暂停时间）计算剩余，进度正常时完成时间保持稳定；
   队列暂停时显示「已暂停」，有未估算项时用 `≥` / 「待估算」标明下限。
-- **配音最后一步按组数预估**：`TaskRunner` 支持步骤内细进度；配音每合成一组调用
-  `report_subprogress((i+1)/N)`，总计行用「配音已用时间 × 剩余组数 / 已完成组数」
-  外推剩余，不再因步骤进度固定而每秒漂移；中途暂停的步骤时间也会扣除。
-- **超时后不再把剩余归零**：当前项实际耗时超过原预估时，按当前进度外推剩余时间，
-  并给后续未完成项乘实际速度系数（限幅 2.5×）；悬停总计行可看当前进度、已用时间、
-  外推剩余和速度系数。
 - **清理安全性**：估算历史在 `.state/estimate_history.json`；设置页「清理转录缓存」
   （`.cache/asr`）与「清空结果目录」（`results/`）都不会删除它。
 - **预计耗时**：新增 `app/duration_estimate.py`，把历史成功任务记到
@@ -30,16 +48,6 @@
 - `app/engine.py` 记录每个步骤的真实耗时、媒体时长、原文字数和配音步骤耗时（写入
   `task.json`），并通过 `on_text` 回调把真实字数实时交给界面。
 - `app/task_queue.py` 的 `QueueItem` 增加时长/字数/估算字段，兼容旧 `queue.json`。
-- **无语音视频正确处理**：有音轨但没有人声（纯音乐/静音）时，ASR 返回空 segments
-  不再触发 `KeyError: 'text'`；新增 `SkipTask`/`已跳过` 状态，不当作失败、不进入重试、
-  不计入估算历史，产物归档到 `results/<名>_skipped/`，状态提示写明原因；
-  旧队列里因空 ASR 报 `KeyError: 'text'` 的失败项，启动时会自动迁移为「已跳过」。
-- **忽略 macOS 元数据文件**：拖入从 macOS 拷贝的课程目录时，`._Overview.mp4` 这类
-  AppleDouble 文件以前会被当成视频入队（ffprobe 读不出时长，列表显示 `-`）；
-  现在 `app/ingest.py` 在入队时过滤 `._*`、`__MACOSX/`，`load_queue()` 也会在恢复
-  旧队列时丢掉这类条目。
-- **中文路径解码**：ffprobe/ffmpeg 的 stderr 改为 `encoding="utf-8", errors="replace"`，
-  避免 Windows 默认 GBK 解码含 `–` 的目录名时抛 `UnicodeDecodeError`。
 - 新增 `tests/test_duration_estimate.py`；`test_queue` / `test_engine` / Qt 冒烟
   （新增 `estimate-columns` 用例）/ `test_ingest` / `test_media_input` 同步扩展。
 - 全量测试通过；README 与队列接口文档更新。
