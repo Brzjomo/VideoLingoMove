@@ -109,6 +109,12 @@ PROBES_PER_WINDOW = 3
 # probes (same language) heard. Retry once in RETRY_WINDOW_SECONDS windows, then fail.
 REPEAT_MIN_CHARS = 40
 REPEAT_COVERAGE = 0.5
+# 整块复读（同一段内容循环念多遍）不会命中上面的短周期正则：那类循环里每个句子都会
+# 原样出现 3 次以上，于是再按“重复句子覆盖的字符占比”判一次。实测事故窗口：
+# 同一 13 句的段落循环 7 次，覆盖率 0.90；其余 15 个正常窗口都是 0.00。
+REPEAT_SENTENCE_MIN_CHARS = 8
+REPEAT_SENTENCE_MIN_COUNT = 3
+REPEAT_SENTENCE_COVERAGE = 0.5
 PROBE_MIN_CHARS = 30
 PROBE_COVERAGE = 0.5
 RETRY_WINDOW_SECONDS = 60
@@ -124,6 +130,7 @@ CROSS_LANGUAGE_COVERAGE = 0.25
 REPROBE_SECONDS = 10
 REPROBES_PER_WINDOW = 6
 _REPEATED_UNIT = re.compile(r"(.{1,40}?)\1{3,}", re.S)
+_SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
 MAX_WORD_LENGTH = 30  # process_transcription drops longer words
 
 MODELS = {
@@ -333,13 +340,38 @@ def _normalized(text):
     return "".join(ch for ch in (text or "").lower() if ch.isalnum())
 
 
+def repeated_sentence_share(text):
+    """同一句（≥8 个字母/数字）出现 3+ 次时，这些句子覆盖的字符占比。
+
+    整段复读时模型会把同一块内容写很多遍（措辞基本一致），单个短周期正则抓不到；
+    用句子级重复率可以稳定识别（正常转录几乎为 0）。
+    """
+    total = len(_normalized(text))
+    if total < REPEAT_MIN_CHARS:
+        return 0.0
+    counts, sizes = Counter(), {}
+    for sentence in _SENTENCE_END.split(text or ""):
+        norm = _normalized(sentence)
+        if len(norm) >= REPEAT_SENTENCE_MIN_CHARS:
+            counts[norm] += 1
+            sizes[norm] = len(norm)
+    repeated = sum(sizes[sentence] * count for sentence, count in counts.items()
+                   if count >= REPEAT_SENTENCE_MIN_COUNT)
+    return repeated / total
+
+
 def is_repetitive(text):
-    """A unit of 1-40 letters/digits repeated 4+ times in a row covers half the transcript."""
+    """A unit of 1-40 letters/digits repeated 4+ times in a row covers half the transcript.
+
+    也覆盖“整块内容循环复读”：同一批句子反复出现，覆盖 ≥50% 的转录字符。
+    """
     norm = _normalized(text)
     if len(norm) < REPEAT_MIN_CHARS:
         return False
     longest = max((m.end() - m.start() for m in _REPEATED_UNIT.finditer(norm)), default=0)
-    return longest >= REPEAT_COVERAGE * len(norm)
+    if longest >= REPEAT_COVERAGE * len(norm):
+        return True
+    return repeated_sentence_share(text) >= REPEAT_SENTENCE_COVERAGE
 
 
 def degeneration(text, heard=()):

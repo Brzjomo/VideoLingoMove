@@ -288,6 +288,25 @@ def _unit_from_span(text: str, words: List[Dict[str, Any]], owners: List[int],
     }
 
 
+def _retime_units_by_width(units: List[Dict[str, Any]], start: float, end: float) -> None:
+    """词时间不可信时，按文本长度把整段时长重新分配给各句（单调、不重叠）。
+
+    对齐器在“复读/超长文本”上会给大量词同一个时间戳，句子单元就会全部落在几毫秒里
+    （旧行为是每个单元强行 +0.01s，于是字幕出现 3–20ms 的时长，配音随之整体后移）。
+    这种情况按字符数比例铺满整段时间轴，至少保证每条字幕可读、顺序正确。
+    """
+    span = max(0.05, float(end) - float(start))
+    weights = [max(1, len(str(unit.get("text") or ""))) for unit in units]
+    total = float(sum(weights)) or 1.0
+    elapsed = 0.0
+    for unit, weight in zip(units, weights):
+        unit["start"] = round(float(start) + span * elapsed / total, 3)
+        elapsed += weight
+        unit["end"] = round(float(start) + span * elapsed / total, 3)
+    if units and units[-1]["end"] <= units[-1]["start"]:
+        units[-1]["end"] = round(units[-1]["start"] + 0.01, 3)
+
+
 def _utterance_units(utterance: Dict[str, Any]) -> List[Dict[str, Any]]:
     """把一个 ASR 段拆成带真实词级时间的句子单元。"""
     text = str(utterance.get("text") or "")
@@ -305,6 +324,14 @@ def _utterance_units(utterance: Dict[str, Any]) -> List[Dict[str, Any]]:
             current["start"] = previous["end"]
         if current["end"] <= current["start"]:
             current["end"] = current["start"] + 0.01
+    # 词时间整体失效（大量句子被压到 10ms）：按文本长度重新分配整段时长。
+    collapsed = sum(1 for unit in units if unit["end"] - unit["start"] <= 0.05)
+    if len(units) >= 3 and collapsed >= max(2, int(len(units) * 0.3)):
+        console.print(
+            f"[yellow]⚠️ utterance {utterance.get('id')} 的词时间异常"
+            f"（{collapsed}/{len(units)} 句 ≤50ms），按文本长度重新分配时长[/yellow]")
+        _retime_units_by_width(units, float(utterance.get("start", 0.0)),
+                               float(utterance.get("end", 0.0)))
     return units
 
 

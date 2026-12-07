@@ -62,6 +62,34 @@ class TestSentenceUnits(unittest.TestCase):
                             for group in groups))
 
 
+class TestDegenerateWordTimes(unittest.TestCase):
+    """对齐器把整段词压到同一时间戳时，字幕时长要按文本重新分配。"""
+
+    def test_collapsed_word_times_are_redistributed_by_text(self):
+        text = " ".join(f"Sentence number {index} is right here." for index in range(12))
+        words = [{"word": token, "start": 100.0, "end": 100.0} for token in text.split()]
+        utterance = {"id": 7, "text": text, "start": 100.0, "end": 160.0,
+                     "words": words}
+        units = um._utterance_units(utterance)
+        self.assertEqual(len(units), 12)
+        self.assertAlmostEqual(units[0]["start"], 100.0, places=3)
+        self.assertAlmostEqual(units[-1]["end"], 160.0, places=3)
+        durations = [unit["end"] - unit["start"] for unit in units]
+        self.assertGreater(min(durations), 3.0)  # 60s / 12 句 ≈ 5s
+        self.assertAlmostEqual(sum(durations), 60.0, places=2)
+        for previous, current in zip(units, units[1:]):
+            self.assertLessEqual(current["start"], current["end"])
+            self.assertAlmostEqual(current["start"], previous["end"], places=3)
+
+    def test_normal_word_times_are_not_retimed(self):
+        text = "Hello world. Second sentence here."
+        words = _words(text)
+        utterance = {"id": 0, "text": text, "start": 10.0, "end": 11.0, "words": words}
+        units = um._utterance_units(utterance)
+        self.assertAlmostEqual(units[0]["start"], words[0]["start"])
+        self.assertAlmostEqual(units[0]["end"], words[1]["end"])
+
+
 class TestTranslateFallback(unittest.TestCase):
     def test_batch_failure_splits_recursively(self):
         units = [{"text": f"sentence {index}"} for index in range(4)]

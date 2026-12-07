@@ -35,5 +35,45 @@ class TestQwenLanguageFallback(unittest.TestCase):
         update.assert_not_called()
 
 
+class TestQwenRepetitionDetection(unittest.TestCase):
+    """整块复读（同一批句子循环多遍）要被判为退化，触发 60s 窗口重试。"""
+
+    BLOCK = [
+        "So I'm also playing around this veins layer that's here.",
+        "So I'm changing the scale and orientation of those.",
+        "To get some free nicks in my wood, which I think is really cool.",
+        "So that's an awesome thing that I just found in the smart material.",
+        "All right, turn my wood rough back on, seeing how they play together.",
+        "Creating a new fill layer inside my wood folder for the grout.",
+        "So for this to show up inside of my wood folder, I add a color selection.",
+        "Then I have to make sure that my grout within that folder is masked correctly.",
+        "So to do that, I'll again add a black mask and a color selection.",
+    ]
+
+    def test_long_block_loop_is_flagged(self):
+        text = " ".join(self.BLOCK * 7)
+        self.assertGreaterEqual(qwen_asr.repeated_sentence_share(text), 0.5)
+        self.assertTrue(qwen_asr.is_repetitive(text))
+        reason = qwen_asr.degeneration(text)
+        self.assertIsNotNone(reason)
+        self.assertIn("repeats", reason)
+
+    def test_normal_transcript_is_not_flagged(self):
+        text = " ".join(
+            f"This is sentence number {index} about texturing a character in Substance Painter."
+            for index in range(60))
+        self.assertEqual(qwen_asr.repeated_sentence_share(text), 0.0)
+        self.assertFalse(qwen_asr.is_repetitive(text))
+        self.assertIsNone(qwen_asr.degeneration(text))
+
+    def test_sentence_repeated_twice_is_still_normal(self):
+        text = ("This is a normal sentence about the material. "
+                "It is repeated once more below. "
+                "This is a normal sentence about the material. "
+                "Then we continue with completely different content about painting.")
+        self.assertLess(qwen_asr.repeated_sentence_share(text), 0.5)
+        self.assertFalse(qwen_asr.is_repetitive(text))
+
+
 if __name__ == "__main__":
     unittest.main()

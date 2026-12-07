@@ -810,7 +810,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     used_cache: Dict[str, Dict[str, Any]] = {}
     cache_hits = 0
     if cache:
-        log(f"TTS 缓存：找到 {len(cache)} 条可复用片段（{cache_root}）")
+        sources = str(cache_root)
+        if cache_dir:
+            sources += f" + {cache_dir}"
+        log(f"TTS 缓存：找到 {len(cache)} 条可复用片段（{sources}）")
 
     rows = _load_rows()
     video_duration = _media_duration(Path(media))
