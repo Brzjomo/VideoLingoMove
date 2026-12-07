@@ -130,5 +130,74 @@ class TestRunnerSkip(unittest.TestCase):
         self.assertEqual(runner.progress, 1.0)
 
 
+class TestCancelCheckpoints(unittest.TestCase):
+    """步骤内部的 check_cancel() 检查点：暂停要真的停住，停止要能脱身。
+
+    配音（TTS）以前整段循环没有检查点，点暂停只会改界面状态、TTS 继续合成到
+    整段结束；这里的语义就是修复后的契约。
+    """
+
+    def test_pause_inside_step_blocks_and_resume_continues(self):
+        import easy_util as eu
+
+        ticks = []
+        started = threading.Event()
+        finished = threading.Event()
+
+        def step():
+            for index in range(200):
+                eu.check_cancel()
+                ticks.append(index)
+                started.set()
+                time.sleep(0.01)
+            finished.set()
+
+        runner = TaskRunner()
+        runner.start([("配音（副音轨）", step)])
+        try:
+            self.assertTrue(started.wait(2))
+            runner.pause()
+            time.sleep(0.2)
+            frozen = len(ticks)
+            self.assertEqual(runner.state, "paused")
+            time.sleep(0.2)
+            self.assertEqual(len(ticks), frozen, "暂停后步骤内部循环必须停住")
+            runner.resume()
+            self.assertTrue(finished.wait(10))
+            self.assertTrue(runner.wait(5))
+            self.assertEqual(runner.state, "completed")
+            self.assertGreater(len(ticks), frozen)
+        finally:
+            runner.stop()
+            runner.wait(2)
+
+    def test_stop_inside_step_stops_runner(self):
+        import easy_util as eu
+
+        ticks = []
+        started = threading.Event()
+
+        def step():
+            for index in range(1000):
+                eu.check_cancel()
+                ticks.append(index)
+                started.set()
+                time.sleep(0.01)
+
+        runner = TaskRunner()
+        runner.start([("配音（副音轨）", step)])
+        try:
+            self.assertTrue(started.wait(2))
+            runner.stop()
+            self.assertTrue(runner.wait(5))
+            self.assertEqual(runner.state, "stopped")
+            count = len(ticks)
+            time.sleep(0.1)
+            self.assertEqual(len(ticks), count, "停止后不应继续合成")
+        finally:
+            runner.stop()
+            runner.wait(2)
+
+
 if __name__ == "__main__":
     unittest.main()

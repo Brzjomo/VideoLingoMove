@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import soundfile as sf
 
+import easy_util as eu
 from core.config_utils import get_source_language, load_key_or
 from core.subtitle_limits import measure
 from core.subprocess_utils import run_hidden
@@ -875,6 +876,8 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         _tts_cache_key(_tts_text(str(group["Translation"])), voice_key) not in cache
         for group in groups)
     try:
+        # 暂停：在启动引擎前也能停住；停止：直接抛 StopTask（还没开始合成，无损失）
+        eu.check_cancel()
         if need_tts:
             provider.start()
         else:
@@ -883,6 +886,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         trimmed_paths: List[Path] = []
         clip_gains: List[float] = []
         for index, group in enumerate(groups):
+            # 暂停时在这里阻塞、停止时抛 StopTask：当前这一句已经合成完（上一轮），
+            # 所以“暂停/停止”都表现为「做完当前这句再停」；已完成的片段会在
+            # finally 里落盘到 TTS 缓存，下次继续时直接复用，不会重配。
+            eu.check_cancel()
             text = _tts_text(str(group["Translation"]))
             raw = DUB_DIR / f"clip_{index:04d}.wav"
             window = max(0.05, float(group["end"]) - float(group["start"]))
@@ -943,6 +950,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
             log(f"TTS 复用：{cache_hits}/{len(groups)} 组未变，跳过合成")
         scheduled = _schedule_timing(groups, durations, max_speedup, video_duration)
         for index, (trimmed, timing) in enumerate(zip(trimmed_paths, scheduled)):
+            eu.check_cancel()  # 变速/对齐阶段也能暂停（每段十几毫秒，检查点很细）
             fitted = DUB_DIR / f"clip_{index:04d}_fit.wav"
             _fit_audio(trimmed, fitted, timing["ratio"], clip_gains[index])
             timing["audio"] = str(fitted)
@@ -956,6 +964,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
 
     adjusted = _adjust_subtitles(groups, scheduled)
     _write_srt(adjusted, DUB_DIR / "dub.srt")
+    eu.check_cancel()  # 拼接整轨前也可暂停/停止（此时所有片段都已缓存）
     sample_rate = provider.sample_rate or 44100
     dub_wav = DUB_DIR / "dub.wav"
     total = _assemble(scheduled, sample_rate, dub_wav)
@@ -984,6 +993,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
 
     overwrite = (bool(load_key_or("dubbing.overwrite_source", False))
                  if overwrite is None else bool(overwrite))
+    eu.check_cancel()  # 写回视频前最后一道闸：避免暂停后仍改动源文件
     if overwrite:
         # 先写临时文件再替换，避免 ffmpeg 读写同一路径
         output = Path(media).with_suffix(".dubbing_tmp.mp4")

@@ -592,5 +592,33 @@ for line in sys.stdin:
                 os.chdir(original)
 
 
+class TestDubbingCancelCheckpoints(unittest.TestCase):
+    """配音长循环必须有 check_cancel() 检查点，否则暂停/停止要等整段跑完。"""
+
+    def test_run_dubbing_checks_cancel_in_loops_and_before_mux(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(timeline.run_dubbing))
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "check_cancel"
+        ]
+        self.assertGreaterEqual(len(calls), 5, "合成/对齐/拼轨/混流前后都该有检查点")
+
+        def inside_for(node):
+            for candidate in ast.walk(tree):
+                if isinstance(candidate, ast.For) and any(
+                        child is node for child in ast.walk(candidate)):
+                    return True
+            return False
+
+        self.assertGreaterEqual(
+            sum(1 for call in calls if inside_for(call)), 2,
+            "逐句合成和逐段对齐的循环里必须有检查点")
+
+
 if __name__ == "__main__":
     unittest.main()
