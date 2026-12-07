@@ -1,5 +1,38 @@
 # 更新日志
 
+## v4.3.28 — 2026-12-07
+
+配音稳定性：外置盘掉线、Ming worker 崩溃时不再整条任务白跑。
+
+- **崩溃原因不再丢失**：`core/dubbing/ming.py` 之前把 worker 的 stderr 丢进
+  `DEVNULL`，失败时又去读 `process.stderr`（永远是 `None`），所以任务日志里只剩
+  一句空白的「配音引擎退出：」。现在 stderr 追加写入
+  `output/dubbing/ming_worker.stderr.log`，报错会带上退出码
+  （如 `0xC0000005`，CUDA/torch 原生崩溃）和错误尾段。
+- **worker 崩溃自动重启重试**：合成中 worker 异常退出时，自动重启引擎并重试当前
+  句子（默认 3 次，`dubbing.tts_retry_attempts`），不再因为一次崩溃丢掉已完成的
+  几十分钟配音；返回 JSON error 的业务错误不重试。
+- **卡死看门狗**：单句合成超过 `dubbing.tts_timeout_seconds`（默认 300 秒）或加载
+  模型超过 `dubbing.start_timeout_seconds`（默认 900 秒）即强制结束 worker，
+  按崩溃流程重启重试，避免 GPU 挂死时整晚卡在一句上。
+- **外置盘掉线可等待**：Ming 的 venv/模型/音色目录放在移动硬盘上时，目录暂时不可用
+  会先等待 `dubbing.drive_wait_seconds`（默认 120 秒）再报错，并明确提示
+  「Ming 目录不存在 / Python 不存在（磁盘可能已断开）」，而不是含糊的
+  「Ming 音色不存在：builtin:灵小川」。
+- **TTS 片段持久缓存**：新增 `.cache/tts/<voice_key>/`，每 10 组增量落盘（原子写
+  manifest），失败后重跑/重试会直接复用已合成的句子；`output/` 被清空也不影响。
+  上次结果目录里的旧 manifest 仍会被读取并迁移。全部命中缓存时不启动 TTS 引擎。
+- **重新配音成功提升目录名**：`results/<名>_failed/` 重新配音成功后自动改回
+  `results/<名>/`，队列里的结果路径同步更新，不再出现“已完成但目录带 _failed”。
+- **配音日志进任务日志**：`app/engine.build_steps()` 把 `log` 传给配音步骤，
+  `results/<视频>/details/run.log` 现在会记录音色、引擎启动、每 10 组进度、
+  崩溃与重试，用于事后排查。
+- **配音设置提示**：Ming 目录不可用时，音色下拉框会显示「Ming 目录不可用，请检查
+  磁盘是否断开」并把原因放进 tooltip，而不是只给一个空列表。
+- 新增崩溃重试、超时看门狗、缓存合并、目录不可用提示、目录名提升等 11 个回归用例；全量 571 例测试通过。
+
+---
+
 ## v4.3.27 — 2026-12-06
 
 队列结束后的预计完成对比。

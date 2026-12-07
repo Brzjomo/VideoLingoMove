@@ -21,11 +21,14 @@ from core.subprocess_utils import run_hidden
 from core.task_runner import TaskRunner
 
 from .ming import MingProvider, TTSError
-from .reference import extract_reference, resolve_voice
+from .reference import extract_reference, resolve_voice, wait_for_ming
 
 
 TABLE = Path("output/log/translation_results_for_subtitles.xlsx")
 DUB_DIR = Path("output/dubbing")
+#: TTS 片段持久缓存：放在 output/ 之外，重跑（output/ 会被清空）也能复用。
+#: 目录名用 voice_key 前缀，manifest 里再校验完整 voice_key（模型/音色变了就自动失效）。
+TTS_CACHE_ROOT = Path(".cache") / "tts"
 
 # 可以直接 copy 进 MP4 的音轨编码；其余（PCM / Vorbis / DTS…）单轨转 AAC，
 # 否则成片要么混流失败、要么播放器放不出声。
@@ -735,7 +738,39 @@ def _save_tts_manifest(directory: Path, voice_key: str,
     }
     path = Path(directory) / "manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 原子写：合成过程中随时会落盘，写到一半被崩溃打断也不能把旧 manifest 弄坏
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _store_cache_clip(directory: Path, key: str, source: Path) -> None:
+    """把合成好的片段收进持久缓存（已存在则保留，内容由 voice_key+文本唯一确定）。"""
+    target = Path(directory) / "clips" / f"{key}.wav"
+    if target.is_file():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(source, target)
+    except OSError:
+        pass
+
+
+def _load_tts_cache(cache_root: Path, cache_dir: Optional[Path],
+                    voice_key: str) -> Dict[str, tuple]:
+    """合并「持久缓存」和「上次结果目录」的 TTS manifest。
+
+    返回 key -> (entry, 片段所在目录)。持久缓存优先，结果目录用于兼容旧版本
+    只把 manifest 写进 details/dubbing 的情况。
+    """
+    merged: Dict[str, tuple] = {}
+    roots = [Path(cache_root)]
+    if cache_dir:
+        roots.append(Path(cache_dir))
+    for root in roots:
+        for key, entry in _load_tts_manifest(root, voice_key).items():
+            merged.setdefault(key, (entry, root))
+    return merged
 
 
 def run_dubbing(media: Path, log: Callable[[str], None] = print,
@@ -759,18 +794,23 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     DUB_DIR.mkdir(parents=True, exist_ok=True)
     voice_mode = str(load_key_or("dubbing.voice_mode", "auto") or "auto")
     voice_preset = str(load_key_or("dubbing.voice_preset", "") or "")
+    # Ming 的 venv/模型/音色目录常放在外置盘上（本项目是 M: 的 USB SSD）。
+    # 盘短暂掉线时先等它回来；等不到就给出明确原因，而不是含糊的“音色不存在”。
+    drive_wait = float(load_key_or("dubbing.drive_wait_seconds", 120) or 0)
+    wait_for_ming(repo, python, model, timeout=drive_wait, log=log)
     voice = resolve_voice(Path(media), repo, voice_mode, voice_preset)
     reference_text = voice.get("text", "")
     log(f"音色：{voice.get('ip') or Path(voice.get('audio', '')).name or '自动截取'}"
         f"（{reference_text[:20]}…）")
     voice_key = _voice_cache_key(voice, model)
-    cache = _load_tts_manifest(cache_dir, voice_key)
+    cache_root = TTS_CACHE_ROOT / voice_key[:32]
+    cache = _load_tts_cache(cache_root, cache_dir, voice_key)
     clips_dir = DUB_DIR / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     used_cache: Dict[str, Dict[str, Any]] = {}
     cache_hits = 0
     if cache:
-        log(f"TTS 缓存：找到 {len(cache)} 条可复用片段（{cache_dir}）")
+        log(f"TTS 缓存：找到 {len(cache)} 条可复用片段（{cache_root}）")
 
     rows = _load_rows()
     video_duration = _media_duration(Path(media))
@@ -809,10 +849,33 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     log(f"配音分组：{len(rows)} 条字幕 → {len(groups)} 组")
     trim_lead = float(load_key_or("dubbing.trim_lead", 0.05))
     trim_trail = float(load_key_or("dubbing.trim_trail", 0.08))
-    provider = MingProvider(repo, python, model, device, log=log)
+    provider = MingProvider(
+        repo, python, model, device, log=log,
+        drive_wait=drive_wait,
+        retry_attempts=int(load_key_or("dubbing.tts_retry_attempts", 3) or 3),
+        start_timeout=float(load_key_or("dubbing.start_timeout_seconds", 900) or 0),
+        request_timeout=float(load_key_or("dubbing.tts_timeout_seconds", 300) or 0),
+    )
     scheduled: List[Dict[str, Any]] = []
+
+    def flush_cache() -> None:
+        """增量落盘 TTS 缓存：长时间合成中途崩溃也能复用已完成的片段。"""
+        for directory in (cache_root, DUB_DIR):
+            try:
+                _save_tts_manifest(directory, voice_key, used_cache)
+            except OSError as error:  # noqa: BLE001 - 缓存写失败不应中断配音
+                log(f"[warn] 写入 TTS 缓存失败：{type(error).__name__}: {error}")
+
+    # 全部句子都在缓存里时不必启动 TTS 引擎：省一次模型加载，也能在
+    # Ming 的 venv 暂时不可用（盘慢）时把已合成过的任务直接收尾。
+    need_tts = any(
+        _tts_cache_key(_tts_text(str(group["Translation"])), voice_key) not in cache
+        for group in groups)
     try:
-        provider.start()
+        if need_tts:
+            provider.start()
+        else:
+            log("TTS 缓存全部命中，跳过配音引擎启动")
         durations: List[float] = []
         trimmed_paths: List[Path] = []
         clip_gains: List[float] = []
@@ -821,30 +884,39 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
             raw = DUB_DIR / f"clip_{index:04d}.wav"
             window = max(0.05, float(group["end"]) - float(group["start"]))
             key = _tts_cache_key(text, voice_key)
-            cached = cache.get(key) if cache_dir else None
+            cached = cache.get(key)
             if cached:
-                source_clip = Path(cache_dir) / "clips" / str(cached.get("clip") or "")
+                entry, source_root = cached
+                source_clip = Path(source_root) / "clips" / str(entry.get("clip") or "")
                 if source_clip.is_file():
                     shutil.copy2(source_clip, raw)
-                    duration = float(cached.get("duration") or _audio_duration(raw))
+                    duration = float(entry.get("duration") or _audio_duration(raw))
                     target_clip = clips_dir / f"{key}.wav"
                     if not target_clip.is_file():
                         shutil.copy2(raw, target_clip)
-                    used_cache[key] = {**cached, "clip": f"{key}.wav", "duration": duration}
+                    _store_cache_clip(cache_root, key, raw)
+                    used_cache[key] = {**entry, "clip": f"{key}.wav", "duration": duration}
                     cache_hits += 1
                 else:
                     cached = None
             if not cached:
-                duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
+                duration = provider.synthesize_with_retry(
+                    text, Path(voice["audio"]) if voice.get("audio") else None,
+                    reference_text, raw, task=voice.get("task", "TTS"),
+                    ip=voice.get("ip") or None)
                 if duration > max(10.0, window * 3.0):
                     log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
-                    duration = provider.synthesize(text, Path(voice["audio"]) if voice.get("audio") else None, reference_text, raw, task=voice.get("task", "TTS"), ip=voice.get("ip") or None)
+                    duration = provider.synthesize_with_retry(
+                        text, Path(voice["audio"]) if voice.get("audio") else None,
+                        reference_text, raw, task=voice.get("task", "TTS"),
+                        ip=voice.get("ip") or None)
                     if duration > max(10.0, window * 3.0):
                         raise RuntimeError(
                             f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
                         )
                 clip_name = f"{key}.wav"
                 shutil.copy2(raw, clips_dir / clip_name)
+                _store_cache_clip(cache_root, key, raw)
                 used_cache[key] = {"key": key, "text": text, "clip": clip_name,
                                    "duration": duration}
             trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
@@ -859,12 +931,12 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     f"{trimmed_duration:.2f}s"
                     + ("（缓存）" if cached else "")
                     + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
+                flush_cache()
             # 让队列用“已合成组数/总组数”算配音剩余，而不是只靠步骤数。
             # 留 1% 给最后的对齐/拼轨，避免最后一组刚完成就显示剩余 0。
             TaskRunner.report_subprogress(
                 min(0.99, (index + 1) / max(1, len(groups))))
-        _save_tts_manifest(DUB_DIR, voice_key, used_cache)
-        if cache_dir and cache_hits:
+        if cache_hits:
             log(f"TTS 复用：{cache_hits}/{len(groups)} 组未变，跳过合成")
         scheduled = _schedule_timing(groups, durations, max_speedup, video_duration)
         for index, (trimmed, timing) in enumerate(zip(trimmed_paths, scheduled)):
@@ -876,6 +948,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         log(f"配音对齐：{len(groups)} 组，{changed} 组需变速；平均 {mean_ratio:.2f}×，"
             f"最大偏移 {max((abs(item['drift']) for item in scheduled), default=0.0):.2f}s")
     finally:
+        flush_cache()
         provider.close()
 
     adjusted = _adjust_subtitles(groups, scheduled)

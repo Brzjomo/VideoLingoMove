@@ -145,8 +145,15 @@ def _burn_enabled() -> bool:
     return str(load_key_or("resolution", "0x0")) != "0x0"
 
 
-def build_steps() -> List[Tuple[str, Callable[[], None]]]:
-    """按当前 config 拼步骤；函数在调用时才 import（避免 GUI 启动即加载 torch）。"""
+def build_steps(log: Optional[Callable[[str], None]] = None
+                ) -> List[Tuple[str, Callable[[], None]]]:
+    """按当前 config 拼步骤；函数在调用时才 import（避免 GUI 启动即加载 torch）。
+
+    ``log`` 会传给需要把过程写进任务日志的步骤（配音）。其它步骤目前只用
+    ``print``，在 pythonw 下会丢；配音这类“长且容易失败”的步骤必须留痕，
+    否则失败时 results/<视频>/details/run.log 里只剩两行。
+    """
+    log = log or print
     import core.step2_asr as step2
     import core.step3_1_spacy_split as step3_1
     import core.step3_2_splitbymeaning as step3_2
@@ -174,7 +181,7 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
         if _burn_enabled():
             steps.append(("压制字幕", step7.merge_subtitles_to_video))
         if load_key_or("dubbing.enabled", False):
-            steps.append(("配音（副音轨）", dubbing.run_dubbing_step))
+            steps.append(("配音（副音轨）", lambda: dubbing.run_dubbing_step(log=log)))
         return steps
 
     steps: List[Tuple[str, Callable[[], None]]] = [
@@ -192,7 +199,7 @@ def build_steps() -> List[Tuple[str, Callable[[], None]]]:
     if _burn_enabled():
         steps.append(("压制字幕", step7.merge_subtitles_to_video))
     if load_key_or("dubbing.enabled", False):
-        steps.append(("配音（副音轨）", dubbing.run_dubbing_step))
+        steps.append(("配音（副音轨）", lambda: dubbing.run_dubbing_step(log=log)))
     return steps
 
 
@@ -356,6 +363,24 @@ def _replace_result_video(destination: Path, video_path: Path) -> None:
     _materialize(Path(video_path), destination)
 
 
+def _promote_result_dir(target: Path) -> Path:
+    """把 `<名>_failed` 结果目录改回 `<名>`（重新配音成功后调用）。
+
+    Windows 上目录里仍有文件被占用时 rename 会失败；这时保持原名，不影响结果。
+    """
+    name = Path(target).name
+    if not name.endswith("_failed"):
+        return Path(target)
+    promoted = Path(target).with_name(name[: -len("_failed")])
+    if promoted.exists():
+        return Path(target)
+    try:
+        Path(target).rename(promoted)
+    except OSError:
+        return Path(target)
+    return promoted
+
+
 def _finalize_redub(source: Path, subtitle: Path, result_dir: Optional[Path],
                     video_path: Path, seconds: float, overwrite: bool) -> Path:
     """把重配结果写回既有结果目录：新成片、dub.srt、dubbing.json、redub.json。"""
@@ -396,9 +421,14 @@ def _finalize_redub(source: Path, subtitle: Path, result_dir: Optional[Path],
         "overwrite_source": bool(overwrite),
         "video_stored": not overwrite,
     }
+    promoted = _promote_result_dir(target)
+    if promoted != target:
+        # 重新配音成功：把旧的 `<名>_failed` 目录改回 `<名>`，避免界面上显示“失败”
+        details = promoted / RESULT_DETAILS_DIR
+        metadata["result_dir"] = str(promoted)
     (details / "redub.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-    return target
+    return promoted
 
 
 def run_dubbing_task(
@@ -613,7 +643,7 @@ def run_task(
             return
 
     try:
-        steps = build_steps()
+        steps = build_steps(log)
 
         def timed(label: str, func):
             def wrapped():

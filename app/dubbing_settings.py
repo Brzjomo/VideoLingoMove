@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.config_utils import load_key_or, update_key
-from core.dubbing.reference import list_voice_presets
+from core.dubbing.reference import list_voice_presets, ming_runtime_problem
 
 
 class DubbingSettingsDialog(QDialog):
@@ -145,8 +145,20 @@ class DubbingSettingsDialog(QDialog):
         current = str(load_key_or("dubbing.voice_preset", "") or "")
         self.preset.clear()
         self.preset.addItem("— 选择 —", "")
-        for item in list_voice_presets(self.repo.text().strip()):
+        presets = list_voice_presets(self.repo.text().strip())
+        for item in presets:
             self.preset.addItem(item["name"], item["id"])
+        if not presets:
+            # Ming 目录（常在外置盘上）不可用时，音色列表会整个为空；直接说明原因，
+            # 否则用户只会看到「没有音色」，误以为音色被删了。
+            problem = ming_runtime_problem(self.repo.text().strip())
+            if problem:
+                self.preset.addItem("（Ming 目录不可用，请检查磁盘是否断开）",
+                                    "__ming_unavailable__")
+                item = self.preset.model().item(self.preset.count() - 1)
+                if item is not None:
+                    item.setEnabled(False)
+                self.preset.setToolTip(problem)
         index = self.preset.findData(current)
         if index < 0 and current:
             for i in range(self.preset.count()):

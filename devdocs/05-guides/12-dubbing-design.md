@@ -411,3 +411,50 @@ v4.3.12 追加：
   时写管道死锁，同时把 ffmpeg 错误尾部带进失败信息。
 
 新增 ffmpeg/ffprobe 调用时不要再直接写 `subprocess.run`。
+
+## 十六、稳定性：外置盘掉线 / worker 崩溃（v4.3.28）
+
+2026-12-07 的生产事故：6 个视频里 2 个失败，其中
+
+- `6 Texturing the Face`：配音进行到第 198/397 组时 worker 原生崩溃
+  （WER `AppCrash python.exe`，异常码 `0xC0000005`，故障模块 `ntdll.dll`，
+  调用栈里是 `cublasLt64_11.dll` / `torch_cuda.dll`）；
+- `Week 5 - 0 Baking & Texturing G3`：配音步骤 0.18 秒即失败，
+  `RuntimeError: Ming 音色不存在：builtin:灵小川`。
+
+两个现象同一个根因：Ming 的整个运行环境（venv 6GB + 模型 3GB + 音色目录）在
+**M:（USB 移动 SSD，HP SSD E X920）**上，而系统电源计划开着
+「USB 选择性暂停 = 启用」「20 分钟关闭硬盘」。机器无人值守约 20 分钟后 USB 盘被
+挂起/掉线：已加载的 DLL 分页失败 → 进程 `0xC0000005` 崩溃；之后再读
+`studio/catalog.py` 失败 → 内置音色列表为空 → 报「音色不存在」。系统日志里
+M: 卷直到 08:07:48 才重新挂载（NTFS 事件 98），与 08:16 重新配音成功的时间吻合。
+
+代码侧加固（系统电源设置也要关掉 USB 选择性暂停）：
+
+1. **stderr 留痕**：worker 的 stderr 追加到 `output/dubbing/ming_worker.stderr.log`，
+   崩溃信息带退出码（如 `3221225477（0xC0000005）`）和错误尾段；此前是
+   `stderr=DEVNULL`，再读 `process.stderr`（永远是 None），任务日志只剩一句
+   空白的「配音引擎退出：」。
+2. **崩溃自动重启重试**：`MingProvider.synthesize_with_retry()` 只在 worker
+   真的崩了（`_crashed`）时重启引擎并重试当前句子，默认 3 次
+   （`dubbing.tts_retry_attempts`）；业务错误（JSON error）不重试。
+3. **外置盘等待**：`_wait_for_runtime()` 与 `reference.wait_for_ming()` 在
+   Python/目录缺失时最多等 `dubbing.drive_wait_seconds`（默认 120s），并把
+   「磁盘可能已断开」写进错误信息。
+4. **TTS 持久缓存**：`.cache/tts/<voice_key 前 32 位>/` 存 `manifest.json` +
+   `clips/*.wav`，每 10 组增量原子落盘；`output/` 会被下一次任务清空，所以缓存
+   必须放在外面。失败后重跑只补没合成的句子，重试成本从「整段重来」降到
+   「补剩余几组」。旧的 `details/dubbing/manifest.json` 仍会被读取并迁移。
+5. **清理不再留孤儿**：venv 里的 `python.exe` 实际是 `py.exe` 启动器，会再拉起
+   真正的 python；关闭时用 `taskkill /T` 杀进程树，避免残留进程占显存。
+6. **日志进 run.log**：`build_steps(log)` 把任务日志传给配音步骤，
+   `results/<视频>/details/run.log` 记录音色、引擎启动、进度、崩溃/重试。
+
+7. **卡死看门狗**：`_readline_with_timeout()` 给「加载模型」和「每句合成」都加了
+   定时器（`dubbing.start_timeout_seconds` / `dubbing.tts_timeout_seconds`），
+   超时就 `taskkill /T` 结束 worker，让合成走崩溃重试；没有它时，GPU 一旦挂死，
+   `stdout.readline()` 会永久阻塞，整晚没有进度也没有错误。
+8. **全部命中缓存不启动引擎**：`run_dubbing()` 先算 `need_tts`，整段都命中时跳过
+   `provider.start()`（省一次模型加载；盘慢时也能把已合成过的任务直接收尾）。
+9. **成功后提升目录名**：`_finalize_redub()` 结束时把 `results/<名>_failed/` 改回
+   `results/<名>/`（被占用则保持原名），队列里的 `result_dir` 随之更新。

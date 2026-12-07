@@ -171,6 +171,27 @@ class TestArchive(unittest.TestCase):
         metadata = json.loads((details / "redub.json").read_text(encoding="utf-8"))
         self.assertFalse(metadata["video_stored"])
 
+    def test_finalize_redub_promotes_failed_result_dir(self):
+        source = self.root / "tutorial.mp4"
+        source.write_bytes(b"v")
+        failed = self.root / "results" / "tutorial_failed"
+        details = failed / engine.RESULT_DETAILS_DIR
+        details.mkdir(parents=True)
+        output_video = self.root / "output.mp4"
+        output_video.write_bytes(b"new")
+        subtitle = self.root / "trans.srt"
+        subtitle.write_text("1", encoding="utf-8")
+        with mock.patch.object(engine, "_archive_dubbing"):
+            target = engine._finalize_redub(
+                source, subtitle, failed, output_video, 1.0, overwrite=True)
+        promoted = self.root / "results" / "tutorial"
+        self.assertEqual(target, promoted)
+        self.assertTrue(promoted.is_dir())
+        self.assertFalse(failed.exists())
+        metadata = json.loads(
+            (promoted / engine.RESULT_DETAILS_DIR / "redub.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["result_dir"], str(promoted))
+
     def test_replace_result_video_drops_prev(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

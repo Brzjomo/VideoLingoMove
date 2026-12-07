@@ -60,6 +60,14 @@ dubbing:
   normalize_loudness: true  # 逐句响度归一 + 整轨对齐原音
   loudness_target: null     # null=自动匹配原音轨；也可填 -20.0 等 LUFS
   merge_max_gap: 0.35
+  # Ming 目录放在外置盘（如 M: USB 硬盘）时，盘短暂掉线会先等这么久再报错
+  drive_wait_seconds: 120
+  # 配音引擎（worker 进程）崩溃后，自动重启并重试当前句子多少次
+  tts_retry_attempts: 3
+  # 单句合成超过多少秒视为 GPU 卡死：杀掉 worker 后按崩溃流程重启重试
+  tts_timeout_seconds: 300
+  # 启动/加载模型最多等多少秒（外置盘慢或首次加载可调大）
+  start_timeout_seconds: 900
 # ASR 后端：auto = 按识别语言自动分流（ja/ko → whisper，其余 → qwen）；也可强制 qwen / whisper
 # 实测依据见 devdocs/05-guides/10-v4原生重构方案.md 6.4（CER：中文 qwen 优、日/韩 whisper 优）
 asr:

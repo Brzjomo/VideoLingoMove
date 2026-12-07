@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,6 +13,46 @@ from core.subprocess_utils import run_hidden
 
 REFERENCE_MIN = 5.0
 REFERENCE_MAX = 10.0
+
+
+def ming_runtime_problem(repo: str, python: str = "", model: str = "") -> str:
+    """返回 Ming 运行环境不可用的说明；一切正常时返回空串。
+
+    Ming 的 venv / 模型 / 音色目录经常放在外置盘（本项目是 M: 的 USB SSD）。
+    盘掉线时旧代码只会报「音色不存在」，看不出真正原因，这里给出可执行的提示。
+    """
+    if not repo:
+        return "未配置 Ming-3.0-tts 目录（dubbing.ming_repo）"
+    root = Path(repo)
+    if not root.is_dir():
+        return (f"Ming-3.0-tts 目录不存在：{repo}"
+                "（该目录所在磁盘可能已断开/未挂载，例如 M: 移动硬盘掉线）")
+    if python and not Path(python).is_file():
+        return (f"Ming Python 不存在：{python}"
+                "（Ming 所在磁盘可能已断开/未挂载）")
+    if model and not Path(model).is_dir():
+        return (f"Ming 模型目录不存在：{model}"
+                "（Ming 所在磁盘可能已断开/未挂载）")
+    return ""
+
+
+def wait_for_ming(repo: str, python: str = "", model: str = "",
+                  timeout: float = 0.0, log=print) -> None:
+    """Ming 所在磁盘短暂掉线时先等它回来；``timeout<=0`` 表示不等待。"""
+    issue = ming_runtime_problem(repo, python, model)
+    if not issue:
+        return
+    if timeout <= 0:
+        raise RuntimeError(issue)
+    log(f"{issue}；最多等待 {int(timeout)} 秒…")
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        time.sleep(3.0)
+        issue = ming_runtime_problem(repo, python, model)
+        if not issue:
+            log("Ming 运行环境已恢复，继续配音")
+            return
+    raise RuntimeError(f"{issue}；已等待 {int(timeout)} 秒仍不可用")
 
 
 def _segments() -> List[Dict[str, Any]]:
@@ -179,8 +220,15 @@ def resolve_voice(media: Path, repo: str, voice_mode: str, preset: str) -> Dict[
     if voice_mode != "preset":
         path, text = extract_reference(Path(media), Path("output/dubbing"))
         return {"task": "TTS", "audio": str(path), "text": text, "ip": ""}
+    problem = ming_runtime_problem(repo)
+    if problem:
+        raise RuntimeError(problem)
     for item in list_voice_presets(repo):
         if item["id"] == preset or item["name"] == preset:
             return {"task": item.get("task", "TTS"), "audio": item.get("audio", ""),
                     "text": item.get("text", ""), "ip": item.get("ip", "")}
-    raise RuntimeError(f"Ming 音色不存在：{preset}")
+    raise RuntimeError(
+        f"Ming 音色不存在：{preset}"
+        f"（已从 {repo} 读取内置音色 {len(list_builtin_voices(repo))} 个、"
+        "参考音色和 Studio 上传音色；若内置音色为 0，通常是 Ming 目录内容不完整）"
+    )

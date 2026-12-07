@@ -344,6 +344,252 @@ class TestSubtitleInput(unittest.TestCase):
             loaded = timeline._load_tts_manifest(root, "voice")
             self.assertEqual(loaded[key]["clip"], "abc.wav")
             self.assertEqual(timeline._load_tts_manifest(root, "other-voice"), {})
+            # 原子写不应留下临时文件
+            self.assertFalse((root / "manifest.json.tmp").exists())
+
+
+class TestMingRecovery(unittest.TestCase):
+    """Ming worker 崩溃/外置盘掉线时的恢复逻辑（不加载真实模型）。"""
+
+    def test_crashed_worker_is_restarted_and_sentence_retried(self):
+        from core.dubbing.ming import MingProvider, TTSError
+
+        class Flaky(MingProvider):
+            def __init__(self, failures=1):
+                super().__init__("repo", sys.executable, "model", retry_attempts=3,
+                                 retry_delay=0)
+                self.failures = failures
+                self.calls = 0
+
+            def synthesize(self, *_args, **_kwargs):
+                self.calls += 1
+                if self.calls <= self.failures:
+                    self._crashed = True
+                    raise TTSError("配音引擎异常退出，退出码 3221225477（0xC0000005）：boom")
+                return 1.25
+
+            def close(self):
+                pass
+
+        provider = Flaky(failures=1)
+        self.assertAlmostEqual(
+            provider.synthesize_with_retry("你好", None, "", Path("out.wav")), 1.25)
+        self.assertEqual(provider.calls, 2)
+
+    def test_non_crash_error_is_not_retried(self):
+        from core.dubbing.ming import MingProvider, TTSError
+
+        class Failing(MingProvider):
+            def __init__(self):
+                super().__init__("repo", sys.executable, "model", retry_attempts=3,
+                                 retry_delay=0)
+                self.calls = 0
+
+            def synthesize(self, *_args, **_kwargs):
+                self.calls += 1
+                raise TTSError("CUDA out of memory")
+
+            def close(self):
+                pass
+
+        provider = Failing()
+        with self.assertRaises(TTSError):
+            provider.synthesize_with_retry("你好", None, "", Path("out.wav"))
+        self.assertEqual(provider.calls, 1)
+
+    def test_retry_gives_up_after_attempts(self):
+        from core.dubbing.ming import MingProvider, TTSError
+
+        class Always(MingProvider):
+            def __init__(self):
+                super().__init__("repo", sys.executable, "model", retry_attempts=2,
+                                 retry_delay=0)
+                self.calls = 0
+
+            def synthesize(self, *_args, **_kwargs):
+                self.calls += 1
+                self._crashed = True
+                raise TTSError("配音引擎异常退出")
+
+            def close(self):
+                pass
+
+        provider = Always()
+        with self.assertRaises(TTSError):
+            provider.synthesize_with_retry("你好", None, "", Path("out.wav"))
+        self.assertEqual(provider.calls, 2)
+
+    def test_missing_repo_reports_drive_problem_not_voice_missing(self):
+        import tempfile
+        from core.dubbing import reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "Ming-3.0-tts"
+            with self.assertRaises(RuntimeError) as context:
+                reference.resolve_voice(Path("video.mkv"), str(missing), "preset",
+                                        "builtin:灵小川")
+            message = str(context.exception)
+            self.assertIn("目录不存在", message)
+            self.assertIn("磁盘", message)
+
+    def test_wait_for_ming_returns_immediately_when_available(self):
+        import tempfile
+        from core.dubbing import reference
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 不应阻塞：目录存在即可
+            reference.wait_for_ming(tmp, timeout=0)
+            with self.assertRaises(RuntimeError):
+                reference.wait_for_ming(str(Path(tmp) / "gone"), timeout=0)
+
+    def test_tts_cache_merges_persistent_and_result_dirs(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary = root / "primary"
+            legacy = root / "legacy"
+            for directory in (primary, legacy):
+                (directory / "clips").mkdir(parents=True)
+            key_a = timeline._tts_cache_key("甲", "voice")
+            key_b = timeline._tts_cache_key("乙", "voice")
+            (primary / "clips" / "a.wav").write_bytes(b"a")
+            (legacy / "clips" / "b.wav").write_bytes(b"b")
+            timeline._save_tts_manifest(primary, "voice", {
+                key_a: {"key": key_a, "clip": "a.wav", "duration": 1.0}})
+            timeline._save_tts_manifest(legacy, "voice", {
+                key_b: {"key": key_b, "clip": "b.wav", "duration": 2.0}})
+            merged = timeline._load_tts_cache(primary, legacy, "voice")
+            self.assertEqual(merged[key_a][1], primary)
+            self.assertEqual(merged[key_b][1], legacy)
+
+    def test_store_cache_clip_does_not_overwrite(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src.wav"
+            source.write_bytes(b"new")
+            timeline._store_cache_clip(root, "key", source)
+            target = root / "clips" / "key.wav"
+            self.assertEqual(target.read_bytes(), b"new")
+            source.write_bytes(b"changed")
+            timeline._store_cache_clip(root, "key", source)
+            self.assertEqual(target.read_bytes(), b"new")
+
+
+class TestMingWorkerProcess(unittest.TestCase):
+    """用假 worker 验证 stderr 留痕 + 崩溃后自动重启（不加载真实模型）。"""
+
+    WORKER = r'''
+import json
+import sys
+
+print(json.dumps({"ready": True, "sample_rate": 8000}), flush=True)
+served = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    job = json.loads(line)
+    if job.get("action") == "quit":
+        break
+    served += 1
+    if served > 1:
+        print("simulated CUDA crash", file=sys.stderr, flush=True)
+        sys.exit(42)
+    with open(job["output"], "wb") as handle:
+        handle.write(b"RIFF")
+    print(json.dumps({"id": job.get("id"), "duration": 0.5}), flush=True)
+'''
+
+    @staticmethod
+    def _provider(script: Path, **kwargs):
+        from core.dubbing.ming import MingProvider
+
+        class Fake(MingProvider):
+            @property
+            def worker_script(self) -> Path:
+                return script
+
+        return Fake(str(script.parent), sys.executable, "model", **kwargs)
+
+    def test_crash_is_reported_with_stderr_and_retried(self):
+        import contextlib
+        import io
+        import os
+        import tempfile
+
+        original = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "fake_worker.py"
+            script.write_text(self.WORKER, encoding="utf-8")
+            try:
+                os.chdir(tmp)
+                provider = self._provider(script, retry_attempts=2, retry_delay=0,
+                                          log=lambda _msg: None)
+                first = root / "a.wav"
+                second = root / "b.wav"
+                self.assertAlmostEqual(provider.synthesize("甲", None, "", first), 0.5)
+                # 第 2 句会让 worker 崩溃：应自动重启，并在新 worker 上重试成功
+                self.assertAlmostEqual(provider.synthesize_with_retry(
+                    "乙", None, "", second), 0.5)
+                log_path = Path("output/dubbing/ming_worker.stderr.log")
+                self.assertTrue(log_path.is_file())
+                self.assertIn("simulated CUDA crash",
+                              log_path.read_text(encoding="utf-8", errors="replace"))
+                provider.close()
+            finally:
+                os.chdir(original)
+
+    def test_start_failure_names_missing_python(self):
+        import tempfile
+        from core.dubbing.ming import MingProvider, TTSError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = MingProvider(tmp, str(Path(tmp) / "nope.exe"), "model")
+            with self.assertRaises(TTSError) as context:
+                provider.start()
+            message = str(context.exception)
+            self.assertIn("配音 Python 不存在", message)
+            self.assertIn("磁盘", message)
+
+    def test_hung_worker_times_out_and_is_killed(self):
+        import os
+        import tempfile
+        import time
+
+        hang_worker = r'''
+import json
+import sys
+import time
+
+print(json.dumps({"ready": True, "sample_rate": 8000}), flush=True)
+for line in sys.stdin:
+    job = json.loads(line)
+    if job.get("action") == "quit":
+        break
+    time.sleep(60)
+'''
+        original = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "hang_worker.py"
+            script.write_text(hang_worker, encoding="utf-8")
+            try:
+                os.chdir(tmp)
+                provider = self._provider(script, retry_attempts=1,
+                                          request_timeout=1,
+                                          log=lambda _msg: None)
+                started = time.time()
+                with self.assertRaises(Exception) as context:
+                    provider.synthesize("甲", None, "", root / "a.wav")
+                self.assertIn("无响应", str(context.exception))
+                self.assertLess(time.time() - started, 20)
+                provider.close()
+            finally:
+                os.chdir(original)
 
 
 if __name__ == "__main__":
