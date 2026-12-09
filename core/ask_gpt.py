@@ -3,6 +3,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from threading import Lock
 import json_repair
 from openai import OpenAI
+import random
 import time
 import easy_util as eu
 from requests.exceptions import RequestException

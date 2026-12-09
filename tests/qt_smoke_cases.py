@@ -512,6 +512,17 @@ def main() -> int:
                 assert window.table.item(row, 2).text() == "已跳过"
                 bar = window.table.cellWidget(row, 3)
                 assert bar is not None and bar.value() == 100
+                # 列表下方：视频总数 + 视频总时长（已知时长求和，未知标出数量）
+                totals = window.queue_totals.text()
+                assert "视频总数 2 个" in totals, totals
+                assert "视频总时长 00:01:00" in totals, totals
+                assert "（1 项时长待探测）" in totals, totals
+                assert not window.queue_totals.isHidden(), "有任务时视频统计应显示"
+                # 探测完了但没读到时长（坏文件）：措辞改成「未知，未计入」
+                window.items[0].estimate_ready = True
+                window.update_queue_summary()
+                assert "1 项时长未知，未计入" in window.queue_totals.text(), \
+                    window.queue_totals.text()
                 window.close()
             finally:
                 queue_mod.QUEUE_PATH = old_path

@@ -491,6 +491,11 @@ class MainWindow(QMainWindow):
         queue_bar.addStretch(1)
         layout.addLayout(queue_bar)
         layout.addWidget(self.table, 3)
+        # 列表下方的固定统计：视频总数 / 视频总时长（时长来自后台探测，见 DurationWorker）
+        self.queue_totals = QLabel("")
+        self.queue_totals.setStyleSheet("color: #666; padding: 2px 4px;")
+        self.queue_totals.setVisible(False)
+        layout.addWidget(self.queue_totals)
         self.queue_summary = QLabel("")
         self.queue_summary.setStyleSheet("color: #666; padding: 2px 4px;")
         self.queue_summary.setVisible(False)
@@ -1412,12 +1417,59 @@ class MainWindow(QMainWindow):
             return time.strftime("%m-%d %H:%M", moment)
         return time.strftime("%H:%M:%S", moment)
 
+    def _update_queue_totals(self) -> None:
+        """列表下方固定汇总：视频总数 + 视频总时长。
+
+        总时长只累加已经探测到 `duration` 的项（ffprobe 或归档 task.json）；
+        没探测到的不按 0 计入，而是在后面标出数量，避免总时长看着偏短。
+        `estimate_ready=False` 表示还在后台探测，否则就是没读到（坏文件/无时长信息）。
+        """
+        from app import task_queue as queue_mod
+
+        total_duration = 0.0
+        known = 0
+        pending = 0
+        counts: dict[str, int] = {}
+        for item in self.items:
+            counts[item.status] = counts.get(item.status, 0) + 1
+            duration = float(item.duration or 0)
+            if duration > 0:
+                total_duration += duration
+                known += 1
+            elif not item.estimate_ready:
+                pending += 1
+        unknown = len(self.items) - known
+        text = (f"视频总数 {len(self.items)} 个    "
+                f"视频总时长 {format_duration(total_duration)}")
+        if unknown:
+            if pending == unknown:
+                text += f"（{unknown} 项时长待探测）"
+            elif pending:
+                text += f"（{unknown} 项时长未计入，其中 {pending} 项待探测）"
+            else:
+                text += f"（{unknown} 项时长未知，未计入）"
+        self.queue_totals.setText(text)
+        state_text = " · ".join(
+            f"{label} {counts[status]}"
+            for status, label in queue_mod.STATUS_LABELS.items() if counts.get(status))
+        tips = [
+            f"队列共 {len(self.items)} 个视频",
+            "视频总时长 = 各视频源时长（ffprobe / 归档 task.json）之和，不是处理耗时",
+            f"状态分布：{state_text}",
+        ]
+        if unknown:
+            tips.append(f"{unknown} 项没读到时长，暂未计入总时长")
+        self.queue_totals.setToolTip("\n".join(tips))
+        self.queue_totals.setVisible(True)
+
     def update_queue_summary(self) -> None:
         from app import task_queue as queue_mod
 
         if not self.items:
+            self.queue_totals.setVisible(False)
             self.queue_summary.setVisible(False)
             return
+        self._update_queue_totals()
         now = time.time()
         live = self._live_elapsed()
 
