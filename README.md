@@ -118,8 +118,8 @@ dubbing:
   max_speedup: 1.15
   trim_lead: 0.05           # 裁掉 TTS 开头静音，只保留 50ms
   trim_trail: 0.08          # 裁掉 TTS 结尾静音，只保留 80ms
-  normalize_loudness: true  # 逐句响度归一 + 整轨对齐原音
-  loudness_target: null     # null=自动匹配原音轨；也可填 -20.0 等 LUFS
+  loudness_mode: standard   # standard=标准化到目标响度（默认，不参考原音轨）；source=对齐原音轨；off=不处理
+  loudness_target: -16.0    # standard 模式的目标 integrated LUFS（-30~-14，越大越响）
   merge_max_gap: 0.35
 ```
 
@@ -132,8 +132,10 @@ dubbing:
 - **对齐方式（v4.3.17）**：先裁掉每组 TTS 的首尾静音（Ming 每段约 0.16s + 0.3–0.4s），
   再以“下一句字幕起点”为 deadline 微调语速（≤1.15×），句间不再留固定缝隙；
   误差不会跨句累积，密集讲解也不会越配越滞后；
-- **响度（v4.3.18）**：逐段归一到 -23 LUFS，整轨再对齐原音轨并限幅（true peak ≤-1.5 dBTP）；
-  句间不再忽大忽小，切到配音轨时音量也与原音一致；
+- **响度（v4.3.32）**：默认把每组片段和整条配音都标准化到 **-16 LUFS**（可在设置页
+  「配音设置 → 响度 / 目标响度」改，-30~-14），不再拿原音轨当参考；单字/双字短句
+  也走同一目标（短片段先循环补齐再测 integrated loudness），不会比长句更响；
+  整轨限幅 true peak ≤-1.5 dBTP。想保留旧行为可选「对齐原音轨响度」；
 - 调试时建议保持 `overwrite_source: false`：覆盖源视频会改变文件哈希，导致 ASR 缓存失效；
 - 需要 Ming 的独立 Python 环境；默认 0.5b，RTX 3080 20GB 可跑。
 

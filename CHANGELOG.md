@@ -1,5 +1,31 @@
 # 更新日志
 
+## v4.3.32 — 2026-12-10
+
+配音响度改为「标准化到标准响度」，不再拿原音轨当参考；顺带修掉单字/双字配音偏响。
+
+- **根因**：ffmpeg `ebur128` 的 integrated loudness 需要 ≥400ms 的 gated block，
+  短于 0.4s 的输入会直接报绝对门限 **-70 LUFS**（实测 0.38s→-70.0、0.40s→-27.8）。
+  旧代码按它算增益得到 `-23 - (-70) = +47dB`，被 clamp 成 **+15dB**——单字/双字
+  裁完静音常不足 0.4s，于是成了整条音轨里最响的部分。
+- **短句循环测量**：`_measure_clip_loudness()` 把不足 0.5s 的片段循环拼到 2s 再测
+  integrated loudness（同一段语音电平不变，只是凑够 gated block）；-70 LUFS 视为
+  “没测到”（静音/仍过短），增益记 0，不再被顶到 +15dB。
+- **标准响度**：新增 `dubbing.loudness_mode`（`standard` 默认 / `source` / `off`）。
+  `standard` 下逐句与整轨都归一到 `dubbing.loudness_target`（默认 **-16 LUFS**，
+  范围 -30~-14），不再读取原音轨；`source` 保留旧的对齐原音行为；`off` 完全不处理。
+- **旧配置自动映射**：只有 `dubbing.normalize_loudness` 时 `true`→`standard`、
+  `false`→`off`，升级后不用改配置，也不会悄悄退回旧行为。
+- **少动一次电平**：逐句目标从固定 -23 LUFS 改成同一目标响度，整轨补增益趋近 0，
+  避免“先压到 -23、整轨再整体抬 +N dB”。
+- 设置页「配音设置」新增「响度」「目标响度」两项，切到非 `standard` 时目标值自动禁用；
+  `dubbing.json` 的 `loudness` 记录 `mode` / `clip_target` / `track_target` /
+  `track_measured`。
+- 新增用例：模式映射（含旧键兼容）、目标值 clamp、0.2s 短片段循环测量不再返回 -70、
+  静音片段不产生增益；Qt 冒烟新增配音设置窗断言。
+
+---
+
 ## v4.3.31 — 2026-12-09
 
 队列列表下方新增「视频总数 / 视频总时长」，一眼看出这批任务有多少量。

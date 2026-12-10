@@ -139,6 +139,35 @@ def main() -> int:
         assert dialog.copy_which.isEnabled()
         dialog.close()
 
+    def dubbing_settings_case():
+        """配音设置窗：响度模式/目标响度存在、联动禁用、保存写对键。"""
+        from unittest import mock
+
+        from app.dubbing_settings import DubbingSettingsDialog
+
+        saved = {}
+
+        with mock.patch("app.dubbing_settings.load_key_or",
+                        side_effect=lambda key, default=None: default), \
+                mock.patch("app.dubbing_settings.update_key",
+                           side_effect=lambda key, value, **_kwargs: saved.update({key: value})), \
+                mock.patch("app.dubbing_settings.list_voice_presets", return_value=[]):
+            dialog = DubbingSettingsDialog()
+            assert dialog.loudness_mode.currentData() == "standard"
+            assert abs(dialog.loudness_target.value() + 16.0) < 1e-6
+            assert dialog.loudness_target.isEnabled()
+            dialog.loudness_mode.setCurrentIndex(dialog.loudness_mode.findData("off"))
+            assert not dialog.loudness_target.isEnabled(), "不处理时目标响度应禁用"
+            dialog.loudness_mode.setCurrentIndex(dialog.loudness_mode.findData("source"))
+            assert "原音轨" in dialog.loudness_hint.text()
+            dialog.loudness_mode.setCurrentIndex(dialog.loudness_mode.findData("standard"))
+            assert dialog.loudness_target.isEnabled()
+            dialog.loudness_target.setValue(-18.5)
+            dialog._save()
+            assert saved.get("dubbing.loudness_mode") == "standard", saved
+            assert abs(float(saved.get("dubbing.loudness_target", 0)) + 18.5) < 1e-6, saved
+            dialog.close()
+
     def lock_case():
         import gc
 
@@ -537,6 +566,7 @@ def main() -> int:
     ok &= _check("skip-srt", skip_srt_case)
     ok &= _check("models", models_case)
     ok &= _check("settings", settings_case)
+    ok &= _check("dubbing-settings", dubbing_settings_case)
     ok &= _check("single-instance", lock_case)
     print("DONE", flush=True)
     return 0 if ok else 1

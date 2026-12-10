@@ -1,6 +1,7 @@
 """配音流程的纯函数测试（不加载 TTS 模型）。"""
 
 import os
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -146,6 +147,86 @@ class TestDubbingHelpers(unittest.TestCase):
         groups = timeline._group_rows(rows, max_gap=0.35, max_seconds=12.0)
         self.assertEqual(len(groups), 2)
         self.assertEqual(groups[0]["Translation"], "第一句，第二句")
+
+
+class TestLoudnessNormalization(unittest.TestCase):
+    """标准响度：默认不参考原音轨；短句不能被 ebur128 的绝对门限抬到 +15dB。"""
+
+    def test_mode_mapping_and_legacy_switch(self):
+        self.assertEqual(timeline._resolve_loudness_mode("standard", None), "standard")
+        self.assertEqual(timeline._resolve_loudness_mode("source", None), "source")
+        self.assertEqual(timeline._resolve_loudness_mode("match_source", None), "source")
+        self.assertEqual(timeline._resolve_loudness_mode("OFF", None), "off")
+        # 旧配置只有 normalize_loudness：true→standard、false→off
+        self.assertEqual(timeline._resolve_loudness_mode("", True), "standard")
+        self.assertEqual(timeline._resolve_loudness_mode(None, False), "off")
+        # 新键优先于旧键；新键非法时也按旧键映射
+        self.assertEqual(timeline._resolve_loudness_mode("off", True), "off")
+        self.assertEqual(timeline._resolve_loudness_mode("nonsense", True), "standard")
+        self.assertEqual(timeline._resolve_loudness_mode(None, None), "standard")
+
+    def test_target_is_clamped_and_garbage_returns_none(self):
+        self.assertEqual(timeline._clamp_loudness_target("-16"), -16.0)
+        self.assertEqual(timeline._clamp_loudness_target(-40), -30.0)
+        self.assertEqual(timeline._clamp_loudness_target(-5), -14.0)
+        self.assertIsNone(timeline._clamp_loudness_target(None))
+        self.assertIsNone(timeline._clamp_loudness_target("auto"))
+        self.assertIsNone(timeline._clamp_loudness_target(float("nan")))
+
+    def test_loudness_target_by_mode(self):
+        # standard：只看配置值，默认 -16，绝不参考原音轨
+        self.assertEqual(timeline._loudness_target("standard", None, -10.0), -16.0)
+        self.assertEqual(timeline._loudness_target("standard", -20.0, -10.0), -20.0)
+        # source：用原音轨测量值；配置值被忽略（设置页此时禁用了目标响度）
+        self.assertEqual(timeline._loudness_target("source", -20.0, -22.4), -22.4)
+        # 原音轨测不到（None）或读到绝对门限：退回标准响度
+        self.assertEqual(timeline._loudness_target("source", -20.0, None), -16.0)
+        self.assertEqual(timeline._loudness_target("source", None, -70.0), -16.0)
+        self.assertIsNone(timeline._loudness_target("off", -20.0, -22.0))
+
+    def test_default_standard_target_is_minus_16_lufs(self):
+        self.assertEqual(timeline.STANDARD_LUFS, -16.0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg 测响度")
+    def test_short_clip_is_loop_measured_instead_of_absolute_gate(self):
+        """0.2s 片段直接测会得到 -70 LUFS（绝对门限）；循环补齐后应测到真实电平。"""
+        import tempfile
+
+        import numpy as np
+        import soundfile as sf
+
+        sample_rate = 16000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tone = (0.3 * np.sin(2 * np.pi * 440
+                                 * np.arange(2 * sample_rate) / sample_rate)).astype(np.float32)
+            long_clip = root / "long.wav"
+            short_clip = root / "short.wav"
+            sf.write(str(long_clip), tone, sample_rate)
+            sf.write(str(short_clip), tone[:int(0.2 * sample_rate)], sample_rate)
+            # 前提：短片段直接测确实是绝对门限，说明测试覆盖到了真实 bug
+            self.assertLessEqual(timeline._measure_loudness(short_clip), -69.0)
+            measured_long = timeline._measure_loudness(long_clip)
+            measured_short = timeline._measure_clip_loudness(short_clip)
+            self.assertIsNotNone(measured_long)
+            self.assertIsNotNone(measured_short)
+            self.assertAlmostEqual(measured_short, measured_long, delta=1.0)
+            # 也就不会再算出 +15dB 的离谱增益
+            gain = timeline._loudness_gain(measured_short, timeline.STANDARD_LUFS)
+            self.assertLess(gain, 15.0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg 测响度")
+    def test_silent_clip_gets_no_gain(self):
+        import tempfile
+
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "silence.wav"
+            sf.write(str(clip), np.zeros(16000, dtype=np.float32), 16000)
+            self.assertIsNone(timeline._measure_clip_loudness(clip))
+            self.assertEqual(timeline._loudness_gain(None, timeline.STANDARD_LUFS), 0.0)
 
 
 class TestTrackLayout(unittest.TestCase):

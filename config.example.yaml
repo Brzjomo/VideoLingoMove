@@ -57,8 +57,8 @@ dubbing:
   max_speedup: 1.15
   trim_lead: 0.05           # 裁掉 TTS 开头静音，只保留 50ms（v4.3.17）
   trim_trail: 0.08          # 裁掉 TTS 结尾静音，只保留 80ms
-  normalize_loudness: true  # 逐句响度归一 + 整轨对齐原音
-  loudness_target: null     # null=自动匹配原音轨；也可填 -20.0 等 LUFS
+  loudness_mode: standard   # standard=标准化到目标响度（默认，不参考原音轨）；source=对齐原音轨；off=不处理
+  loudness_target: -16.0    # standard 模式的目标 integrated LUFS（-30~-14，越大越响）
   merge_max_gap: 0.35
   # Ming 目录放在外置盘（如 M: USB 硬盘）时，盘短暂掉线会先等这么久再报错
   drive_wait_seconds: 120

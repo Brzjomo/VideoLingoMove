@@ -35,8 +35,17 @@ TTS_CACHE_ROOT = Path(".cache") / "tts"
 # 否则成片要么混流失败、要么播放器放不出声。
 MP4_AUDIO_CODECS = {"aac", "mp3", "mp2", "ac3", "eac3", "alac", "flac"}
 
-#: 每段 TTS 先归一到这个 LUFS，保证句间响度一致；整轨最后再对齐原音轨
-CLIP_TARGET_LUFS = -23.0
+#: 标准响度目标（integrated LUFS）：不再拿原音轨当参考，逐句和整轨都归一到这里。
+#: -16 LUFS 接近手机/电脑/电视默认音量下的听感，也是在线视频常见的交付档位。
+STANDARD_LUFS = -16.0
+#: 目标响度的合理范围；超出说明填错了，clamp 到边界而不是给出 +15dB 之类离谱增益
+LOUDNESS_RANGE = (-30.0, -14.0)
+#: ebur128 对短于 400ms 的输入直接报绝对门限 -70 LUFS；低于该值一律视为“没测到”
+LOUDNESS_GATE_FLOOR = -69.0
+#: 太短的片段先循环补到这么长再测——否则单字/双字（<0.4s）会拿到 -70 LUFS，
+#: 增益被顶到 +15dB，这正是短句配音普遍偏响的根因。
+LOUDNESS_LOOP_SECONDS = 2.0
+LOUDNESS_LOOP_MIN_SECONDS = 0.5
 #: true peak 上限（-1.5 dBFS，线性 0.841）；limiter 只削峰，不做自动增益
 LIMIT_LINEAR = 0.841
 LIMITER = f"alimiter=level=false:limit={LIMIT_LINEAR}:attack=5:release=50:latency=true"
@@ -372,6 +381,100 @@ def _loudness_gain(measured: Optional[float], target: float,
     if measured is None:
         return 0.0
     return max(-max_gain, min(max_gain, target - measured))
+
+
+def _resolve_loudness_mode(mode: Any, legacy_normalize: Any = None) -> str:
+    """把配置解析成 ``standard`` / ``source`` / ``off``。
+
+    - ``standard``（默认）：不参考原音轨，直接归一到标准响度；
+    - ``source``：沿用旧行为，整轨对齐原音轨响度；
+    - ``off``：不做任何响度处理。
+
+    旧配置只有 ``dubbing.normalize_loudness`` 时按它映射（true→standard、
+    false→off），避免升级后“看起来什么都没变”。
+    """
+    text = str(mode or "").strip().lower()
+    aliases = {
+        "standard": "standard", "auto": "standard", "normalize": "standard",
+        "source": "source", "match_source": "source", "match-source": "source",
+        "original": "source", "off": "off", "none": "off", "disabled": "off",
+    }
+    if text in aliases:
+        return aliases[text]
+    if legacy_normalize is not None:
+        return "standard" if bool(legacy_normalize) else "off"
+    return "standard"
+
+
+def _clamp_loudness_target(value: Any) -> Optional[float]:
+    """把配置里的目标响度转成合法 LUFS；``null`` / 不合法 / 非数字返回 None。"""
+    try:
+        lufs = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(lufs):
+        return None
+    return max(LOUDNESS_RANGE[0], min(LOUDNESS_RANGE[1], lufs))
+
+
+def _loudness_target(mode: str, configured: Any,
+                     source_lufs: Optional[float] = None) -> Optional[float]:
+    """按模式决定最终目标响度。
+
+    - ``standard``：只用配置值（缺省 -16 LUFS），**不看原音轨**；
+    - ``source``：用原音轨测量值（``source_lufs``）；测不到时退回标准响度。
+      这里故意忽略 ``configured``：设置页在 source 模式下会禁用“目标响度”，
+      若还读它，禁用掉的控件就会悄悄盖掉“对齐原音”；
+    - ``off``：返回 None，不做响度处理。
+    """
+    if mode == "off":
+        return None
+    if mode == "standard":
+        return _clamp_loudness_target(configured) or STANDARD_LUFS
+    if source_lufs is not None and source_lufs > LOUDNESS_GATE_FLOOR:
+        clamped = _clamp_loudness_target(source_lufs)
+        if clamped is not None:
+            return clamped
+    return STANDARD_LUFS
+
+
+def _measure_clip_loudness(path: Path) -> Optional[float]:
+    """测一条 TTS 片段的 integrated LUFS；过短片段先循环补齐再测。
+
+    ffmpeg 的 ebur128 integrated 需要 ≥400ms 的 gated block，更短的输入会
+    直接输出 -70 LUFS（绝对门限）。按这个值算增益会得到 +47dB，被 clamp 成
+    +15dB——单字/双字配音因此成了整条音轨里最响的部分。循环拼接不改变这段
+    语音的电平，却足够让 ebur128 给出可用结果，短句和长句才能落到同一响度。
+    """
+    try:
+        info = sf.info(str(path))
+        seconds = info.frames / max(1, info.samplerate)
+    except Exception:  # noqa: BLE001 - 读不出时长就当最短处理
+        seconds = 0.0
+    temp: Optional[Path] = None
+    try:
+        target = Path(path)
+        if seconds < LOUDNESS_LOOP_MIN_SECONDS:
+            data, sample_rate = _read_samples(target)
+            if len(data) == 0:
+                return None
+            repeats = max(1, min(64, int(np.ceil(
+                LOUDNESS_LOOP_SECONDS / max(seconds, 0.02)))))
+            temp = target.with_name(target.stem + "_lufs_loop.wav")
+            sf.write(str(temp), np.tile(data, repeats), sample_rate)
+            target = temp
+        measured = _measure_loudness(target)
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+    # -70 LUFS 是 ebur128 的绝对门限，不是“这段很轻”：静音/过短都当没测到，
+    # 不加增益（否则限幅器也救不回被 +15dB 顶爆的电平）。
+    if measured is None or measured <= LOUDNESS_GATE_FLOOR:
+        return None
+    return measured
 
 
 def _apply_track_gain(path: Path, gain_db: float) -> None:
@@ -831,24 +934,30 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         + ("（替换该轨，原内容丢弃）" if plan["replaces"] else "（原音轨保留）"))
     if plan["replaces"] and plan["slot"] == 1:
         log("⚠ 正在替换第 1 音轨：原声会被丢弃，只剩配音")
-    normalize_loudness = bool(load_key_or("dubbing.normalize_loudness", True))
-    target_lufs: Optional[float] = None
-    if normalize_loudness:
-        configured = load_key_or("dubbing.loudness_target", None)
-        if configured not in (None, "", "auto"):
-            try:
-                target_lufs = float(configured)
-            except (TypeError, ValueError):
-                target_lufs = None
-        if target_lufs is None:
-            original = next((track for track in tracks if track.default),
-                            tracks[0] if tracks else None)
-            if original is not None:
-                target_lufs = _measure_loudness(final_video, f"0:a:{original.number - 1}")
-        if target_lufs is None:
-            target_lufs = -20.0
-        target_lufs = max(-30.0, min(-14.0, target_lufs))
-        log(f"响度：原音轨 {target_lufs:.1f} LUFS；逐句先归一到 {CLIP_TARGET_LUFS:.0f} LUFS")
+    loudness_mode = _resolve_loudness_mode(
+        load_key_or("dubbing.loudness_mode", None),
+        load_key_or("dubbing.normalize_loudness", None))
+    configured_target = _clamp_loudness_target(
+        load_key_or("dubbing.loudness_target", None))
+    source_lufs: Optional[float] = None
+    if loudness_mode == "source":
+        original = next((track for track in tracks if track.default),
+                        tracks[0] if tracks else None)
+        if original is not None:
+            source_lufs = _measure_loudness(
+                final_video, f"0:a:{original.number - 1}")
+        if source_lufs is None or source_lufs <= LOUDNESS_GATE_FLOOR:
+            log("响度：读不到原音轨响度，改用标准响度")
+    target_lufs = _loudness_target(loudness_mode, configured_target, source_lufs)
+    if target_lufs is None:
+        log("响度：不处理（沿用 TTS 原始电平，句间音量差会保留）")
+    elif loudness_mode == "source":
+        log(f"响度：目标 {target_lufs:.1f} LUFS（对齐原音轨）；逐句归一到同一目标")
+    elif configured_target is not None:
+        log(f"响度：目标 {target_lufs:.1f} LUFS（设置值）；逐句归一到同一目标")
+    else:
+        log(f"响度：目标 {target_lufs:.1f} LUFS（标准响度，不参考原音轨）；"
+            "逐句归一到同一目标")
     groups = _group_rows(rows, float(load_key_or("dubbing.merge_max_gap", 0.35)))
     log(f"配音分组：{len(rows)} 条字幕 → {len(groups)} 组")
     trim_lead = float(load_key_or("dubbing.trim_lead", 0.05))
@@ -933,8 +1042,8 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
             trimmed_duration = _trim_edges(raw, trimmed, trim_lead, trim_trail)
             durations.append(trimmed_duration)
             trimmed_paths.append(trimmed)
-            measured = _measure_loudness(trimmed) if normalize_loudness else None
-            gain = _loudness_gain(measured, CLIP_TARGET_LUFS) if normalize_loudness else 0.0
+            measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
+            gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
             clip_gains.append(gain)
             if index % 10 == 0:
                 log(f"配音合成 {index + 1}/{len(groups)}：{duration:.2f}s → 裁剪后 "
@@ -969,7 +1078,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     dub_wav = DUB_DIR / "dub.wav"
     total = _assemble(scheduled, sample_rate, dub_wav)
     track_lufs: Optional[float] = None
-    if normalize_loudness and target_lufs is not None:
+    if target_lufs is not None:
         before = _measure_loudness(dub_wav)
         if before is not None:
             gain = _loudness_gain(before, target_lufs)
@@ -980,7 +1089,8 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     (DUB_DIR / "dubbing.json").write_text(json.dumps({
         "groups": len(groups), "rows": len(adjusted), "duration": total,
         "max_drift": max((abs(item["drift"]) for item in scheduled), default=0.0),
-        "loudness": {"clip_target": CLIP_TARGET_LUFS if normalize_loudness else None,
+        "loudness": {"mode": loudness_mode,
+                     "clip_target": target_lufs,
                      "track_target": target_lufs,
                      "track_measured": track_lufs},
         "tts_cache": {"hits": cache_hits, "groups": len(groups)},

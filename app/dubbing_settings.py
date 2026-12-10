@@ -95,6 +95,30 @@ class DubbingSettingsDialog(QDialog):
         self.merge_gap.setValue(float(load_key_or("dubbing.merge_max_gap", 0.35) or 0.35))
         form.addRow("短句合并间隔", self.merge_gap)
 
+        self.loudness_mode = QComboBox()
+        self.loudness_mode.addItem("标准化到标准响度（推荐，不参考原音轨）", "standard")
+        self.loudness_mode.addItem("对齐原音轨响度（旧行为）", "source")
+        self.loudness_mode.addItem("不处理（TTS 原始电平）", "off")
+        current_loudness = self._current_loudness_mode()
+        self.loudness_mode.setCurrentIndex(
+            max(0, self.loudness_mode.findData(current_loudness)))
+        self.loudness_mode.currentIndexChanged.connect(self._sync_loudness_controls)
+        form.addRow("响度", self.loudness_mode)
+
+        self.loudness_target = QDoubleSpinBox()
+        self.loudness_target.setRange(-30.0, -14.0)
+        self.loudness_target.setSingleStep(0.5)
+        self.loudness_target.setDecimals(1)
+        self.loudness_target.setSuffix(" LUFS")
+        self.loudness_target.setValue(self._current_loudness_target())
+        self.loudness_target.setToolTip("目标 integrated loudness；数值越大越响")
+        form.addRow("目标响度", self.loudness_target)
+
+        self.loudness_hint = QLabel()
+        self.loudness_hint.setStyleSheet("color: gray")
+        self.loudness_hint.setWordWrap(True)
+        form.addRow("", self.loudness_hint)
+
         self.track_mode = QComboBox()
         self.track_mode.addItem("自动：从第 2 轨起找空位，不覆盖已有音轨", "auto")
         self.track_mode.addItem("替换指定音轨（丢弃该轨内容）", "replace")
@@ -140,6 +164,7 @@ class DubbingSettingsDialog(QDialog):
         self._reload_presets()
         self._sync_voice_controls()
         self._sync_track_controls()
+        self._sync_loudness_controls()
 
     def _reload_presets(self) -> None:
         current = str(load_key_or("dubbing.voice_preset", "") or "")
@@ -189,6 +214,44 @@ class DubbingSettingsDialog(QDialog):
                 "原视频只有 1 条音轨时配音放第 2 轨；已有 N 条音轨时继续追加到"
                 "第 N+1 轨，原有音轨全部保留。")
 
+    def _sync_loudness_controls(self) -> None:
+        mode = str(self.loudness_mode.currentData() or "standard")
+        self.loudness_target.setEnabled(mode == "standard")
+        if mode == "standard":
+            self.loudness_hint.setText(
+                "所有句子（含单字/双字短句）都归一到同一响度。-16 LUFS 接近手机、"
+                "电脑、电视默认音量下的听感；-20~-14 都可，数值越大越响。")
+        elif mode == "source":
+            self.loudness_hint.setText(
+                "旧行为：整轨响度对齐原音轨，切换音轨时音量差最小；原音很轻时配音也会偏轻。")
+        else:
+            self.loudness_hint.setText(
+                "不做响度处理：保留 TTS 原始电平，句间音量差和短句偏响都会留下。")
+
+    @staticmethod
+    def _current_loudness_mode() -> str:
+        """读当前响度模式；旧配置只有 normalize_loudness 时按它映射。"""
+        mode = str(load_key_or("dubbing.loudness_mode", "") or "").strip().lower()
+        aliases = {
+            "standard": "standard", "auto": "standard", "normalize": "standard",
+            "source": "source", "match_source": "source", "match-source": "source",
+            "original": "source", "off": "off", "none": "off", "disabled": "off",
+        }
+        if mode in aliases:
+            return aliases[mode]
+        legacy = load_key_or("dubbing.normalize_loudness", None)
+        if legacy is None:
+            return "standard"
+        return "standard" if bool(legacy) else "off"
+
+    @staticmethod
+    def _current_loudness_target() -> float:
+        try:
+            value = float(load_key_or("dubbing.loudness_target", -16.0))
+        except (TypeError, ValueError):
+            return -16.0
+        return max(-30.0, min(-14.0, value))
+
     def _browse_repo(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择 Ming-3.0-tts 目录", self.repo.text() or ".")
         if path:
@@ -229,6 +292,8 @@ class DubbingSettingsDialog(QDialog):
             "dubbing.voice_preset": self.preset.currentData() or "",
             "dubbing.max_speedup": float(self.max_speedup.value()),
             "dubbing.merge_max_gap": float(self.merge_gap.value()),
+            "dubbing.loudness_mode": self.loudness_mode.currentData(),
+            "dubbing.loudness_target": float(self.loudness_target.value()),
             "dubbing.track_mode": self.track_mode.currentData(),
             "dubbing.replace_track": int(self.replace_track.value()),
             "dubbing.overwrite_source": self.overwrite.isChecked(),
