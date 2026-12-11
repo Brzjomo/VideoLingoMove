@@ -108,9 +108,10 @@ class ReDubDialog(QDialog):
         self._refresh()
 
     def _browse_video(self) -> None:
+        from app.ingest import dialog_filter
+
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择视频", str(self.result_dir),
-            "视频 (*.mp4 *.mkv *.mov *.avi *.webm);;所有文件 (*)")
+            self, "选择视频", str(self.result_dir), dialog_filter(video_only=True))
         if path:
             self.video_edit.setText(path)
 

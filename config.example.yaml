@@ -196,6 +196,10 @@ allowed_video_formats:
 - 'flv'
 - 'wmv'
 - 'webm'
+# MPEG-TS 家族：电视录制/摄像机原盘（.ts 单流、.m2ts AVCHD、.mts 摄像机）
+- 'ts'
+- 'm2ts'
+- 'mts'
 
 allowed_audio_formats:
 - 'wav'

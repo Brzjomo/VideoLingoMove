@@ -51,6 +51,59 @@ def probe_duration(media_file: str, timeout: float | None = None) -> float:
         )
 
 
+# ---------------------------------------------------------------- TS 识别 ----
+# `.ts` 同时是「MPEG-TS 视频」和「TypeScript 源码」的后缀：只按扩展名过滤，
+# 拖一个代码目录进来就会把 .ts 源码当成视频入队（后面时长探测失败、任务报错）。
+# MPEG-TS 是定长分包：188 字节裸 TS、192 字节 M2TS（前 4 字节时间戳），包首
+# 固定 0x47。读前 1KB 比对同步字节即可判定，不发子进程、不调 ffprobe。
+MPEGTS_SUFFIXES = {'.ts', '.m2ts', '.mts'}
+_MPEGTS_SYNC = 0x47
+#: (包长, 同步字节偏移)
+_MPEGTS_LAYOUTS = ((188, 0), (192, 4))
+#: 连读多少个同步字节才认；4 个足以让文本误判概率低到可忽略
+_MPEGTS_PACKETS = 4
+_MPEGTS_HEAD = 192 * _MPEGTS_PACKETS + 8
+
+
+def looks_like_mpegts(path) -> bool:
+    """这个 `.ts`/`.m2ts`/`.mts` 到底是 MPEG-TS 视频，还是同后缀的源码文件？
+
+    同步字节不一定在文件开头（录到一半开始录像的流照样能播），所以在包长
+    对齐的前提下向后扫描；连续 4 个同步字节才算视频。文本文件里恰好每隔
+    188 字节都是 0x47 几乎不可能，误判可忽略。
+    读不到（权限/文件被占）时返回 True：宁可让它在后面探测时报错，也不要
+    静默吞掉用户的真实素材。
+    """
+    try:
+        with open(path, 'rb') as handle:
+            head = handle.read(_MPEGTS_HEAD)
+    except OSError:
+        return True
+    for stride, skip in _MPEGTS_LAYOUTS:
+        last = len(head) - stride * (_MPEGTS_PACKETS - 1)
+        for start in range(skip, last):
+            if all(head[start + stride * i] == _MPEGTS_SYNC
+                   for i in range(_MPEGTS_PACKETS)):
+                return True
+    return False
+
+
+def is_supported_video(path, video_exts=None) -> bool:
+    """这个文件算不算「可处理的视频」。
+
+    `allowed_video_formats` 是随安装生成的用户配置（`config.yaml` 不进版本库，
+    升级时也不会补新键），所以给旧配置加 `ts` 是加不进去的。这里让 MPEG-TS
+    家族按**内容**放行：必须通过同步字节校验，同后缀的 TypeScript 源码照样
+    进不来，白名单对其它格式的作用不变。
+    """
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in MPEGTS_SUFFIXES:
+        return looks_like_mpegts(path)
+    if video_exts is None:
+        video_exts = load_key("allowed_video_formats")
+    return ext.lstrip('.') in video_exts
+
+
 # 本流程自己生成的成品，永远不算"待处理的源视频"。
 # 旧实现用 `not file.startswith("output/output")` 过滤，方向是错的（两个方向都错）：
 #   - 标题以 output 开头的合法输入（如 `output tutorial.mp4`）会被误排除；
@@ -66,11 +119,9 @@ def find_video_files(save_path='output'):
       - 1 个 → 返回该文件
       - 多个 → 打印告警并返回**修改时间最新**的那个（旧行为是直接抛错）
     """
-    video_files = [
-        file for file in glob.glob(save_path + "/*")
-        if os.path.isfile(file)
-        and os.path.splitext(file)[1][1:].lower() in load_key("allowed_video_formats")
-    ]
+    video_exts = load_key("allowed_video_formats")
+    video_files = [file for file in glob.glob(save_path + "/*")
+                   if os.path.isfile(file) and is_supported_video(file, video_exts)]
     # change \\ to /, this happen on windows
     if sys.platform.startswith('win'):
         video_files = [file.replace("\\", "/") for file in video_files]

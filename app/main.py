@@ -79,7 +79,8 @@ class DropZone(QFrame):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.setMinimumHeight(110)
-        self._hint = QLabel("把视频、多个视频或整个文件夹拖到这里\n（支持 mp4/mkv/mov/avi… 以及音频）", self)
+        self._hint = QLabel("把视频、多个视频或整个文件夹拖到这里\n"
+                            "（支持 mp4/mkv/mov/ts 等常见格式，以及音频）", self)
         self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._hint.setStyleSheet("color: #666; font-size: 14px;")
         layout = QVBoxLayout(self)
@@ -538,9 +539,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 入队 ----
 
     def pick_files(self) -> None:
+        from app.ingest import dialog_filter
+
         files, _ = QFileDialog.getOpenFileNames(
-            self, "选择视频/音频", str(Path.home()),
-            "媒体文件 (*.mp4 *.mkv *.mov *.avi *.flv *.wmv *.webm *.wav *.mp3 *.flac *.m4a);;所有文件 (*.*)",
+            self, "选择视频/音频", str(Path.home()), dialog_filter(),
         )
         if files:
             self.add_paths(files)

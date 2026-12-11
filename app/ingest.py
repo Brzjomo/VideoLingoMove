@@ -2,6 +2,8 @@
 
 规则：
 * 文件：按 `allowed_video_formats + allowed_audio_formats` 过滤；
+  `.ts`/`.m2ts`/`.mts` 额外按 MPEG-TS 同步字节校验，避免把 TypeScript 源码
+  当成视频（见 `core.step1_input.looks_like_mpegts`）；
 * 目录：递归查找，按**自然顺序**（1、2、3…10，而不是 1、10、11…2）排序；
   跳过 `output/`、`results/`、`_model_cache/` 等产物目录；
 * 同一目录下多选/拖入的多个文件也按自然顺序排；跨目录时保持传入顺序；
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Iterable, List
 
 from core.config_utils import load_key_or
+from core.step1_input import MPEGTS_SUFFIXES, looks_like_mpegts
 
 #: 路径里的数字块；用于让 "2" 排在 "10" 前面（按字符比较会排反）
 _DIGITS = re.compile(r"(\d+)")
@@ -61,7 +64,7 @@ GENERATED_NAMES = {"output_sub.mp4", "output_dub.mp4"}
 APPLE_DOUBLE_PREFIX = "._"
 #: 递归时跳过的目录（产物/缓存/环境）
 SKIP_DIRS = {"output", "results", ".venv", "_model_cache", "_downloads",
-             "ffmpeg", ".git", "logs", "__macosx"}
+             "ffmpeg", ".git", "logs", "__macosx", "node_modules"}
 
 
 def is_ignored_name(name: str) -> bool:
@@ -89,6 +92,33 @@ def media_extensions() -> set:
     }
 
 
+def _glob_patterns(exts: Iterable) -> List[str]:
+    """把 config 里的扩展名（`mp4` / `.MP4`）规范成 `*.mp4`，去重保序。"""
+    patterns: List[str] = []
+    for ext in exts or []:
+        name = str(ext).strip().lower().lstrip(".")
+        if name and f"*.{name}" not in patterns:
+            patterns.append(f"*.{name}")
+    return patterns
+
+
+def dialog_filter(video_only: bool = False) -> str:
+    """给 QFileDialog 用的过滤器字符串，由 config 的格式白名单生成。
+
+    以前 `app/main.py` 与 `app/redub_dialog.py` 各自硬编码了一份后缀列表，
+    和在 config 里加格式这件事脱节：config 认 `.ts`，对话框却选不出来。
+    统一走这里，以后加格式只改 config。
+    """
+    videos = _glob_patterns(load_key_or("allowed_video_formats", []) or [])
+    label, patterns = "视频", videos
+    if not video_only:
+        audios = _glob_patterns(load_key_or("allowed_audio_formats", []) or [])
+        label, patterns = "媒体文件", videos + audios
+    if not patterns:
+        return "所有文件 (*.*)"
+    return f"{label} ({' '.join(patterns)});;所有文件 (*.*)"
+
+
 def is_media_file(path: Path, extensions: set | None = None) -> bool:
     extensions = extensions or media_extensions()
     path = Path(path)
@@ -98,7 +128,12 @@ def is_media_file(path: Path, extensions: set | None = None) -> bool:
         return False
     if is_ignored_path(path):
         return False
-    return path.suffix.lower() in extensions
+    suffix = path.suffix.lower()
+    # `.ts` 也是 TypeScript 源码的后缀：按内容判定，而不是只看 config 白名单
+    # （旧 config.yaml 里没有 ts，升级后不该还得手改配置才能用）
+    if suffix in MPEGTS_SUFFIXES:
+        return looks_like_mpegts(path)
+    return suffix in extensions
 
 
 def has_same_name_subtitle(path: str | Path,

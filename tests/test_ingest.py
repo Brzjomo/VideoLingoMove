@@ -147,5 +147,70 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(len(skipped), 1, "同一个被跳过的文件只报一次")
 
 
+class TestMpegtsSniff(unittest.TestCase):
+    """`.ts` 既是 MPEG-TS 视频也是 TypeScript 源码，靠同步字节区分。
+
+    纯按扩展名过滤时，拖一个代码目录进来会把 .ts 源码当视频入队。
+    """
+
+    EXTS = EXTS | {".ts", ".m2ts", ".mts"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _packets(count=6, stride=188, prefix=0):
+        """拼 count 个定长包：prefix 个字节 + 每包 0x47 开头 + 填充。"""
+        return bytes(prefix) + (b"\x47" + bytes(stride - 1)) * count
+
+    def _write(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        return path
+
+    def test_typescript_source_is_not_media(self):
+        source = ("import { ref } from 'vue';\n"
+                  "export const count: number = 0;\n"
+                  "function tick(): void { count += 1; }\n") * 40
+        path = self._write("index.ts", source.encode("utf-8"))
+        self.assertFalse(ingest.is_media_file(path, self.EXTS))
+        self.assertEqual(ingest.expand_paths([path], self.EXTS), [])
+
+    def test_mpegts_188_packets_accepted(self):
+        path = self._write("record.ts", self._packets())
+        self.assertTrue(ingest.is_media_file(path, self.EXTS))
+
+    def test_m2ts_192_packets_accepted(self):
+        path = self._write("camera.m2ts", self._packets(stride=192, prefix=4))
+        self.assertTrue(ingest.is_media_file(path, self.EXTS))
+
+    def test_stream_starting_mid_file_accepted(self):
+        """录制从流中间开始：同步字节不在文件开头，也要能认出来。"""
+        path = self._write("late.ts", self._packets(prefix=37))
+        self.assertTrue(ingest.is_media_file(path, self.EXTS))
+
+    def test_too_short_to_be_video(self):
+        path = self._write("tiny.ts", self._packets(count=2))
+        self.assertFalse(ingest.is_media_file(path, self.EXTS))
+
+    def test_ts_video_works_with_old_config(self):
+        """旧 config.yaml 的白名单里没有 ts，也要能入队（升级不用手改配置）。"""
+        legacy_exts = set(EXTS)
+        video = self._write("record.ts", self._packets())
+        self.assertTrue(ingest.is_media_file(video, legacy_exts))
+        code = self._write("main.ts", b"export const a = 1;\n" * 80)
+        self.assertFalse(ingest.is_media_file(code, legacy_exts))
+
+    def test_mixed_folder_keeps_only_real_video(self):
+        self._write("index.ts", b"export const a = 1;\n" * 60)
+        self._write("main.ts", self._packets())
+        found = ingest.expand_paths([self.root], self.EXTS)
+        self.assertEqual([p.name for p in found], ["main.ts"])
+
+
 if __name__ == "__main__":
     unittest.main()

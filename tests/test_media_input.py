@@ -116,6 +116,14 @@ class MediaInputTest(unittest.TestCase):
 
     # ---------------- 时长探测 ----------------
 
+    def test_typescript_ts_in_output_is_not_a_source(self):
+        """output/ 里混进 .ts 源码时不能当源视频；真 TS 视频照常识别。"""
+        (self.output / "index.ts").write_bytes(b"export const a = 1;\n" * 80)
+        with self.assertRaises(FileNotFoundError):
+            step1_input.find_video_files()
+        (self.output / "record.ts").write_bytes((b"\x47" + bytes(187)) * 4)
+        self.assertTrue(step1_input.find_video_files().endswith("record.ts"))
+
     def test_probe_duration_raises_clear_error_on_missing_file(self):
         with self.assertRaises(RuntimeError):
             step1_input.probe_duration(str(self.output / "nope.mp4"))
