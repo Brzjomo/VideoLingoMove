@@ -1205,11 +1205,11 @@ class TestHybridDubbingIntegration(unittest.TestCase):
             def fake_fit(trimmed, fitted, ratio, gain):
                 Path(fitted).write_bytes(Path(trimmed).read_bytes())
 
-            def fake_assemble(scheduled, sample_rate, dub_wav):
+            def fake_assemble(scheduled, sample_rate, dub_wav, min_duration=0.0):
                 write_wav(Path(dub_wav), seconds=8.0, sr=sample_rate)
                 return 8.0
 
-            def fake_mux(final_video, dub_wav, output, tracks, plan):
+            def fake_mux(final_video, dub_wav, output, tracks, plan, dub_min_duration=0.0):
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
                 Path(output).write_bytes(b"muxed-mp4")
 

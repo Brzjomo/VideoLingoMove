@@ -2,7 +2,7 @@
 title: 配音（Ming-3.0-tts）设计方案
 layer: 05-guides
 status: implemented-experimental
-last_verified: 2026-12-03
+last_verified: 2026-12-14
 ---
 
 # 配音（Ming-3.0-tts）设计方案
@@ -193,6 +193,7 @@ ffmpeg -y -i final.mp4 -i dub.wav \
 - MP4 不保存 `title`，播放器里显示的轨名来自 `handler_name`，所以配音同时写
   `title` 和 `handler_name=中文配音`；
 - 不再使用 `-shortest`：字幕/配音比画面短时不会把成片裁短；
+- 配音轨通过 `-filter:a:<dub> apad=whole_dur=<视频时长>` 兜底补齐末尾静音，并启用 `-movflags +faststart` 将 `moov` 前置，保证末尾无解说段也能正常拖拽 seek；
 - 纯音频输入：输出 `<name>.mp4`（只有音轨），不强行造视频；
 - 不覆盖原视频文件（`overwrite_source=true` 时除外）。
 
@@ -525,3 +526,12 @@ TTS 会一路合成到整段结束；点停止则引擎线程继续跑，最后�
 为什么 -16 LUFS：多数手机/电脑/电视用默认音量时，-16 LUFS 的语音清晰可懂；
 -14（更响，接近流媒体）到 -20（更轻，接近纪录片）都在可选范围内。整轨仍是
 单声道 44.1kHz、true peak ≤-1.5 dBTP。
+
+## 十九、配音轨尾部静音补齐与 MP4 拖拽修复（v4.3.38）
+
+- **现象**：视频末尾存在无解说静音段时，切换至中文配音轨后点击/拖拽该时间点之后的进度条，播放器卡顿并跳回 `00:00` 重播；原音轨正常。
+- **根因**：`_assemble()` 仅按最后一条配音结束时间 + 0.2s 分配 WAV 缓冲区，混流也未对配音轨补静音，导致 MP4 中配音流时长短于视频流；seek 越过配音流 EOF 后播放器回退重播。
+- **修复**：
+  1. `_assemble(..., min_duration=...)` 在末尾补齐数字静音至 `max(last_end + 0.2, min_duration)`（不影响 `ebur128` 响度测量，不截断超出视频时长的语音）。
+  2. `_mux_command()` / `_mux()` 为配音轨追加 `apad=whole_dur=<duration>`（直接调用 `_mux` 时自动探测源视频时长兜底）并启用 `-movflags +faststart`。
+  3. `run_dubbing()` 取输入视频与成片视频的较大时长传给 `_assemble` 和 `_mux`。

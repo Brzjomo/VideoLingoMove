@@ -589,9 +589,16 @@ def _read_samples(path: Path) -> tuple[np.ndarray, int]:
     return data, int(sr)
 
 
-def _assemble(scheduled: List[Dict[str, Any]], sample_rate: int, path: Path) -> float:
+def _assemble(scheduled: List[Dict[str, Any]], sample_rate: int, path: Path,
+              min_duration: float = 0.0) -> float:
+    """将对齐后的配音片段按时间戳拼成整轨 WAV，并在末尾补齐静音至至少 min_duration。
+
+    确保配音轨不短于视频时长（避免播放器在无配音尾段 seek 时因音轨 EOF 重置回开头），
+    同时绝不截断超出 min_duration 的语音。
+    """
     duration = max((float(item["end"]) for item in scheduled), default=0.0)
-    total = int(np.ceil((duration + 0.2) * sample_rate))
+    target_duration = max(duration + 0.2, float(min_duration or 0.0))
+    total = int(np.ceil(target_duration * sample_rate))
     buffer = np.zeros(total, dtype=np.float32)
     for item in scheduled:
         data, sr = _read_samples(Path(item["audio"]))
@@ -718,7 +725,8 @@ def _plan_stream_order(tracks: List[AudioTrack],
 
 def _mux_command(final_video: Path, dub_wav: Path, output: Path,
                  tracks: List[AudioTrack], plan: Dict[str, Any],
-                 copy_audio: bool = True) -> List[str]:
+                 copy_audio: bool = True,
+                 dub_min_duration: float = 0.0) -> List[str]:
     """按规划的音轨顺序拼 ffmpeg 命令；元数据/默认轨落在真正的配音轨上。"""
     order = _plan_stream_order(tracks, plan)
     dub_index = next(index for index, item in enumerate(order)
@@ -738,6 +746,8 @@ def _mux_command(final_video: Path, dub_wav: Path, output: Path,
     for index, item in enumerate(order):
         if item["source"] == "dub":
             cmd += [f"-c:a:{index}", "aac", f"-b:a:{index}", "192k"]
+            if dub_min_duration and dub_min_duration > 0:
+                cmd += [f"-filter:a:{index}", f"apad=whole_dur={float(dub_min_duration):.3f}"]
         elif copy_audio and item["track"].codec.lower() in MP4_AUDIO_CODECS:
             cmd += [f"-c:a:{index}", "copy"]
         else:
@@ -766,19 +776,25 @@ def _mux_command(final_video: Path, dub_wav: Path, output: Path,
             f"-metadata:s:a:{dub_index}", "language=zho",
             f"-disposition:a:{dub_index}",
             "default" if not originals else "0",
+            "-movflags", "+faststart",
             str(output)]
     return cmd
 
 
 def _mux(final_video: Path, dub_wav: Path, output: Path,
          tracks: Optional[List[AudioTrack]] = None,
-         plan: Optional[Dict[str, Any]] = None) -> None:
+         plan: Optional[Dict[str, Any]] = None,
+         dub_min_duration: float = 0.0) -> None:
     tracks = list(tracks or [])
     plan = plan or _plan_track_layout(len(tracks), "auto", 2)
+    target_duration = float(dub_min_duration or 0.0)
+    if target_duration <= 0 and final_video.is_file():
+        target_duration = _media_duration(final_video)
     error = ""
     # 先尝试音轨直接 copy（不二次损失）；原音编码与 MP4 不兼容时整体转 AAC
     for copy_audio in (True, False):
-        cmd = _mux_command(final_video, dub_wav, output, tracks, plan, copy_audio)
+        cmd = _mux_command(final_video, dub_wav, output, tracks, plan,
+                           copy_audio, dub_min_duration=target_duration)
         proc = run_hidden(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace")
         if proc.returncode == 0:
@@ -1797,8 +1813,12 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     _write_srt(adjusted, DUB_DIR / "dub.srt")
     eu.check_cancel()  # 拼接整轨前也可暂停/停止（此时所有片段都已缓存）
     sample_rate = (provider.sample_rate if provider is not None else None) or detected_sample_rate or 44100
+    final_video_duration = (
+        _media_duration(final_video) if final_video != Path(media) else video_duration
+    )
+    target_duration = max(video_duration, final_video_duration)
     dub_wav = DUB_DIR / "dub.wav"
-    total = _assemble(scheduled, sample_rate, dub_wav)
+    total = _assemble(scheduled, sample_rate, dub_wav, min_duration=target_duration)
     track_lufs: Optional[float] = None
     if target_lufs is not None:
         before = _measure_loudness(dub_wav)
@@ -1842,7 +1862,8 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     if overwrite:
         # 先写临时文件再替换，避免 ffmpeg 读写同一路径
         output = Path(media).with_suffix(".dubbing_tmp.mp4")
-        _mux(final_video, dub_wav, output, tracks, plan)
+        _mux(final_video, dub_wav, output, tracks, plan,
+             dub_min_duration=target_duration)
         os.replace(output, Path(media))
         telemetry["post_seconds"] = round(
             telemetry["post_seconds"] + max(0.0, time.monotonic() - mux_t0), 3
@@ -1856,7 +1877,8 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     output = Path("output") / f"{Path(media).stem}.mp4"
     if output.resolve() == Path(media).resolve():
         output = Path("output") / f"{Path(media).stem}_voiced.mp4"
-    _mux(final_video, dub_wav, output, tracks, plan)
+    _mux(final_video, dub_wav, output, tracks, plan,
+         dub_min_duration=target_duration)
     telemetry["post_seconds"] = round(
         telemetry["post_seconds"] + max(0.0, time.monotonic() - mux_t0), 3
     )

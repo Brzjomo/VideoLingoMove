@@ -148,6 +148,52 @@ class TestDubbingHelpers(unittest.TestCase):
         self.assertEqual(len(groups), 2)
         self.assertEqual(groups[0]["Translation"], "第一句，第二句")
 
+    def test_assemble_pads_trailing_silence_to_min_duration(self):
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+
+        sr = 16000
+        tone = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(sr * 0.5)) / sr)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip = root / "clip.wav"
+            out = root / "dub.wav"
+            sf.write(str(clip), tone, sr)
+            duration = timeline._assemble(
+                [{"start": 0.0, "end": 0.5, "audio": str(clip)}],
+                sr,
+                out,
+                min_duration=5.0,
+            )
+            data, read_sr = sf.read(str(out), dtype="float32")
+            self.assertEqual(read_sr, sr)
+            self.assertGreaterEqual(duration, 5.0)
+            self.assertGreaterEqual(len(data) / sr, 5.0)
+            self.assertTrue(np.all(data[int(1.0 * sr):] == 0.0))
+
+    def test_assemble_does_not_truncate_when_speech_exceeds_min_duration(self):
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+
+        sr = 16000
+        tone = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(sr * 0.8)) / sr)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip = root / "clip.wav"
+            out = root / "dub.wav"
+            sf.write(str(clip), tone, sr)
+            duration = timeline._assemble(
+                [{"start": 0.0, "end": 0.8, "audio": str(clip)}],
+                sr,
+                out,
+                min_duration=0.3,
+            )
+            data, _ = sf.read(str(out), dtype="float32")
+            self.assertGreaterEqual(duration, 1.0)
+            self.assertGreaterEqual(len(data) / sr, 1.0)
+
 
 class TestLoudnessNormalization(unittest.TestCase):
     """标准响度：默认不参考原音轨；短句不能被 ebur128 的绝对门限抬到 +15dB。"""
@@ -284,10 +330,12 @@ class TestMuxCommand(unittest.TestCase):
     def _maps(cmd):
         return [cmd[index + 1] for index, arg in enumerate(cmd) if arg == "-map"]
 
-    def _build(self, tracks, mode="auto", replace_track=2, copy_audio=True):
+    def _build(self, tracks, mode="auto", replace_track=2, copy_audio=True,
+               dub_min_duration=0.0):
         plan = timeline._plan_track_layout(len(tracks), mode, replace_track)
         return timeline._mux_command(Path("in.mp4"), Path("dub.wav"),
-                                     Path("out.mp4"), tracks, plan, copy_audio)
+                                     Path("out.mp4"), tracks, plan, copy_audio,
+                                     dub_min_duration=dub_min_duration)
 
     def test_maps_append_dub_after_two_originals(self):
         tracks = [
@@ -329,6 +377,65 @@ class TestMuxCommand(unittest.TestCase):
         self.assertEqual(self._maps(cmd), ["0:v:0?", "1:a:0"])
         self.assertEqual(cmd[cmd.index("-disposition:a:0") + 1], "default")
         self.assertIn("handler_name=中文配音", cmd)
+
+    def test_dub_min_duration_adds_apad_and_faststart_while_copying_original(self):
+        tracks = [timeline.AudioTrack(number=1, codec="aac", default=True)]
+        cmd = self._build(tracks, dub_min_duration=2400.316)
+        self.assertEqual(cmd[cmd.index("-c:a:0") + 1], "copy")
+        self.assertEqual(cmd[cmd.index("-c:a:1") + 1], "aac")
+        self.assertEqual(cmd[cmd.index("-filter:a:1") + 1], "apad=whole_dur=2400.316")
+        faststart_idx = cmd.index("-movflags")
+        self.assertEqual(cmd[faststart_idx + 1], "+faststart")
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "需要 ffmpeg/ffprobe",
+    )
+    def test_mux_pads_short_dub_wav_to_video_duration(self):
+        import json
+        import subprocess
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_mp4 = root / "src.mp4"
+            dub_wav = root / "dub.wav"
+            out_mp4 = root / "out.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=3.0",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=3.0",
+                    "-c:v", "libx264", "-t", "3.0",
+                    "-c:a", "aac", "-t", "3.0",
+                    str(src_mp4),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            sr = 44100
+            tone = (0.2 * np.sin(2 * np.pi * 440 * np.arange(sr) / sr)).astype(np.float32)
+            sf.write(str(dub_wav), tone, sr)
+
+            tracks = timeline._probe_audio_tracks(src_mp4)
+            plan = timeline._plan_track_layout(len(tracks), "auto", 2)
+            timeline._mux(src_mp4, dub_wav, out_mp4, tracks, plan)
+
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "a:1",
+                    "-show_entries", "stream=duration", "-of", "json",
+                    str(out_mp4),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            streams = json.loads(probe.stdout)["streams"]
+            self.assertEqual(len(streams), 1)
+            self.assertGreaterEqual(float(streams[0]["duration"]), 2.95)
 
 
 class TestSubtitleInput(unittest.TestCase):
