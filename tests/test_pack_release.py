@@ -46,7 +46,7 @@ class TestPackRelease(unittest.TestCase):
         self.assertIn(digest, sums)
 
     def test_version_read_from_app(self):
-        self.assertEqual(pack_release.version(), "4.3.32")
+        self.assertEqual(pack_release.version(), "4.3.33")
 
 
 if __name__ == "__main__":
