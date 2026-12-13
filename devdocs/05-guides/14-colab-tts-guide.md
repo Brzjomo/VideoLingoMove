@@ -2,7 +2,7 @@
 title: Google Colab 集成 Ming-3.0-tts 配置与使用指南
 layer: 05-guides
 status: implemented
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 ---
 
 # Google Colab 集成 Ming-3.0-tts 配置与使用指南
@@ -122,8 +122,15 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 - **混合模式（`hybrid`）执行策略**：
   1. 本地引擎就绪后**立即**优先处理不含数字符号的普通句（不等 Colab 部署完成）；
   2. 同时在后台并发拉起 `1–4` 个 Colab GPU 实例并安装 `pynini`；
-  3. Colab 实例就绪后优先抢占含数字符号的句子，做完后再协助分担普通句；本地与 Colab 每完成一句都会实时输出进度与剩余句数；
+  3. Colab 实例就绪后优先抢占含数字符号的句子，做完后再协助分担普通句；本地与 Colab 每完成一句都会实时输出进度、耗时拆分（Colab 会显示 `耗时 Xs（推理 Ys / 传输 Zs）`）与剩余句数；
   4. 若普通句已全部做完而 Colab 仍在启动/处理中，本地会等待 Colab 完成数字符号句；**只有当所有 Colab 实例均启动失败、连续合成报错熔断或彻底不可用时，才自动回退由本地兜底并记录警告日志**。
+
+### 3. 推理与传输加速（v4.3.37）
+
+- **定向复数/STFT 兼容层 + TF32**：针对 Colab PyTorch 2.10+ 的 `bcomplex32` 缺失算子问题，改用只包装复数/FFT/STFT 与复数二元运算的定向兼容层（替代拦截全量算子的 `TorchFunctionMode`，消除逐算子 Python 调度拖慢），并开启 CUDA TF32 与 `torch.no_grad()` 推理。
+- **长连接与会话复用**：Jupyter Kernel `wss://` 执行通道采用按实例复用的长连接（收到首帧前若断流会自动重连一次）；HTTP 控制面与文件下载复用线程级 Keep-Alive `requests.Session`，并对返回 `403/404` 的 `/files/` 端点自动记忆跳过，直连 `/api/contents/`。
+- **无损 FLAC 传输与捎带清理**：远端合成结果以无损压缩 `.flac`（`PCM_16`）落盘回传并在本地解码为 WAV（传输体积较未压缩 WAV 缩小约 3–4 倍），旧临时文件随下一句 `synthesize_job` 的 `cleanup_rel_wavs` 捎带删除，免去每句第二次 WebSocket 清理握手。
+- **逐句耗时拆分日志**：日志实时输出 `耗时 Xs（推理 Ys / 传输 Zs）`，直观区分远端 GPU 计算与跨境网络传输耗时。
 
 ---
 

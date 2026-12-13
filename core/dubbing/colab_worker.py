@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -120,114 +122,105 @@ def _no_bcomplex32(force: bool = False):
     if bcomplex32_dtype is None and not force:
         return contextlib.nullcontext()
 
-    from torch.overrides import TorchFunctionMode
-
-    _COMPLEX_BINOPS = {
-        torch.Tensor.__mul__,
-        torch.Tensor.__rmul__,
-        torch.Tensor.mul,
-        torch.Tensor.mul_,
-        torch.mul,
-        torch.Tensor.__add__,
-        torch.Tensor.__radd__,
-        torch.Tensor.add,
-        torch.Tensor.add_,
-        torch.add,
-        torch.Tensor.__sub__,
-        torch.Tensor.__rsub__,
-        torch.Tensor.sub,
-        torch.Tensor.sub_,
-        torch.sub,
-        torch.Tensor.__truediv__,
-        torch.Tensor.__rtruediv__,
-        torch.Tensor.div,
-        torch.Tensor.div_,
-        torch.div,
-        torch.true_divide,
-    }
-    _COMPLEX_FUNCS = {
-        torch.polar,
-        torch.complex,
-        torch.view_as_complex,
-        torch.stft,
-        torch.istft,
-        torch.fft.rfft,
-        torch.fft.fft,
-        torch.fft.irfft,
-        torch.fft.ifft,
-    }
-    _CAST_FUNCS = {
-        torch.Tensor.to,
-        torch.Tensor.float,
-        torch.Tensor.type,
-    }
-
-    def _has_complex(obj) -> bool:
-        if isinstance(obj, complex):
-            return True
+    def _promote_complex_args(obj):
         if isinstance(obj, torch.Tensor):
-            return obj.is_complex()
-        if isinstance(obj, (list, tuple)):
-            return any(_has_complex(x) for x in obj)
-        if isinstance(obj, dict):
-            return any(_has_complex(v) for v in obj.values())
-        return False
-
-    def _has_bcomplex32(obj) -> bool:
-        if bcomplex32_dtype is None:
-            return False
-        if isinstance(obj, torch.Tensor):
-            return obj.dtype == bcomplex32_dtype
-        if isinstance(obj, (list, tuple)):
-            return any(_has_bcomplex32(x) for x in obj)
-        if isinstance(obj, dict):
-            return any(_has_bcomplex32(v) for v in obj.values())
-        return False
-
-    def _promote_bf16_and_bc32(obj):
-        if isinstance(obj, torch.Tensor):
-            if bcomplex32_dtype is not None and obj.dtype == bcomplex32_dtype:
+            if bcomplex32_dtype is not None and obj.dtype is bcomplex32_dtype:
                 return obj.to(torch.complex64)
-            if obj.dtype == torch.bfloat16:
+            if obj.dtype is torch.bfloat16:
                 return obj.float()
             return obj
         if isinstance(obj, list):
-            return [_promote_bf16_and_bc32(x) for x in obj]
+            return [_promote_complex_args(x) for x in obj]
         if isinstance(obj, tuple):
-            return tuple(_promote_bf16_and_bc32(x) for x in obj)
+            return tuple(_promote_complex_args(x) for x in obj)
         if isinstance(obj, dict):
-            return {k: _promote_bf16_and_bc32(v) for k, v in obj.items()}
+            return {k: _promote_complex_args(v) for k, v in obj.items()}
         return obj
 
-    def _promote_bc32_only(obj):
-        if bcomplex32_dtype is None:
-            return obj
-        if isinstance(obj, torch.Tensor):
-            if obj.dtype == bcomplex32_dtype:
-                return obj.to(torch.complex64)
-            return obj
-        if isinstance(obj, list):
-            return [_promote_bc32_only(x) for x in obj]
-        if isinstance(obj, tuple):
-            return tuple(_promote_bc32_only(x) for x in obj)
-        if isinstance(obj, dict):
-            return {k: _promote_bc32_only(v) for k, v in obj.items()}
-        return obj
+    def _wrap_complex_fn(orig):
+        def _fn(*args, **kwargs):
+            return orig(*_promote_complex_args(args), **_promote_complex_args(kwargs))
+        return _fn
 
-    class _NoBComplex32Mode(TorchFunctionMode):
-        def __torch_function__(self, func, types, args=(), kwargs=None):
-            kwargs = kwargs or {}
-            if func in _COMPLEX_FUNCS or (
-                func in _COMPLEX_BINOPS and (_has_complex(args) or _has_complex(kwargs))
+    def _wrap_tensor_binop(orig):
+        def _fn(self, other, *args, **kwargs):
+            if type(other) is complex:
+                if self.dtype is torch.bfloat16:
+                    return orig(self.float(), other, *args, **kwargs)
+                if bcomplex32_dtype is not None and self.dtype is bcomplex32_dtype:
+                    return orig(self.to(torch.complex64), other, *args, **kwargs)
+            elif bcomplex32_dtype is not None:
+                self_bc = self.dtype is bcomplex32_dtype
+                other_bc = isinstance(other, torch.Tensor) and other.dtype is bcomplex32_dtype
+                if self_bc or other_bc:
+                    s = self.to(torch.complex64) if self_bc else (self.float() if self.dtype is torch.bfloat16 else self)
+                    o = other.to(torch.complex64) if other_bc else (
+                        other.float() if isinstance(other, torch.Tensor) and other.dtype is torch.bfloat16 else other
+                    )
+                    return orig(s, o, *args, **kwargs)
+            return orig(self, other, *args, **kwargs)
+        return _fn
+
+    def _wrap_torch_binop(orig):
+        def _fn(a, b, *args, **kwargs):
+            a_cx = type(a) is complex or (isinstance(a, torch.Tensor) and a.is_complex())
+            b_cx = type(b) is complex or (isinstance(b, torch.Tensor) and b.is_complex())
+            if a_cx or b_cx:
+                if isinstance(a, torch.Tensor):
+                    if bcomplex32_dtype is not None and a.dtype is bcomplex32_dtype:
+                        a = a.to(torch.complex64)
+                    elif a.dtype is torch.bfloat16:
+                        a = a.float()
+                if isinstance(b, torch.Tensor):
+                    if bcomplex32_dtype is not None and b.dtype is bcomplex32_dtype:
+                        b = b.to(torch.complex64)
+                    elif b.dtype is torch.bfloat16:
+                        b = b.float()
+            return orig(a, b, *args, **kwargs)
+        return _fn
+
+    @contextlib.contextmanager
+    def _ctx():
+        saved = []
+        try:
+            for attr in ("polar", "complex", "view_as_complex", "stft", "istft"):
+                if hasattr(torch, attr):
+                    orig = getattr(torch, attr)
+                    saved.append((torch, attr, orig))
+                    setattr(torch, attr, _wrap_complex_fn(orig))
+            fft_mod = getattr(torch, "fft", None)
+            if fft_mod is not None:
+                for attr in (
+                    "rfft", "fft", "irfft", "ifft",
+                    "rfft2", "fft2", "irfft2", "ifft2",
+                    "rfftn", "fftn", "irfftn", "ifftn",
+                ):
+                    if hasattr(fft_mod, attr):
+                        orig = getattr(fft_mod, attr)
+                        saved.append((fft_mod, attr, orig))
+                        setattr(fft_mod, attr, _wrap_complex_fn(orig))
+            for attr in (
+                "__mul__", "__rmul__",
+                "__add__", "__radd__",
+                "__sub__", "__rsub__",
+                "__truediv__", "__rtruediv__",
+                "mul", "add", "sub", "div",
             ):
-                args = _promote_bf16_and_bc32(args)
-                kwargs = _promote_bf16_and_bc32(kwargs)
-            elif func not in _CAST_FUNCS and (_has_bcomplex32(args) or _has_bcomplex32(kwargs)):
-                args = _promote_bc32_only(args)
-                kwargs = _promote_bc32_only(kwargs)
-            return func(*args, **kwargs)
+                if hasattr(torch.Tensor, attr):
+                    orig = getattr(torch.Tensor, attr)
+                    saved.append((torch.Tensor, attr, orig))
+                    setattr(torch.Tensor, attr, _wrap_tensor_binop(orig))
+            for attr in ("mul", "add", "sub", "div", "true_divide"):
+                if hasattr(torch, attr):
+                    orig = getattr(torch, attr)
+                    saved.append((torch, attr, orig))
+                    setattr(torch, attr, _wrap_torch_binop(orig))
+            yield
+        finally:
+            for owner, attr, orig in reversed(saved):
+                setattr(owner, attr, orig)
 
-    return _NoBComplex32Mode()
+    return _ctx()
 
 def _install_packages(variant: str) -> None:
     reqs = _REPO_DIR / ("requirements-tiny.txt" if variant == "tiny" else "requirements.txt")
@@ -320,6 +313,10 @@ def bootstrap_and_load(model_variant: str = "0.5b", git_url: str = "https://gith
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            if hasattr(torch, "set_float32_matmul_precision"):
+                torch.set_float32_matmul_precision("high")
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         with _no_bcomplex32():
             if variant == "tiny":
@@ -376,6 +373,10 @@ def synthesize_job(job: dict) -> None:
     import soundfile as sf
     import torch
 
+    for stale_rel in (job.get("cleanup_rel_wavs") or ()):
+        if stale_rel:
+            cleanup_job_wav(str(stale_rel))
+
     model = _STATE["model"]
     variant = _STATE["loaded_variant"]
     if model is None:
@@ -398,7 +399,9 @@ def synthesize_job(job: dict) -> None:
 
     out_name = f"{job_id}.wav"
     out_path = _OUT_DIR / out_name
-    with _no_bcomplex32():
+    sr = int(_STATE["sample_rate"])
+    infer_t0 = time.perf_counter()
+    with torch.no_grad(), _no_bcomplex32():
         if variant == "tiny":
             if task == "IP":
                 if not ip:
@@ -416,7 +419,10 @@ def synthesize_job(job: dict) -> None:
                     output_path=str(out_path),
                     seed=1895,
                 )
-            duration = float(res.waveform.shape[-1]) / float(_STATE["sample_rate"])
+            infer_seconds = round(max(0.0, time.perf_counter() - infer_t0), 3)
+            duration = float(res.waveform.shape[-1]) / float(sr)
+            array, sr_actual = sf.read(str(out_path), dtype="float32")
+            sr = int(sr_actual or sr)
         else:
             if task == "IP":
                 if not ip:
@@ -436,21 +442,40 @@ def synthesize_job(job: dict) -> None:
                     prompt_text=ref_text,
                     use_spk_emb=True, max_length=24,
                 )
+            infer_seconds = round(max(0.0, time.perf_counter() - infer_t0), 3)
             array = wav.squeeze(0).cpu().numpy().astype(np.float32)
-            sf.write(str(out_path), array, _STATE["sample_rate"])
-            duration = float(array.shape[-1]) / float(_STATE["sample_rate"])
+            duration = float(array.shape[-1]) / float(sr)
+
+    flac_path = _OUT_DIR / f"{job_id}.flac"
+    audio_fmt = "flac"
+    audio_path = flac_path
+    try:
+        sf.write(str(flac_path), array, sr, format="FLAC", subtype="PCM_16")
+        if variant == "tiny" and out_path.is_file():
+            try:
+                out_path.unlink()
+            except Exception:
+                pass
+    except Exception:
+        audio_fmt = "wav"
+        audio_path = out_path
+        if not out_path.is_file():
+            sf.write(str(out_path), array, sr)
 
     try:
-        rel_wav = out_path.relative_to(_WORK_BASE.parent).as_posix()
+        rel_wav = audio_path.relative_to(_WORK_BASE.parent).as_posix()
     except Exception:
-        rel_wav = f"videolingo_colab/out/{out_name}"
+        rel_wav = f"videolingo_colab/out/{audio_path.name}"
+
     _emit({
         "ok": True,
         "id": job_id,
         "rel_wav": rel_wav,
+        "audio_format": audio_fmt,
         "duration": duration,
-        "sample_rate": _STATE["sample_rate"],
+        "sample_rate": sr,
         "fst_normalization": bool(_STATE["fst_normalization"]),
+        "infer_seconds": infer_seconds,
     })
 
 def cleanup_job_wav(rel_wav: str) -> None:
@@ -467,13 +492,25 @@ def _strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text or ""))
 
 
-def _parse_marker_json(stdout: str) -> Dict[str, Any]:
+def _parse_marker_json(
+    stdout: str,
+    *,
+    stderr: str = "",
+    text_result: str = "",
+) -> Dict[str, Any]:
     for line in reversed((stdout or "").splitlines()):
         line = line.strip()
         if line.startswith(MARKER_PREFIX):
             raw = line[len(MARKER_PREFIX):].strip()
             return json.loads(raw)
-    raise TTSError(f"Colab 未返回结构化响应：{stdout[-400:]}")
+    details: List[str] = [f"stdout_len={len(stdout or '')}"]
+    if stdout:
+        details.append(f"stdout_tail={stdout[-400:]!r}")
+    if stderr:
+        details.append(f"stderr_tail={stderr[-300:]!r}")
+    if text_result:
+        details.append(f"text_result={text_result[-200:]!r}")
+    raise TTSError(f"Colab 未返回结构化响应（{', '.join(details)}）")
 
 
 class ColabWorkerSlot:
@@ -515,8 +552,11 @@ class ColabWorkerSlot:
         self.completed_jobs: int = 0
         self.started_at: float = 0.0
         self.last_boot_seconds: float = 0.0
+        self.last_infer_seconds: float = 0.0
+        self.last_total_seconds: float = 0.0
         self.boot_count: int = 0
         self._synced_voices: set[str] = set()
+        self._pending_cleanup: List[str] = []
         self._exec_lock = threading.Lock()
         self._script_loaded: bool = False
 
@@ -595,6 +635,7 @@ class ColabWorkerSlot:
                         loader_code,
                         timeout=60.0,
                         cancel_check=cancel_check,
+                        reuse_connection=True,
                     )
                     if not res.ok:
                         raise TTSError(f"Colab 初始化运行时脚本失败：{res.error_name}: {res.error_value}")
@@ -609,6 +650,7 @@ class ColabWorkerSlot:
                     timeout=self.startup_timeout,
                     on_stream=self._on_boot_stream,
                     cancel_check=cancel_check,
+                    reuse_connection=True,
                 )
                 if not res.ok:
                     clean_tb = "\n".join(_strip_ansi(line) for line in res.traceback[-4:])
@@ -616,7 +658,11 @@ class ColabWorkerSlot:
                         f"Colab 部署/加载 Ming 失败：{res.error_name}: {_strip_ansi(res.error_value)}\n"
                         + clean_tb
                     )
-                payload = _parse_marker_json(res.stdout)
+                payload = _parse_marker_json(
+                    res.stdout,
+                    stderr=res.stderr,
+                    text_result=res.text_result,
+                )
                 self.sample_rate = int(payload.get("sample_rate") or 44100)
                 self.fst_normalization = bool(payload.get("fst_normalization"))
                 self.gpu_name = str(payload.get("gpu") or self.gpu_name)
@@ -676,10 +722,15 @@ class ColabWorkerSlot:
             code,
             timeout=60.0,
             cancel_check=cancel_check,
+            reuse_connection=True,
         )
         if not res.ok:
             raise TTSError(f"Colab 创建/同步音色失败：{res.error_name}: {res.error_value}")
-        _parse_marker_json(res.stdout)
+        _parse_marker_json(
+            res.stdout,
+            stderr=res.stderr,
+            text_result=res.text_result,
+        )
         self._synced_voices.add(voice_hash)
         return voice_hash
 
@@ -699,12 +750,13 @@ class ColabWorkerSlot:
             prev_status = self.status
             self.status = "busy"
             try:
+                t0 = time.monotonic()
                 task = str(voice.get("task") or "TTS").upper()
                 voice_hash = ""
                 if task != "IP":
                     voice_hash = self.sync_voice(voice, cancel_check=cancel_check)
                 job_id = f"job_{uuid.uuid4().hex[:10]}"
-                job = {
+                job: Dict[str, Any] = {
                     "id": job_id,
                     "text": text,
                     "task": task,
@@ -713,12 +765,15 @@ class ColabWorkerSlot:
                     "voice_hash": voice_hash,
                     "reference_text": str(voice.get("text") or ""),
                 }
+                if self._pending_cleanup:
+                    job["cleanup_rel_wavs"] = list(self._pending_cleanup)
                 code = f"synthesize_job({json.dumps(job, ensure_ascii=False)})"
                 res = self.client.execute_code(
                     self.runtime,
                     code,
                     timeout=self.request_timeout,
                     cancel_check=cancel_check,
+                    reuse_connection=True,
                 )
                 if not res.ok:
                     tail_tb = " | ".join(
@@ -730,27 +785,42 @@ class ColabWorkerSlot:
                     raise TTSError(
                         f"Colab 合成失败：{res.error_name}: {_strip_ansi(res.error_value)}{tb_suffix}"
                     )
-                payload = _parse_marker_json(res.stdout)
-                rel_wav = str(payload.get("rel_wav") or "")
-                if not rel_wav:
-                    raise TTSError("Colab 未返回输出音频路径")
-                wav_bytes = self.client.download_bytes(self.runtime, rel_wav)
-                if len(wav_bytes) < 64:
-                    raise TTSError("Colab 返回的音频文件过小或为空")
+                self._pending_cleanup.clear()
+                payload = _parse_marker_json(
+                    res.stdout,
+                    stderr=res.stderr,
+                    text_result=res.text_result,
+                )
                 out = Path(output_wav)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 tmp = out.with_suffix(".wav.tmp")
-                tmp.write_bytes(wav_bytes)
+
+                audio_b64 = str(payload.get("audio_b64") or "")
+                audio_format = str(payload.get("audio_format") or "").strip().lower()
+                rel_wav = str(payload.get("rel_wav") or "")
+                if audio_b64:
+                    raw_bytes = base64.b64decode(audio_b64)
+                else:
+                    if not rel_wav:
+                        raise TTSError("Colab 未返回输出音频路径")
+                    raw_bytes = self.client.download_bytes(self.runtime, rel_wav)
+                    self._pending_cleanup.append(rel_wav)
+
+                if len(raw_bytes) < 64:
+                    raise TTSError("Colab 返回的音频文件过小或为空")
+
+                is_flac = (audio_format == "flac") or rel_wav.lower().endswith(".flac")
+                if is_flac:
+                    import soundfile as sf
+
+                    data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+                    sf.write(str(tmp), data, int(sr), format="WAV", subtype="PCM_16")
+                else:
+                    tmp.write_bytes(raw_bytes)
                 tmp.replace(out)
-                # Best-effort cleanup of temp wav on Colab
-                try:
-                    self.client.execute_code(
-                        self.runtime,
-                        f"cleanup_job_wav({rel_wav!r})",
-                        timeout=15.0,
-                    )
-                except Exception:
-                    pass
+
+                self.last_infer_seconds = float(payload.get("infer_seconds") or 0.0)
+                self.last_total_seconds = max(0.0, time.monotonic() - t0)
                 self.completed_jobs += 1
                 self.sample_rate = int(payload.get("sample_rate") or self.sample_rate)
                 self.status = "ready"
@@ -758,6 +828,8 @@ class ColabWorkerSlot:
             except (ColabSessionLostError, ColabApiError, TimeoutError) as exc:
                 self.status = "error"
                 self.last_error = str(exc)
+                if self.runtime is not None:
+                    self.client.close_kernel_channel(self.runtime)
                 # Force fresh kernel/runtime if session died
                 if isinstance(exc, ColabSessionLostError):
                     self._script_loaded = False
@@ -786,8 +858,13 @@ class ColabWorkerSlot:
             runtime, self.runtime = self.runtime, None
             self._script_loaded = False
             self._synced_voices.clear()
+            self._pending_cleanup.clear()
             self.status = "released"
         if runtime is not None:
+            try:
+                self.client.close_kernel_channel(runtime)
+            except Exception:
+                pass
             try:
                 self.client.unassign_runtime(runtime)
             except Exception as exc:

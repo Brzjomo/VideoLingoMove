@@ -221,6 +221,21 @@ class ExecResult:
     traceback: List[str] = field(default_factory=list)
 
 
+@dataclass
+class _KernelWsChannel:
+    ws: Any
+    session_id: str
+    kernel_id: str
+    proxy_token: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class _PreFrameWsDisconnect(Exception):
+    def __init__(self, cause: BaseException):
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 def uuid_to_web_safe_base64(uuid_val: uuid.UUID) -> str:
     transformed = str(uuid_val).replace("-", "_")
     padding = "." * max(0, 44 - len(transformed))
@@ -348,13 +363,35 @@ class ColabClient:
         self.proxy = str(proxy or "").strip()
         self.timeout = float(timeout or 30.0)
         self._lock = threading.RLock()
+        self._thread_local = threading.local()
+        self._session_epoch: int = 0
+        self._ws_channels: Dict[str, _KernelWsChannel] = {}
+        self._ws_lock = threading.Lock()
+        self._files_endpoint_unsupported: set[str] = set()
 
     def set_proxy(self, proxy: str) -> None:
-        self.proxy = str(proxy or "").strip()
+        with self._lock:
+            self.proxy = str(proxy or "").strip()
+            self._session_epoch += 1
         self.auth.configure(proxy=self.proxy)
 
     def _session(self) -> requests.Session:
-        return build_requests_session(self.proxy or self.auth.proxy)
+        with self._lock:
+            proxy_str = self.proxy or self.auth.proxy
+            epoch = self._session_epoch
+        cached = getattr(self._thread_local, "session_entry", None)
+        if cached is not None and cached[0] == epoch and cached[1] == proxy_str:
+            return cached[2]
+        if cached is not None:
+            close_fn = getattr(cached[2], "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        sess = build_requests_session(proxy_str)
+        self._thread_local.session_entry = (epoch, proxy_str, sess)
+        return sess
 
     def _request_json(
         self,
@@ -388,53 +425,48 @@ class ColabClient:
 
         session = self._session()
         delays = (1.0, 2.5)
-        try:
-            resp = None
-            for attempt in range(3):
-                try:
-                    resp = session.request(
-                        method,
-                        url,
-                        headers=req_headers,
-                        params=req_params,
-                        data=req_data,
-                        json=json_body,
-                        timeout=timeout or self.timeout,
-                    )
-                    break
-                except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as exc:
-                    if attempt >= 2:
-                        raise ColabApiError(
-                            f"连接 Colab 失败（请检查网络或代理设置）：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
-                        ) from exc
-                    time.sleep(delays[attempt])
-                except requests.RequestException as exc:
+        resp = None
+        for attempt in range(3):
+            try:
+                resp = session.request(
+                    method,
+                    url,
+                    headers=req_headers,
+                    params=req_params,
+                    data=req_data,
+                    json=json_body,
+                    timeout=timeout or self.timeout,
+                )
+                break
+            except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as exc:
+                if attempt >= 2:
                     raise ColabApiError(
-                        f"连接 Colab 失败（请检查网络或代理设置）：{_sanitize_error_text(exc)}"
+                        f"连接 Colab 失败（请检查网络或代理设置）：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
                     ) from exc
+                time.sleep(delays[attempt])
+            except requests.RequestException as exc:
+                raise ColabApiError(
+                    f"连接 Colab 失败（请检查网络或代理设置）：{_sanitize_error_text(exc)}"
+                ) from exc
 
-            assert resp is not None
-            if resp.status_code == 401 and retry_auth:
-                token = self.auth.get_access_token(force_refresh=True)
-                req_headers["Authorization"] = f"Bearer {token}"
-                try:
-                    resp = session.request(
-                        method,
-                        url,
-                        headers=req_headers,
-                        params=req_params,
-                        data=req_data,
-                        json=json_body,
-                        timeout=timeout or self.timeout,
-                    )
-                except requests.RequestException as exc:
-                    raise ColabApiError(
-                        f"连接 Colab 失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
-                    ) from exc
-        finally:
-            close_fn = getattr(session, "close", None)
-            if callable(close_fn):
-                close_fn()
+        assert resp is not None
+        if resp.status_code == 401 and retry_auth:
+            token = self.auth.get_access_token(force_refresh=True)
+            req_headers["Authorization"] = f"Bearer {token}"
+            try:
+                resp = session.request(
+                    method,
+                    url,
+                    headers=req_headers,
+                    params=req_params,
+                    data=req_data,
+                    json=json_body,
+                    timeout=timeout or self.timeout,
+                )
+            except requests.RequestException as exc:
+                raise ColabApiError(
+                    f"连接 Colab 失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
+                ) from exc
 
         if not resp.ok:
             if resp.status_code == 412:
@@ -693,6 +725,7 @@ class ColabClient:
                     runtime.proxy_token = token
                     runtime.proxy_url = url
                     runtime.token_expires_at = time.time() + max(60, expires_in)
+                    self.close_kernel_channel(runtime)
                     return runtime
         raise ColabSessionLostError(
             f"Colab 实例 {runtime.endpoint} 已在远端释放或不存在",
@@ -728,12 +761,15 @@ class ColabClient:
         )
         if not endpoint:
             return
-        if isinstance(runtime_or_endpoint, ColabRuntime) and runtime_or_endpoint.kernel_id:
-            try:
-                self.delete_kernel(runtime_or_endpoint, runtime_or_endpoint.kernel_id)
-            except Exception:
-                pass
-            runtime_or_endpoint.kernel_id = ""
+        self._files_endpoint_unsupported.discard(endpoint)
+        if isinstance(runtime_or_endpoint, ColabRuntime):
+            self.close_kernel_channel(runtime_or_endpoint)
+            if runtime_or_endpoint.kernel_id:
+                try:
+                    self.delete_kernel(runtime_or_endpoint, runtime_or_endpoint.kernel_id)
+                except Exception:
+                    pass
+                runtime_or_endpoint.kernel_id = ""
         url = f"{COLAB_DOMAIN}{TUN_ENDPOINT}/unassign/{endpoint}"
         try:
             first = self._request_json(url, method="GET", timeout=20.0)
@@ -779,71 +815,66 @@ class ColabClient:
         max_attempts = max(1, int(retries) + 1)
         transient_attempt = 0
         session = self._session()
-        try:
-            while True:
-                if cancel_check is not None:
-                    cancel_check()
-                try:
-                    resp = session.request(
-                        method,
-                        url,
-                        params=req_params,
-                        headers=headers,
-                        json=json_body,
-                        timeout=timeout,
-                    )
-                except (
-                    requests.exceptions.SSLError,
-                    requests.exceptions.ConnectionError,
-                    requests.exceptions.Timeout,
-                ) as exc:
-                    if transient_attempt + 1 < max_attempts:
-                        delay = retry_backoff * (2 ** transient_attempt)
-                        transient_attempt += 1
-                        if cancel_check is not None:
-                            cancel_check()
-                        time.sleep(delay)
-                        continue
-                    raise ColabApiError(
-                        f"与 Colab 运行时通信失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
-                    ) from exc
-                except requests.RequestException as exc:
-                    raise ColabApiError(
-                        f"与 Colab 运行时通信失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
-                    ) from exc
-
-                if resp.status_code in (401, 404) and retry_token:
-                    retry_token = False
-                    self.refresh_runtime_token(runtime)
-                    req_params["colab-runtime-proxy-token"] = runtime.proxy_token
-                    headers["X-Colab-Runtime-Proxy-Token"] = runtime.proxy_token
-                    continue
-
-                if resp.status_code in (502, 503, 504) and transient_attempt + 1 < max_attempts:
+        while True:
+            if cancel_check is not None:
+                cancel_check()
+            try:
+                resp = session.request(
+                    method,
+                    url,
+                    params=req_params,
+                    headers=headers,
+                    json=json_body,
+                    timeout=timeout,
+                )
+            except (
+                requests.exceptions.SSLError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as exc:
+                if transient_attempt + 1 < max_attempts:
                     delay = retry_backoff * (2 ** transient_attempt)
                     transient_attempt += 1
                     if cancel_check is not None:
                         cancel_check()
                     time.sleep(delay)
                     continue
+                raise ColabApiError(
+                    f"与 Colab 运行时通信失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
+                ) from exc
+            except requests.RequestException as exc:
+                raise ColabApiError(
+                    f"与 Colab 运行时通信失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
+                ) from exc
 
-                if resp.status_code in (401, 404):
-                    raise ColabSessionLostError(
-                        f"Colab 运行时连接已失效（HTTP {resp.status_code}）",
-                        status_code=resp.status_code,
-                        body=resp.text,
-                    )
-                if not resp.ok:
-                    raise ColabApiError(
-                        f"Colab Jupyter 请求失败（HTTP {resp.status_code}）：{resp.text[:300]}",
-                        status_code=resp.status_code,
-                        body=resp.text,
-                    )
-                return resp
-        finally:
-            close_fn = getattr(session, "close", None)
-            if callable(close_fn):
-                close_fn()
+            if resp.status_code in (401, 404) and retry_token:
+                retry_token = False
+                self.refresh_runtime_token(runtime)
+                req_params["colab-runtime-proxy-token"] = runtime.proxy_token
+                headers["X-Colab-Runtime-Proxy-Token"] = runtime.proxy_token
+                continue
+
+            if resp.status_code in (502, 503, 504) and transient_attempt + 1 < max_attempts:
+                delay = retry_backoff * (2 ** transient_attempt)
+                transient_attempt += 1
+                if cancel_check is not None:
+                    cancel_check()
+                time.sleep(delay)
+                continue
+
+            if resp.status_code in (401, 404):
+                raise ColabSessionLostError(
+                    f"Colab 运行时连接已失效（HTTP {resp.status_code}）",
+                    status_code=resp.status_code,
+                    body=resp.text,
+                )
+            if not resp.ok:
+                raise ColabApiError(
+                    f"Colab Jupyter 请求失败（HTTP {resp.status_code}）：{resp.text[:300]}",
+                    status_code=resp.status_code,
+                    body=resp.text,
+                )
+            return resp
 
     def ensure_remote_dir(self, runtime: ColabRuntime, remote_dir: str) -> None:
         clean = str(remote_dir or "").strip("/")
@@ -886,19 +917,30 @@ class ColabClient:
     def download_bytes(self, runtime: ColabRuntime, remote_path: str) -> bytes:
         clean = str(remote_path or "").strip("/")
         quoted = quote(clean, safe="/")
-        try:
-            resp = self._proxy_request(runtime, "GET", f"/files/{quoted}", timeout=180.0)
-            return resp.content
-        except ColabApiError:
-            resp = self._proxy_request(
-                runtime, "GET", f"/api/contents/{quoted}", params={"content": "1"}, timeout=180.0
-            )
-            data = resp.json()
-            fmt = data.get("format")
-            content = data.get("content", "")
-            if fmt == "base64":
-                return base64.b64decode(content)
-            return str(content).encode("utf-8")
+        ep_key = runtime.endpoint or runtime.proxy_url
+        if ep_key not in self._files_endpoint_unsupported:
+            try:
+                resp = self._proxy_request(
+                    runtime,
+                    "GET",
+                    f"/files/{quoted}",
+                    timeout=180.0,
+                    retry_token=False,
+                    retries=0,
+                )
+                return resp.content
+            except ColabApiError as exc:
+                if exc.status_code in (403, 404):
+                    self._files_endpoint_unsupported.add(ep_key)
+        resp = self._proxy_request(
+            runtime, "GET", f"/api/contents/{quoted}", params={"content": "1"}, timeout=180.0
+        )
+        data = resp.json()
+        fmt = data.get("format")
+        content = data.get("content", "")
+        if fmt == "base64":
+            return base64.b64decode(content)
+        return str(content).encode("utf-8")
 
     # ------------------------------------------------------------------ Jupyter Kernels & Execution
 
@@ -957,31 +999,35 @@ class ColabClient:
                         raise
         return kernel_id
 
+    @staticmethod
+    def _runtime_key(runtime: ColabRuntime) -> str:
+        return runtime.endpoint or runtime.proxy_url
+
+    def close_kernel_channel(self, runtime: ColabRuntime) -> None:
+        key = self._runtime_key(runtime)
+        with self._ws_lock:
+            ch = self._ws_channels.pop(key, None)
+        if ch is not None:
+            try:
+                ch.ws.close()
+            except Exception:
+                pass
+
     def delete_kernel(self, runtime: ColabRuntime, kernel_id: str) -> None:
+        self.close_kernel_channel(runtime)
         if not kernel_id:
             return
         self._proxy_request(runtime, "DELETE", f"/api/kernels/{quote(kernel_id)}", timeout=20.0)
 
-    def execute_code(
+    def _open_kernel_ws(
         self,
         runtime: ColabRuntime,
-        code: str,
+        kid: str,
         *,
-        kernel_id: Optional[str] = None,
-        timeout: float = 180.0,
-        on_stream: Optional[Callable[[str, str], None]] = None,
         cancel_check: Optional[Callable[[], None]] = None,
-    ) -> ExecResult:
-        """Execute Python code in a Colab Jupyter kernel over WebSocket."""
-        try:
-            import websocket
-        except ImportError as exc:
-            raise ColabApiError(
-                "缺少 websocket-client 依赖，请先运行 SetupColab.bat 安装依赖。"
-            ) from exc
+    ) -> tuple[Any, str]:
+        import websocket
 
-        self.ensure_fresh_token(runtime)
-        kid = kernel_id or runtime.kernel_id or self.create_kernel(runtime, cancel_check=cancel_check)
         session_id = uuid.uuid4().hex
         parsed = urlparse(runtime.proxy_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
@@ -1028,9 +1074,11 @@ class ColabClient:
                     f"连接 Colab Kernel WebSocket 失败：{_sanitize_error_text(exc)}{_ssl_proxy_hint(exc)}"
                 ) from exc
         assert ws is not None
+        return ws, session_id
 
-        msg_id = uuid.uuid4().hex
-        req = {
+    @staticmethod
+    def _build_execute_request(code: str, session_id: str, msg_id: str) -> Dict[str, Any]:
+        return {
             "header": {
                 "msg_id": msg_id,
                 "username": "videolingo",
@@ -1053,6 +1101,148 @@ class ColabClient:
             "channel": "shell",
         }
 
+    def execute_code(
+        self,
+        runtime: ColabRuntime,
+        code: str,
+        *,
+        kernel_id: Optional[str] = None,
+        timeout: float = 180.0,
+        on_stream: Optional[Callable[[str, str], None]] = None,
+        cancel_check: Optional[Callable[[], None]] = None,
+        reuse_connection: bool = False,
+    ) -> ExecResult:
+        """Execute Python code in a Colab Jupyter kernel over WebSocket."""
+        try:
+            import websocket
+        except ImportError as exc:
+            raise ColabApiError(
+                "缺少 websocket-client 依赖，请先运行 SetupColab.bat 安装依赖。"
+            ) from exc
+
+        self.ensure_fresh_token(runtime)
+        kid = kernel_id or runtime.kernel_id or self.create_kernel(runtime, cancel_check=cancel_check)
+        key = self._runtime_key(runtime)
+
+        if not reuse_connection:
+            ws, session_id = self._open_kernel_ws(runtime, kid, cancel_check=cancel_check)
+            try:
+                res, _ = self._run_ws_execute(
+                    ws,
+                    code,
+                    session_id=session_id,
+                    timeout=timeout,
+                    on_stream=on_stream,
+                    cancel_check=cancel_check,
+                    ws_timeout_exc=websocket.WebSocketTimeoutException,
+                )
+                return res
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+        reused_cached = False
+        with self._ws_lock:
+            ch = self._ws_channels.get(key)
+            if ch is not None and (
+                ch.kernel_id != kid
+                or ch.proxy_token != runtime.proxy_token
+                or not getattr(ch.ws, "connected", True)
+            ):
+                self._ws_channels.pop(key, None)
+                try:
+                    ch.ws.close()
+                except Exception:
+                    pass
+                ch = None
+        if ch is None:
+            ws, session_id = self._open_kernel_ws(runtime, kid, cancel_check=cancel_check)
+            ch = _KernelWsChannel(
+                ws=ws,
+                session_id=session_id,
+                kernel_id=kid,
+                proxy_token=runtime.proxy_token,
+            )
+            with self._ws_lock:
+                old = self._ws_channels.get(key)
+                if old is not None and old is not ch:
+                    try:
+                        old.ws.close()
+                    except Exception:
+                        pass
+                self._ws_channels[key] = ch
+        else:
+            reused_cached = True
+
+        with ch.lock:
+            for attempt in range(2):
+                try:
+                    res, clean = self._run_ws_execute(
+                        ch.ws,
+                        code,
+                        session_id=ch.session_id,
+                        timeout=timeout,
+                        on_stream=on_stream,
+                        cancel_check=cancel_check,
+                        ws_timeout_exc=websocket.WebSocketTimeoutException,
+                        allow_preframe_retry=(reused_cached and attempt == 0),
+                    )
+                    if not clean:
+                        with self._ws_lock:
+                            if self._ws_channels.get(key) is ch:
+                                self._ws_channels.pop(key, None)
+                        try:
+                            ch.ws.close()
+                        except Exception:
+                            pass
+                    return res
+                except _PreFrameWsDisconnect as exc:
+                    with self._ws_lock:
+                        if self._ws_channels.get(key) is ch:
+                            self._ws_channels.pop(key, None)
+                    try:
+                        ch.ws.close()
+                    except Exception:
+                        pass
+                    if reused_cached and attempt == 0:
+                        reused_cached = False
+                        ws, session_id = self._open_kernel_ws(runtime, kid, cancel_check=cancel_check)
+                        ch.ws = ws
+                        ch.session_id = session_id
+                        ch.kernel_id = kid
+                        ch.proxy_token = runtime.proxy_token
+                        with self._ws_lock:
+                            self._ws_channels[key] = ch
+                        continue
+                    raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc.cause}") from exc.cause
+                except Exception:
+                    with self._ws_lock:
+                        if self._ws_channels.get(key) is ch:
+                            self._ws_channels.pop(key, None)
+                    try:
+                        ch.ws.close()
+                    except Exception:
+                        pass
+                    raise
+        raise AssertionError("unreachable")
+
+    def _run_ws_execute(
+        self,
+        ws: Any,
+        code: str,
+        *,
+        session_id: str,
+        timeout: float,
+        on_stream: Optional[Callable[[str, str], None]],
+        cancel_check: Optional[Callable[[], None]],
+        ws_timeout_exc: Any,
+        allow_preframe_retry: bool = False,
+    ) -> tuple[ExecResult, bool]:
+        msg_id = uuid.uuid4().hex
+        req = self._build_execute_request(code, session_id, msg_id)
+
         stdout_parts: List[str] = []
         stderr_parts: List[str] = []
         text_parts: List[str] = []
@@ -1066,91 +1256,98 @@ class ColabClient:
         seen_types: List[str] = []
         reply_seen_at: Optional[float] = None
         idle_seen_at: Optional[float] = None
+        received_own_frame = False
 
+        ws.settimeout(0.5)
         try:
-            ws.settimeout(0.5)
             ws.send(json.dumps(req))
-            deadline = (time.monotonic() + float(timeout)) if timeout and timeout > 0 else None
-            while not (seen_idle and seen_reply):
-                if cancel_check is not None:
-                    cancel_check()
-                now = time.monotonic()
-                if reply_seen_at is not None and now - reply_seen_at >= 2.0:
-                    break
-                if idle_seen_at is not None and now - idle_seen_at >= 3.0:
-                    break
-                if deadline is not None and now > deadline:
-                    raise TimeoutError(
-                        f"Colab 代码执行超过 {timeout:.0f}s 未完成"
-                        f"（seen_reply={seen_reply}, seen_idle={seen_idle}, "
-                        f"frames={frame_count}, types={seen_types[-8:]}）"
-                    )
-                try:
-                    raw = ws.recv()
-                except websocket.WebSocketTimeoutException:
-                    continue
-                except Exception as exc:
-                    raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc}") from exc
-                if not raw:
-                    continue
-                msg = _decode_jupyter_ws_message(raw)
-                if msg is None:
-                    continue
-                frame_count += 1
-                msg_type = str(msg.get("msg_type") or (msg.get("header") or {}).get("msg_type") or "")
-                if msg_type:
-                    seen_types.append(msg_type)
-                parent_id = (msg.get("parent_header") or {}).get("msg_id")
-                content = msg.get("content") or {}
+        except Exception as exc:
+            if allow_preframe_retry:
+                raise _PreFrameWsDisconnect(exc) from exc
+            raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc}") from exc
 
-                if msg_type == "status" and content.get("execution_state") in ("dead", "restarting"):
-                    raise ColabSessionLostError(f"Colab Kernel 状态异常：{content.get('execution_state')}")
-                if parent_id != msg_id:
-                    continue
-
-                if msg_type == "stream":
-                    stream_name = str(content.get("name") or "stdout")
-                    text = str(content.get("text") or "")
-                    if stream_name == "stderr":
-                        stderr_parts.append(text)
-                    else:
-                        stdout_parts.append(text)
-                    if on_stream and text:
-                        on_stream(stream_name, text)
-                elif msg_type in ("execute_result", "display_data"):
-                    data = content.get("data") or {}
-                    if "text/plain" in data:
-                        text_parts.append(str(data["text/plain"]))
-                elif msg_type == "error":
-                    reply_ok = False
-                    error_name = str(content.get("ename") or "Error")
-                    error_value = str(content.get("evalue") or "")
-                    traceback_lines = [str(x) for x in (content.get("traceback") or [])]
-                elif msg_type == "status" and content.get("execution_state") == "idle":
-                    seen_idle = True
-                    if idle_seen_at is None:
-                        idle_seen_at = time.monotonic()
-                elif msg_type == "execute_reply":
-                    seen_reply = True
-                    if reply_seen_at is None:
-                        reply_seen_at = time.monotonic()
-                    if content.get("status") == "error":
-                        reply_ok = False
-                        error_name = error_name or str(content.get("ename") or "Error")
-                        error_value = error_value or str(content.get("evalue") or "")
-                        traceback_lines = traceback_lines or [str(x) for x in (content.get("traceback") or [])]
-        finally:
+        deadline = (time.monotonic() + float(timeout)) if timeout and timeout > 0 else None
+        while not (seen_idle and seen_reply):
+            if cancel_check is not None:
+                cancel_check()
+            now = time.monotonic()
+            if reply_seen_at is not None and now - reply_seen_at >= 2.0:
+                break
+            if idle_seen_at is not None and now - idle_seen_at >= 3.0:
+                break
+            if deadline is not None and now > deadline:
+                raise TimeoutError(
+                    f"Colab 代码执行超过 {timeout:.0f}s 未完成"
+                    f"（seen_reply={seen_reply}, seen_idle={seen_idle}, "
+                    f"frames={frame_count}, types={seen_types[-8:]}）"
+                )
             try:
-                ws.close()
-            except Exception:
-                pass
+                raw = ws.recv()
+            except ws_timeout_exc:
+                continue
+            except Exception as exc:
+                if allow_preframe_retry and not received_own_frame:
+                    raise _PreFrameWsDisconnect(exc) from exc
+                raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc}") from exc
+            if not raw:
+                continue
+            msg = _decode_jupyter_ws_message(raw)
+            if msg is None:
+                continue
+            frame_count += 1
+            msg_type = str(msg.get("msg_type") or (msg.get("header") or {}).get("msg_type") or "")
+            if msg_type:
+                seen_types.append(msg_type)
+            parent_id = (msg.get("parent_header") or {}).get("msg_id")
+            content = msg.get("content") or {}
 
-        return ExecResult(
-            ok=reply_ok,
-            stdout="".join(stdout_parts),
-            stderr="".join(stderr_parts),
-            text_result="\n".join(text_parts),
-            error_name=error_name,
-            error_value=error_value,
-            traceback=traceback_lines,
+            if msg_type == "status" and content.get("execution_state") in ("dead", "restarting"):
+                raise ColabSessionLostError(f"Colab Kernel 状态异常：{content.get('execution_state')}")
+            if parent_id != msg_id:
+                continue
+            received_own_frame = True
+
+            if msg_type == "stream":
+                stream_name = str(content.get("name") or "stdout")
+                text = str(content.get("text") or "")
+                if stream_name == "stderr":
+                    stderr_parts.append(text)
+                else:
+                    stdout_parts.append(text)
+                if on_stream and text:
+                    on_stream(stream_name, text)
+            elif msg_type in ("execute_result", "display_data"):
+                data = content.get("data") or {}
+                if "text/plain" in data:
+                    text_parts.append(str(data["text/plain"]))
+            elif msg_type == "error":
+                reply_ok = False
+                error_name = str(content.get("ename") or "Error")
+                error_value = str(content.get("evalue") or "")
+                traceback_lines = [str(x) for x in (content.get("traceback") or [])]
+            elif msg_type == "status" and content.get("execution_state") == "idle":
+                seen_idle = True
+                if idle_seen_at is None:
+                    idle_seen_at = time.monotonic()
+            elif msg_type == "execute_reply":
+                seen_reply = True
+                if reply_seen_at is None:
+                    reply_seen_at = time.monotonic()
+                if content.get("status") == "error":
+                    reply_ok = False
+                    error_name = error_name or str(content.get("ename") or "Error")
+                    error_value = error_value or str(content.get("evalue") or "")
+                    traceback_lines = traceback_lines or [str(x) for x in (content.get("traceback") or [])]
+
+        return (
+            ExecResult(
+                ok=reply_ok,
+                stdout="".join(stdout_parts),
+                stderr="".join(stderr_parts),
+                text_result="\n".join(text_parts),
+                error_name=error_name,
+                error_value=error_value,
+                traceback=traceback_lines,
+            ),
+            bool(seen_idle and seen_reply),
         )

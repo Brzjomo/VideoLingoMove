@@ -464,6 +464,160 @@ class TestColabApi(unittest.TestCase):
         self.assertTrue(res2.ok)
         self.assertLess(clock["t"], 110.0)
 
+    def test_execute_code_reuses_persistent_websocket_and_reconnects_on_stale(self):
+        import websocket
+
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k-1",
+        )
+
+        class PersistentFakeWS:
+            def __init__(self, fail_first_send: bool = False):
+                self.fail_first_send = fail_first_send
+                self.sent = []
+                self.queue = []
+                self.closed = False
+                self.connected = True
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, payload):
+                if self.fail_first_send:
+                    raise RuntimeError("broken pipe")
+                req = json.loads(payload)
+                self.sent.append(req)
+                msg_id = req["header"]["msg_id"]
+                self.queue.extend([
+                    json.dumps({
+                        "header": {"msg_type": "stream"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"name": "stdout", "text": f"call-{len(self.sent)}\n"},
+                    }),
+                    json.dumps({
+                        "header": {"msg_type": "execute_reply"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"status": "ok"},
+                    }),
+                    json.dumps({
+                        "header": {"msg_type": "status"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"execution_state": "idle"},
+                    }),
+                ])
+
+            def recv(self):
+                if self.queue:
+                    return self.queue.pop(0)
+                raise websocket.WebSocketTimeoutException("timeout")
+
+            def close(self):
+                self.closed = True
+                self.connected = False
+
+        created = []
+
+        def fake_create_conn(url, **kwargs):
+            ws = PersistentFakeWS()
+            created.append((url, ws))
+            return ws
+
+        with mock.patch("websocket.create_connection", side_effect=fake_create_conn):
+            r1 = client.execute_code(rt, "print(1)", reuse_connection=True)
+            r2 = client.execute_code(rt, "print(2)", reuse_connection=True)
+
+        self.assertTrue(r1.ok)
+        self.assertTrue(r2.ok)
+        self.assertEqual(r1.stdout, "call-1\n")
+        self.assertEqual(r2.stdout, "call-2\n")
+        self.assertEqual(len(created), 1)
+        ws1 = created[0][1]
+        self.assertFalse(ws1.closed)
+        self.assertEqual(
+            ws1.sent[0]["header"]["session"],
+            ws1.sent[1]["header"]["session"],
+        )
+
+        # Simulate stale cached WS failing on send -> transparent reconnect once
+        ws1.fail_first_send = True
+        with mock.patch("websocket.create_connection", side_effect=fake_create_conn):
+            r3 = client.execute_code(rt, "print(3)", reuse_connection=True)
+        self.assertTrue(r3.ok)
+        self.assertEqual(r3.stdout, "call-1\n")
+        self.assertTrue(ws1.closed)
+        self.assertEqual(len(created), 2)
+
+        client.close_kernel_channel(rt)
+        self.assertTrue(created[1][1].closed)
+
+    def test_download_bytes_remembers_files_404_without_refreshing_token(self):
+        import base64
+
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep-404",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+        )
+
+        requested_urls = []
+        payload_bytes = b"RIFF-audio-data"
+
+        def fake_request(method, url, **kwargs):
+            requested_urls.append(url)
+            resp = mock.MagicMock()
+            if "/files/" in url:
+                resp.ok = False
+                resp.status_code = 404
+                resp.text = "Not Found"
+                return resp
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = {
+                "format": "base64",
+                "content": base64.b64encode(payload_bytes).decode("ascii"),
+            }
+            return resp
+
+        fake_session = mock.MagicMock()
+        fake_session.request.side_effect = fake_request
+        with (
+            mock.patch.object(client, "_session", return_value=fake_session),
+            mock.patch.object(client, "refresh_runtime_token") as refresh_mock,
+        ):
+            out1 = client.download_bytes(rt, "videolingo_colab/out/a.wav")
+            out2 = client.download_bytes(rt, "videolingo_colab/out/b.wav")
+
+        self.assertEqual(out1, payload_bytes)
+        self.assertEqual(out2, payload_bytes)
+        refresh_mock.assert_not_called()
+        files_hits = [u for u in requested_urls if "/files/" in u]
+        contents_hits = [u for u in requested_urls if "/api/contents/" in u]
+        self.assertEqual(len(files_hits), 1)
+        self.assertEqual(len(contents_hits), 2)
+
 
 class TestColabWorkerAndPool(unittest.TestCase):
     def test_model_variant_inference(self):
@@ -479,6 +633,8 @@ class TestColabWorkerAndPool(unittest.TestCase):
         self.assertNotIn("import transformers", colab_worker.COLAB_MING_RUNTIME_PY)
         self.assertIn("importlib.metadata", colab_worker.COLAB_MING_RUNTIME_PY)
         self.assertIn("_purge_modules", colab_worker.COLAB_MING_RUNTIME_PY)
+        self.assertIn(".flac", colab_worker.COLAB_MING_RUNTIME_PY)
+        self.assertNotIn("audio_b64", colab_worker.COLAB_MING_RUNTIME_PY)
         self.assertEqual(colab_api.GPU_CATALOG["L4"]["approx_cu_rate"], 2.73)
         self.assertEqual(
             colab_worker._strip_ansi("\x1b[0;31mImportError\x1b[0m: boom"),  # noqa: SLF001
@@ -490,6 +646,7 @@ class TestColabWorkerAndPool(unittest.TestCase):
         import contextlib
         import torch
 
+        self.assertNotIn("TorchFunctionMode", colab_worker.COLAB_MING_RUNTIME_PY)
         tree = ast.parse(colab_worker.COLAB_MING_RUNTIME_PY)
         fn_node = next(
             node for node in tree.body
@@ -500,13 +657,19 @@ class TestColabWorkerAndPool(unittest.TestCase):
         ns = {"contextlib": contextlib}
         exec(compile(mod_ast, "<colab_runtime>", "exec"), ns)
 
+        orig_polar = torch.polar
+        orig_mul = torch.Tensor.__mul__
         bf16 = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
         with ns["_no_bcomplex32"](force=True):
             self.assertEqual((1j * bf16).dtype, torch.complex64)
             self.assertEqual((bf16 * 1j).dtype, torch.complex64)
+            self.assertEqual((1j + bf16).dtype, torch.complex64)
+            self.assertEqual(torch.mul(bf16, 1j).dtype, torch.complex64)
             self.assertEqual(torch.polar(bf16, bf16).dtype, torch.complex64)
             self.assertEqual(torch.complex(bf16, bf16).dtype, torch.complex64)
             self.assertEqual((bf16 * bf16).dtype, torch.bfloat16)
+        self.assertIs(torch.polar, orig_polar)
+        self.assertIs(torch.Tensor.__mul__, orig_mul)
 
     def test_voice_sync_deduplicates_by_sha256(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -656,6 +819,165 @@ class TestColabWorkerAndPool(unittest.TestCase):
         self.assertEqual(slot.accelerator, "T4")
         self.assertEqual(slot.status, "ready")
         self.assertTrue(any("自动尝试下一档可用 GPU：T4" in msg for msg in logs))
+
+    def test_worker_slot_synthesize_inline_flac_skips_http_download_and_cleanup(self):
+        import base64
+        import io
+        import numpy as np
+        import soundfile as sf
+
+        samples = (np.sin(np.linspace(0, 20.0, 2400)) * 0.25).astype(np.float32)
+        flac_buf = io.BytesIO()
+        sf.write(flac_buf, samples, 24000, format="FLAC", subtype="PCM_16")
+        flac_b64 = base64.b64encode(flac_buf.getvalue()).decode("ascii")
+
+        fake_client = mock.MagicMock()
+        fake_client.execute_code.return_value = colab_api.ExecResult(
+            ok=True,
+            stdout="__MING_COLAB_JSON__: " + json.dumps({
+                "ok": True,
+                "id": "job_1",
+                "rel_wav": "",
+                "audio_b64": flac_b64,
+                "audio_format": "flac",
+                "duration": 0.1,
+                "sample_rate": 24000,
+                "infer_seconds": 1.25,
+            }) + "\n",
+        )
+        slot = colab_worker.ColabWorkerSlot("colab-1", fake_client)
+        slot.runtime = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://example",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k1",
+        )
+        slot.status = "ready"
+        slot._script_loaded = True  # noqa: SLF001
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_wav = Path(tmp) / "out.wav"
+            dur = slot.synthesize("测试句子。", {"task": "IP", "ip": "灵小川", "text": ""}, out_wav)
+            self.assertAlmostEqual(dur, 0.1)
+            self.assertTrue(out_wav.is_file())
+            decoded, sr = sf.read(str(out_wav), dtype="float32")
+            self.assertEqual(sr, 24000)
+            self.assertEqual(len(decoded), 2400)
+
+        fake_client.download_bytes.assert_not_called()
+        self.assertEqual(fake_client.execute_code.call_count, 1)
+        self.assertTrue(fake_client.execute_code.call_args.kwargs.get("reuse_connection"))
+        self.assertAlmostEqual(slot.last_infer_seconds, 1.25)
+
+    def test_worker_slot_synthesize_fallback_download_defers_cleanup(self):
+        fake_client = mock.MagicMock()
+        fake_client.execute_code.return_value = colab_api.ExecResult(
+            ok=True,
+            stdout="__MING_COLAB_JSON__: " + json.dumps({
+                "ok": True,
+                "id": "job_1",
+                "rel_wav": "videolingo_colab/out/job_1.wav",
+                "audio_b64": "",
+                "audio_format": "wav",
+                "duration": 1.5,
+                "sample_rate": 24000,
+                "infer_seconds": 2.0,
+            }) + "\n",
+        )
+        fake_client.download_bytes.return_value = b"RIFF" + b"\x00" * 100
+
+        slot = colab_worker.ColabWorkerSlot("colab-1", fake_client)
+        slot.runtime = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://example",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k1",
+        )
+        slot.status = "ready"
+        slot._script_loaded = True  # noqa: SLF001
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out1 = Path(tmp) / "out1.wav"
+            out2 = Path(tmp) / "out2.wav"
+            slot.synthesize("第一句。", {"task": "IP", "ip": "灵小川", "text": ""}, out1)
+            self.assertEqual(fake_client.download_bytes.call_count, 1)
+            self.assertEqual(fake_client.execute_code.call_count, 1)
+
+            slot.synthesize("第二句。", {"task": "IP", "ip": "灵小川", "text": ""}, out2)
+            second_code = fake_client.execute_code.call_args_list[1].args[1]
+            self.assertIn("cleanup_rel_wavs", second_code)
+            self.assertIn("videolingo_colab/out/job_1.wav", second_code)
+
+    def test_worker_slot_synthesize_downloads_flac_and_defers_cleanup(self):
+        import io
+        import numpy as np
+        import soundfile as sf
+
+        samples = (np.sin(np.linspace(0, 20.0, 2400)) * 0.25).astype(np.float32)
+        flac_buf = io.BytesIO()
+        sf.write(flac_buf, samples, 24000, format="FLAC", subtype="PCM_16")
+
+        fake_client = mock.MagicMock()
+        fake_client.execute_code.return_value = colab_api.ExecResult(
+            ok=True,
+            stdout="__MING_COLAB_JSON__: " + json.dumps({
+                "ok": True,
+                "id": "job_flac",
+                "rel_wav": "videolingo_colab/out/job_flac.flac",
+                "audio_format": "flac",
+                "duration": 0.1,
+                "sample_rate": 24000,
+                "infer_seconds": 1.45,
+            }) + "\n",
+        )
+        fake_client.download_bytes.return_value = flac_buf.getvalue()
+
+        slot = colab_worker.ColabWorkerSlot("colab-1", fake_client)
+        slot.runtime = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://example",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k1",
+        )
+        slot.status = "ready"
+        slot._script_loaded = True  # noqa: SLF001
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out1 = Path(tmp) / "out1.wav"
+            out2 = Path(tmp) / "out2.wav"
+            dur = slot.synthesize("第一句。", {"task": "IP", "ip": "灵小川", "text": ""}, out1)
+            self.assertAlmostEqual(dur, 0.1)
+            self.assertTrue(out1.is_file())
+            decoded, sr = sf.read(str(out1), dtype="float32")
+            self.assertEqual(sr, 24000)
+            self.assertEqual(len(decoded), 2400)
+            self.assertEqual(fake_client.download_bytes.call_count, 1)
+            self.assertEqual(fake_client.execute_code.call_count, 1)
+            self.assertTrue(fake_client.execute_code.call_args.kwargs.get("reuse_connection"))
+            self.assertAlmostEqual(slot.last_infer_seconds, 1.45)
+
+            slot.synthesize("第二句。", {"task": "IP", "ip": "灵小川", "text": ""}, out2)
+            second_code = fake_client.execute_code.call_args_list[1].args[1]
+            self.assertIn("cleanup_rel_wavs", second_code)
+            self.assertIn("videolingo_colab/out/job_flac.flac", second_code)
 
 
 class TestTTSScheduler(unittest.TestCase):

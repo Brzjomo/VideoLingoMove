@@ -1039,13 +1039,27 @@ def _synthesize_distributed(
     threads: List[threading.Thread] = []
     threads_lock = threading.Lock()
 
-    def log_job_completed(worker_id: str, job: TTSJob, duration: float) -> None:
+    def log_job_completed(
+        worker_id: str,
+        job: TTSJob,
+        duration: float,
+        *,
+        elapsed: Optional[float] = None,
+        infer_seconds: Optional[float] = None,
+    ) -> None:
         done_now, remaining, worker_done = scheduler.progress_snapshot(worker_id)
         label = "本地" if worker_id == "local" else worker_id
         grp = job.group_number or (job.index + 1)
         cache_note = f"（含缓存 {initial_done + done_now}/{total_groups}）" if initial_done > 0 else ""
+        timing_note = ""
+        if elapsed is not None and elapsed > 0:
+            if worker_id != "local" and infer_seconds is not None and infer_seconds > 0:
+                net = max(0.0, elapsed - infer_seconds)
+                timing_note = f"｜耗时 {elapsed:.1f}s（推理 {infer_seconds:.1f}s / 传输 {net:.1f}s）"
+            else:
+                timing_note = f"｜耗时 {elapsed:.1f}s"
         emit_log(
-            f"[{label}] 完成第 {grp} 组配音（{duration:.2f}s）｜"
+            f"[{label}] 完成第 {grp} 组配音（{duration:.2f}s）{timing_note}｜"
             f"{label}已完成 {worker_done} 句，进度 {done_now}/{len(jobs)}，剩余 {remaining} 句{cache_note}"
         )
 
@@ -1099,7 +1113,7 @@ def _synthesize_distributed(
                     job.duration = float(duration)
                     on_job_done(job)
                     scheduler.report_success("local", job.index, duration)
-                    log_job_completed("local", job, duration)
+                    log_job_completed("local", job, duration, elapsed=max(0.0, t1 - t0))
                     jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
                     with telem_lock:
                         telem["local_synth_seconds"] = round(telem["local_synth_seconds"] + max(0.0, t1 - t0), 3)
@@ -1192,13 +1206,19 @@ def _synthesize_distributed(
                                 )
                                 break
                         t1 = time.monotonic()
+                        dt = max(0.0, t1 - t0)
                         job.duration = float(duration)
                         on_job_done(job)
                         scheduler.report_success(wid, job.index, duration)
-                        log_job_completed(wid, job, duration)
+                        log_job_completed(
+                            wid,
+                            job,
+                            duration,
+                            elapsed=dt,
+                            infer_seconds=getattr(slot, "last_infer_seconds", None),
+                        )
                         consecutive_failures = 0
                         jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
-                        dt = max(0.0, t1 - t0)
                         with telem_lock:
                             telem["remote_synth_seconds"] = round(telem["remote_synth_seconds"] + dt, 3)
                             telem["remote_synth_chars"] += jchars
