@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import threading
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 #: Public Cloud SDK OAuth2 client config (matches google-colab-cli 0.8.1).
 DEFAULT_OAUTH_CLIENT_CONFIG: Dict[str, Any] = {
@@ -71,9 +74,46 @@ class AccountProfile:
     scopes: tuple[str, ...] = ()
 
 
+def build_colab_ssl_context() -> ssl.SSLContext:
+    """Create a verified TLS context that tolerates proxy EOF without close_notify."""
+    try:
+        import certifi
+
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    return ctx
+
+
+class _ColabHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter applying ``build_colab_ssl_context()`` on HTTPS connections."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._ssl_context = build_colab_ssl_context()
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("ssl_context", self._ssl_context)
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("ssl_context", self._ssl_context)
+        return super().proxy_manager_for(*args, **kwargs)
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        if verify is True and cert is None:
+            pool_kwargs["ssl_context"] = self._ssl_context
+        return host_params, pool_kwargs
+
+
 def build_requests_session(proxy: str = "") -> requests.Session:
-    """Create a ``requests.Session`` honoring an explicit proxy or env proxies."""
+    """Create a ``requests.Session`` honoring an explicit proxy or env/system proxies."""
     session = requests.Session()
+    session.mount("https://", _ColabHTTPAdapter())
     proxy_text = str(proxy or "").strip()
     if proxy_text:
         session.proxies.update({"http": proxy_text, "https": proxy_text})
@@ -86,6 +126,13 @@ def parse_websocket_proxy(proxy: str = "") -> Dict[str, Any]:
     if not proxy_text:
         for env_key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
             val = os.environ.get(env_key, "").strip()
+            if val:
+                proxy_text = val
+                break
+    if not proxy_text:
+        sys_proxies = urllib.request.getproxies()
+        for key in ("https", "http", "all"):
+            val = str(sys_proxies.get(key) or "").strip()
             if val:
                 proxy_text = val
                 break

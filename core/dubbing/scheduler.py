@@ -33,6 +33,7 @@ class TTSJob:
     duration: float = 0.0
     worker_label: str = ""
     error: str = ""
+    group_number: int = 0
 
 
 class TTSScheduler:
@@ -53,6 +54,7 @@ class TTSScheduler:
         self._aborted = False
         self._fatal_error: Optional[BaseException] = None
         self._fallback_logged = False
+        self._waiting_remote_logged = False
 
     def register_worker(self, worker_id: str, kind: str, state: str = "READY") -> None:
         with self._cond:
@@ -117,6 +119,9 @@ class TTSScheduler:
                     return job
             # 2) Only numeric/symbol jobs remain in PENDING
             if self._any_remote_alive_locked():
+                if not self._waiting_remote_logged:
+                    self._waiting_remote_logged = True
+                    self.log("[本地] 普通句已全部完成，等待远程 Colab 处理剩余含数字符号句…")
                 return None  # Wait for remote Linux worker(s)
             if not self._fallback_logged:
                 self._fallback_logged = True
@@ -194,6 +199,16 @@ class TTSScheduler:
     def completed_count(self) -> int:
         with self._cond:
             return sum(1 for job in self.jobs if job.status == "DONE")
+
+    def progress_snapshot(self, worker_id: str) -> tuple[int, int, int]:
+        with self._cond:
+            done = sum(1 for job in self.jobs if job.status == "DONE")
+            remaining = len(self.jobs) - done
+            worker_done = sum(
+                1 for job in self.jobs
+                if job.status == "DONE" and job.worker_label == worker_id
+            )
+            return done, remaining, worker_done
 
     def worker_stats(self) -> Dict[str, int]:
         with self._cond:

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -904,13 +905,18 @@ def _synthesize_distributed(
     log: Callable[[str], None],
 ) -> tuple[int, Dict[str, int]]:
     """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
-    import threading
     from .colab_pool import get_colab_pool
+
+    log_lock = threading.Lock()
+
+    def emit_log(msg: str) -> None:
+        with log_lock:
+            log(msg)
 
     scheduler = TTSScheduler(
         jobs,
         prefer_numeric_remote=prefer_numeric_remote,
-        log=log,
+        log=emit_log,
     )
     if use_local and local_provider is not None:
         scheduler.register_worker("local", "local", "STARTING")
@@ -924,6 +930,16 @@ def _synthesize_distributed(
     threads: List[threading.Thread] = []
     threads_lock = threading.Lock()
 
+    def log_job_completed(worker_id: str, job: TTSJob, duration: float) -> None:
+        done_now, remaining, worker_done = scheduler.progress_snapshot(worker_id)
+        label = "本地" if worker_id == "local" else worker_id
+        grp = job.group_number or (job.index + 1)
+        cache_note = f"（含缓存 {initial_done + done_now}/{total_groups}）" if initial_done > 0 else ""
+        emit_log(
+            f"[{label}] 完成第 {grp} 组配音（{duration:.2f}s）｜"
+            f"{label}已完成 {worker_done} 句，进度 {done_now}/{len(jobs)}，剩余 {remaining} 句{cache_note}"
+        )
+
     def run_local_worker() -> None:
         assert local_provider is not None
         try:
@@ -932,6 +948,7 @@ def _synthesize_distributed(
             with sr_lock:
                 sample_rates.append(local_provider.sample_rate or 44100)
             scheduler.set_worker_state("local", "READY")
+            emit_log("[本地] 本地算力就绪，开始优先处理普通配音任务（与 Colab 部署并行）")
             while True:
                 job = scheduler.claim_next("local", "local", cancel_check=eu.check_cancel)
                 if job is None:
@@ -947,7 +964,7 @@ def _synthesize_distributed(
                         ip=voice.get("ip") or None,
                     )
                     if duration > max(10.0, job.window * 3.0):
-                        log(f"配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
+                        emit_log(f"配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
                         duration = local_provider.synthesize_with_retry(
                             job.text,
                             Path(voice["audio"]) if voice.get("audio") else None,
@@ -967,6 +984,7 @@ def _synthesize_distributed(
                     job.duration = float(duration)
                     on_job_done(job)
                     scheduler.report_success("local", job.index, duration)
+                    log_job_completed("local", job, duration)
                     TaskRunner.report_subprogress(
                         min(0.99, (initial_done + scheduler.completed_count()) / max(1, total_groups))
                     )
@@ -974,7 +992,7 @@ def _synthesize_distributed(
                     scheduler.abort(exc)
                     break
                 except Exception as exc:  # noqa: BLE001
-                    log(f"[local] 第 {job.index + 1} 组失败：{exc}")
+                    emit_log(f"[local] 第 {job.index + 1} 组失败：{exc}")
                     retryable = isinstance(exc, TTSError)
                     scheduler.report_failure("local", job.index, str(exc), retryable=retryable)
                     if not retryable:
@@ -984,7 +1002,7 @@ def _synthesize_distributed(
         except StopTask as exc:
             scheduler.abort(exc)
         except Exception as exc:  # noqa: BLE001
-            log(f"[local] 本地配音引擎异常：{exc}")
+            emit_log(f"[local] 本地配音引擎异常：{exc}")
             scheduler.set_worker_state("local", "DEAD")
             if not any(
                 w["state"] != "DEAD"
@@ -1005,6 +1023,7 @@ def _synthesize_distributed(
         scheduler.register_worker(wid, "remote", "READY")
 
         def run_remote() -> None:
+            consecutive_failures = 0
             try:
                 while True:
                     job = scheduler.claim_next(wid, "remote", cancel_check=eu.check_cancel)
@@ -1019,7 +1038,7 @@ def _synthesize_distributed(
                             cancel_check=eu.check_cancel,
                         )
                         if duration > max(10.0, job.window * 3.0):
-                            log(f"[{wid}] 配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
+                            emit_log(f"[{wid}] 配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
                             duration = slot.synthesize(
                                 job.text,
                                 voice,
@@ -1037,6 +1056,8 @@ def _synthesize_distributed(
                         job.duration = float(duration)
                         on_job_done(job)
                         scheduler.report_success(wid, job.index, duration)
+                        log_job_completed(wid, job, duration)
+                        consecutive_failures = 0
                         TaskRunner.report_subprogress(
                             min(0.99, (initial_done + scheduler.completed_count()) / max(1, total_groups))
                         )
@@ -1044,9 +1065,16 @@ def _synthesize_distributed(
                         scheduler.abort(exc)
                         break
                     except Exception as exc:  # noqa: BLE001
-                        log(f"[{wid}] 第 {job.index + 1} 组失败：{exc}")
+                        consecutive_failures += 1
+                        emit_log(f"[{wid}] 第 {job.index + 1} 组失败：{exc}")
                         scheduler.report_failure(wid, job.index, str(exc), retryable=True)
-                        if slot.status == "error":
+                        if slot.status == "error" or consecutive_failures >= 3:
+                            if slot.status != "error":
+                                emit_log(
+                                    f"[{wid}] 连续 {consecutive_failures} 句合成失败，"
+                                    "停用该远程实例并交由其余算力处理"
+                                )
+                                slot.status = "error"
                             scheduler.set_worker_state(wid, "DEAD")
                             break
                     finally:
@@ -1055,7 +1083,7 @@ def _synthesize_distributed(
             except StopTask as exc:
                 scheduler.abort(exc)
             except Exception as exc:  # noqa: BLE001
-                log(f"[{wid}] 远端 worker 异常：{exc}")
+                emit_log(f"[{wid}] 远端 worker 异常：{exc}")
                 scheduler.set_worker_state(wid, "DEAD")
 
         thread = threading.Thread(target=run_remote, name=f"tts-{wid}", daemon=True)
@@ -1089,7 +1117,7 @@ def _synthesize_distributed(
                 git_url=colab_git_url,
                 startup_timeout=colab_startup_timeout,
                 request_timeout=colab_request_timeout,
-                log=log,
+                log=emit_log,
                 cancel_check=eu.check_cancel,
                 on_worker_ready=spawn_remote_worker,
                 on_worker_failed=on_remote_failed,
@@ -1107,9 +1135,12 @@ def _synthesize_distributed(
             if not use_local:
                 scheduler.abort(exc)
             else:
-                log(f"⚠ Colab 启动失败（{exc}），全部任务转由本地处理")
+                emit_log(f"⚠ Colab 启动失败（{exc}），全部任务转由本地处理")
                 for rid in remote_ids:
                     scheduler.set_worker_state(rid, "DEAD")
+                with scheduler._cond:  # noqa: SLF001
+                    if scheduler._workers.get("local", {}).get("state") == "DEAD":  # noqa: SLF001
+                        scheduler.abort(RuntimeError(f"本地与 Colab 算力均启动失败：{exc}"))
 
         # Wait for all spawned worker threads (local + ready remotes) to finish.
         while True:
@@ -1125,10 +1156,14 @@ def _synthesize_distributed(
                     scheduler.abort(exc)
                     raise
     finally:
-        pool.mark_idle(log=log)
+        pool.mark_idle(log=emit_log)
 
     if scheduler.fatal_error is not None:
         raise scheduler.fatal_error
+    if scheduler.completed_count() < len(jobs):
+        raise RuntimeError(
+            f"配音未完成：仅完成 {scheduler.completed_count()}/{len(jobs)} 组（本地与 Colab 算力均已中止）"
+        )
     return (sample_rates[0] if sample_rates else 44100), scheduler.worker_stats()
 
 
@@ -1259,19 +1294,21 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     ) if use_local else None
     scheduled: List[Dict[str, Any]] = []
     cache_lock = threading.Lock()
+    manifest_lock = threading.Lock()
     worker_stats: Dict[str, int] = {}
     numeric_remote_count = 0
     detected_sample_rate = 44100
 
     def flush_cache() -> None:
         """增量落盘 TTS 缓存：长时间合成中途崩溃也能复用已完成的片段。"""
-        with cache_lock:
-            snapshot = dict(used_cache)
-        for directory in (cache_root, DUB_DIR):
-            try:
-                _save_tts_manifest(directory, voice_key, snapshot)
-            except OSError as error:  # noqa: BLE001 - 缓存写失败不应中断配音
-                log(f"[warn] 写入 TTS 缓存失败：{type(error).__name__}: {error}")
+        with manifest_lock:
+            with cache_lock:
+                snapshot = dict(used_cache)
+            for directory in (cache_root, DUB_DIR):
+                try:
+                    _save_tts_manifest(directory, voice_key, snapshot)
+                except OSError as error:  # noqa: BLE001 - 缓存写失败不应中断配音
+                    log(f"[warn] 写入 TTS 缓存失败：{type(error).__name__}: {error}")
 
     # 全部句子都在缓存里时不必启动 TTS 引擎：省一次模型加载，也能在
     # Ming 的 venv 暂时不可用（盘慢）时把已合成过的任务直接收尾。
@@ -1344,11 +1381,18 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                 measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
                 gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
                 clip_gains.append(gain)
-                if index % 10 == 0:
+                if not cached:
+                    log(
+                        f"[本地] 完成第 {index + 1} 组配音（{duration:.2f}s → 裁剪后 "
+                        f"{trimmed_duration:.2f}s）｜进度 {index + 1}/{len(groups)}，"
+                        f"剩余 {len(groups) - (index + 1)} 句"
+                        + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else "")
+                    )
+                elif index % 10 == 0:
                     log(f"配音合成 {index + 1}/{len(groups)}：{duration:.2f}s → 裁剪后 "
-                        f"{trimmed_duration:.2f}s"
-                        + ("（缓存）" if cached else "")
+                        f"{trimmed_duration:.2f}s（缓存）"
                         + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
+                if index % 10 == 0:
                     flush_cache()
                 TaskRunner.report_subprogress(
                     min(0.99, (index + 1) / max(1, len(groups))))
@@ -1386,6 +1430,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                         cache_key=key,
                         output_path=raw,
                         prefer_remote=is_numeric,
+                        group_number=index + 1,
                     )
                 )
 

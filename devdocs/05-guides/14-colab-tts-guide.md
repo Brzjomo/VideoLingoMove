@@ -57,6 +57,33 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 
 > 可选：如本机已配置 `gcloud auth application-default login`（需带 `--scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory`），可将认证方式切为 **「gcloud ADC 凭证」**。
 
+### 代理规则注意事项（Clash / Mihomo / v2rayN 必看）
+
+如果你使用的是**规则模式（Rule）**代理工具，请务必注意以下三点，否则可能出现「能登录、能看到余额甚至能分配出实例，但连上 GPU 时失败」的现象：
+
+1. **必须把 `colab.dev` 加入代理规则（最常见坑点）**：
+   - 登录和申请实例走的是 `colab.research.google.com` 与 `*.googleapis.com`；
+   - **真正分配出来的 GPU 运行时和 Jupyter WebSocket 走的是动态域名 `*.prod.r.colab.dev`**（例如 `8080-gpu-l4-s-...prod.r.colab.dev`）。
+   - 很多自带规则集默认只代理 `google.com` / `googleapis.com` 而漏掉 `colab.dev`，会导致分配成功但连 `/api/kernels` 时直连超时或报 `SSLEOFError` / `UNEXPECTED_EOF_WHILE_READING`。
+   - **Clash / Mihomo 配置示例**（将 `PROXY` 替换为你的代理策略组名称）：
+     ```yaml
+     rules:
+       - DOMAIN-SUFFIX,colab.dev,PROXY
+       - DOMAIN-SUFFIX,colab.research.google.com,PROXY
+       - DOMAIN-SUFFIX,googleapis.com,PROXY
+       - DOMAIN-SUFFIX,googleusercontent.com,PROXY
+     ```
+   - **v2rayN / Xray 路由示例**：在代理域名列表中补充 `domain:colab.dev`（以及 `domain:colab.research.google.com`、`domain:googleapis.com`）。
+   - 若不想改规则文件，临时切换到**全局（Global）模式**也可解决。
+
+2. **代理读取优先级与 WebSocket 要求**：
+   - 优先级：**界面「代理」输入框（推荐，格式 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`）** ＞ **环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）** ＞ **Windows 系统代理**。
+   - 控制台 REST API（HTTPS）与 Kernel 代码执行（`wss://` 长连接 WebSocket）均会沿用上述代理；请勿使用会劫持或拦截 `wss://` TLS 握手的节点/透明中间件。
+
+3. **出口节点地区与 HTTP 503 库存**：
+   - Colab 会按你的代理出口 IP 就近路由机房（例如分配到 `asia-southeast1`）；当某个地区当前 `L4` 算力池临时饱和返回 `HTTP 503` 时，**切换到其他地区节点**（如日本 / 美国西海岸 / 新加坡）往往可以立刻分到。
+   - 在「GPU 算力规格」选 **「自动选择」** 时，若首选 GPU（如 `L4`）连续 `502/503/504`，程序会自动降级尝试下一档可用 GPU（如 `G4` / `A10G` / `T4`）。
+
 ---
 
 ## 三、GPU 规格与 Ming 3.0 权重说明
@@ -67,8 +94,8 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 
 | 优先级 | GPU 型号 | 显存 | 适用权重 | 说明 |
 | --- | --- | --- | --- | --- |
-| 1（默认） | **L4** | 24GB | `0.5b` / `tiny` | 最接近 RTX 3080 20GB 推理能力与性价比，24GB 显存可跑 tiny |
-| 2 | G4 / A10G | 24GB | `0.5b` / `tiny` | 中高端推理卡 |
+| 1（默认） | **L4** | 24GB | `0.5b` / `tiny` | 最接近 RTX 3080 20GB 推理能力与性价比（~2.73 CU/h，固定 High-RAM），24GB 显存可跑 tiny |
+| 2 | G4 / A10G | 24GB | `0.5b` / `tiny` | 中高端推理卡（G4 固定 High-RAM） |
 | 3 | V100 / T4 | 16GB | `0.5b` | 16GB 显存，适合 `0.5b`（T4 消耗速率最低 ~1.1 CU/h） |
 | 4 | A100 / H100 | 40–80GB | `0.5b` / `tiny` | 极快但计算单元消耗高，建议仅在长视频急需时手动选用 |
 
@@ -93,10 +120,10 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 - **防重复分配**：所有待合成句子进入中心任务队列；每个本地/Colab worker 按自身完成速度动态领取 `PENDING` 句子，领取即原子锁定为 `IN_FLIGHT`。只有当某台算力节点报错时，该句才会被安全重派给其他健康节点（优先避开失败过的节点），绝不重复合成。
 - **数字符号优先 Linux**：包含数字（`0-9` / `０-９`）、百分比/千分比（`%` / `％` / `‰`）、货币（`$` / `€` / `£` / `¥` / `￥`）、温度及数学符号（`℃` / `℉` / `±` / `×` / `÷` 等）的句子会标记为远程优先。
 - **混合模式（`hybrid`）执行策略**：
-  1. 本地引擎启动后优先处理不含数字符号的普通句；
-  2. 同时在后台并发拉起 `1–4` 个 Colab GPU 实例并安装 `pynini==2.1.6`；
-  3. Colab 实例就绪后优先抢占含数字符号的句子，做完后再协助分担普通句；
-  4. 若普通句已全部做完而 Colab 仍在启动/处理中，本地会等待 Colab 完成数字符号句；**只有当所有 Colab 实例均启动失败或彻底不可用时，才自动回退由本地兜底并记录警告日志**。
+  1. 本地引擎就绪后**立即**优先处理不含数字符号的普通句（不等 Colab 部署完成）；
+  2. 同时在后台并发拉起 `1–4` 个 Colab GPU 实例并安装 `pynini`；
+  3. Colab 实例就绪后优先抢占含数字符号的句子，做完后再协助分担普通句；本地与 Colab 每完成一句都会实时输出进度与剩余句数；
+  4. 若普通句已全部做完而 Colab 仍在启动/处理中，本地会等待 Colab 完成数字符号句；**只有当所有 Colab 实例均启动失败、连续合成报错熔断或彻底不可用时，才自动回退由本地兜底并记录警告日志**。
 
 ---
 
@@ -118,4 +145,5 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 | 查询余额提示 `401` / 刷新失败 | 授权过期或未勾完整权限 | 点「退出登录」后重新点「登录 Google 账号…」并完整同意授权 |
 | 分配实例返回 `HTTP 412` | 当前账号同时打开的 Colab 运行时达到上限 | 减少并发实例数，或点击「清理远端残留实例」关闭网页端未释放的笔记本 |
 | 分配实例返回 `HTTP 502/503` | 该型号 GPU 暂时资源紧张，或新账号未在网页接受条款 | 在浏览器打开 `https://colab.research.google.com/` 登录一次同意条款，或改选 `T4` / `L4` |
+| 实例已分配但连接 `*.prod.r.colab.dev` 报 `SSLEOFError` / `UNEXPECTED_EOF_WHILE_READING` | Clash/v2rayN 规则模式走了 `colab.research.google.com` 代理但把 `colab.dev` 放行直连，或当前代理节点断流 TLS | 在代理软件规则中添加 `DOMAIN-SUFFIX,colab.dev` 走代理，或更换节点并在设置中显式填写代理地址 |
 | 连接超时 / 无法登录 | 网络无法直连 Google | 在「代理」填写本地代理地址（如 `http://127.0.0.1:7890`） |

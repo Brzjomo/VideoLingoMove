@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import time
 import webbrowser
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -29,9 +30,16 @@ from PySide6.QtWidgets import (
 )
 
 from core.config_utils import load_key_or, update_key
-from core.dubbing.colab_api import build_gpu_specs, choose_default_accelerator
+from core.dubbing.colab_api import (
+    HIGH_MEM_ONLY_ACCELERATORS,
+    build_gpu_specs,
+    choose_default_accelerator,
+)
 from core.dubbing.colab_pool import get_colab_pool
 from core.dubbing.reference import infer_local_model_variant
+
+
+_DETACHED_WORKERS: Set["_AsyncCallWorker"] = set()
 
 
 class _AsyncCallWorker(QThread):
@@ -174,8 +182,12 @@ class ColabSettingsPanel(QWidget):
     def __init__(self, parent=None, *, embedded: bool = True):
         super().__init__(parent)
         self._embedded = embedded
+        self._closing = False
+        self._signed_in = False
         self._workers: List[_AsyncCallWorker] = []
         self._last_eligible_gpus: List[str] = []
+        self._last_ineligible_gpus: List[str] = []
+        self._has_refreshed_specs = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -257,7 +269,12 @@ class ColabSettingsPanel(QWidget):
         self.shape.addItem("标准内存", "standard")
         self.shape.addItem("高内存 (High-RAM)", "highmem")
         cur_shape = str(load_key_or("dubbing.colab.shape", "standard") or "standard").lower()
+        if cur_shape not in ("standard", "highmem"):
+            cur_shape = "standard"
+        self._user_shape = cur_shape
         self.shape.setCurrentIndex(max(0, self.shape.findData(cur_shape)))
+        self.accelerator.currentIndexChanged.connect(self._sync_shape_for_accelerator)
+        self.shape.currentIndexChanged.connect(self._on_shape_changed)
 
         spec_row = QHBoxLayout()
         spec_row.addWidget(self.accelerator, 2)
@@ -355,14 +372,24 @@ class ColabSettingsPanel(QWidget):
         self._poll_timer.start()
 
         self._reload_local_auth_status()
+        has_fresh_cache = self._restore_cached_account_info()
         self._sync_hints()
         self.refresh_runtime_table()
+        if self._signed_in and not has_fresh_cache:
+            QTimer.singleShot(0, self.refresh_account_async)
 
     # ------------------------------------------------------------------ UI helpers
 
     def stop_polling(self) -> None:
+        self._closing = True
         if self._poll_timer.isActive():
             self._poll_timer.stop()
+        for worker in list(self._workers):
+            if worker.isRunning():
+                worker.setParent(None)
+                _DETACHED_WORKERS.add(worker)
+                worker.finished.connect(lambda w=worker: _DETACHED_WORKERS.discard(w))
+        self._workers.clear()
 
     def _effective_variant(self) -> str:
         choice = str(self.model_variant.currentData() or "follow_local")
@@ -370,33 +397,77 @@ class ColabSettingsPanel(QWidget):
             return choice
         return infer_local_model_variant(str(load_key_or("dubbing.model", "") or ""))
 
-    def _populate_gpu_combo(self, eligible_gpus: List[str], *, configured: Optional[str] = None) -> None:
+    def _on_shape_changed(self) -> None:
+        if self.shape.isEnabled():
+            self._user_shape = str(self.shape.currentData() or "standard")
+
+    def _sync_shape_for_accelerator(self) -> None:
+        selected = str(self.accelerator.currentData() or "auto")
+        if selected.lower() == "auto":
+            effective_gpu = choose_default_accelerator(
+                self._last_eligible_gpus,
+                model_variant=self._effective_variant(),
+            )
+        else:
+            effective_gpu = selected.upper()
+        if effective_gpu in HIGH_MEM_ONLY_ACCELERATORS:
+            self.shape.blockSignals(True)
+            self.shape.setCurrentIndex(max(0, self.shape.findData("highmem")))
+            self.shape.blockSignals(False)
+            self.shape.setEnabled(False)
+            self.shape.setToolTip(
+                f"{effective_gpu} 固定为高内存 (High-RAM)，不可手动切换（与 Colab 网页端一致）"
+            )
+        else:
+            self.shape.blockSignals(True)
+            self.shape.setCurrentIndex(max(0, self.shape.findData(self._user_shape)))
+            self.shape.blockSignals(False)
+            self.shape.setEnabled(True)
+            self.shape.setToolTip("T4 / A100 等机型可选标准内存或高内存 (High-RAM)")
+
+    def _populate_gpu_combo(
+        self,
+        eligible_gpus: List[str],
+        *,
+        ineligible_gpus: Optional[List[str]] = None,
+        configured: Optional[str] = None,
+    ) -> None:
         current_value = configured if configured is not None else (self.accelerator.currentData() or "auto")
         variant = self._effective_variant()
         default_pick = choose_default_accelerator(eligible_gpus, model_variant=variant)
+        self.accelerator.blockSignals(True)
         self.accelerator.clear()
         self.accelerator.addItem(
             f"自动选择（默认 RTX 3080 相当算力：{default_pick} 优先）",
             "auto",
         )
-        specs = build_gpu_specs(eligible_gpus, model_variant=variant)
+        specs = build_gpu_specs(
+            eligible_gpus,
+            ineligible_gpus=ineligible_gpus if ineligible_gpus is not None else self._last_ineligible_gpus,
+            model_variant=variant,
+        )
         for spec in specs:
-            prefix = "✓ " if spec.eligible else "（未刷新/不可用）"
-            rate_txt = f" ~{spec.approx_cu_rate:.1f} CU/h" if spec.approx_cu_rate > 0 else ""
+            if not self._has_refreshed_specs and not eligible_gpus:
+                prefix = "（待刷新）"
+            else:
+                prefix = "✓ " if spec.eligible else "（当前账号不可用）"
+            rate_txt = f" ~{spec.approx_cu_rate:g} CU/h" if spec.approx_cu_rate > 0 else ""
             text = f"{prefix}{spec.label}{rate_txt}"
             self.accelerator.addItem(text, spec.name)
             idx = self.accelerator.count() - 1
             if spec.note:
                 self.accelerator.setItemData(idx, spec.note, Qt.ItemDataRole.ToolTipRole)
-            if eligible_gpus and not spec.eligible:
+            if (self._has_refreshed_specs or eligible_gpus) and not spec.eligible:
                 item = self.accelerator.model().item(idx)
                 if item is not None:
                     item.setEnabled(False)
         target_idx = self.accelerator.findData(str(current_value).upper() if str(current_value).lower() != "auto" else "auto")
         self.accelerator.setCurrentIndex(max(0, target_idx))
+        self.accelerator.blockSignals(False)
+        self._sync_shape_for_accelerator()
 
     def _on_variant_changed(self) -> None:
-        self._populate_gpu_combo(self._last_eligible_gpus)
+        self._populate_gpu_combo(self._last_eligible_gpus, ineligible_gpus=self._last_ineligible_gpus)
         self._sync_hints()
 
     def _sync_hints(self) -> None:
@@ -425,13 +496,50 @@ class ColabSettingsPanel(QWidget):
             proxy=self.proxy.text().strip(),
         )
         info = auth.status(probe_email=False)
-        if info.get("signed_in"):
+        self._signed_in = bool(info.get("signed_in"))
+        if self._signed_in:
             who = info.get("email") or f"已登录（{info.get('source')}）"
             self.account_label.setText(f"已登录：{who}")
             self.account_label.setStyleSheet("color: #2e7d32")
         else:
             self.account_label.setText("未登录（点击右侧登录 Google 账号）")
             self.account_label.setStyleSheet("color: #666")
+
+    def _apply_account_info(self, info, *, from_cache: bool = False) -> None:
+        email = info.email or "Google 账号"
+        tier = info.subscription_tier
+        tier_suffix = f"（{tier}）" if tier and tier != "UNKNOWN" else ""
+        self.account_label.setText(f"已登录：{email}{tier_suffix}")
+        self.account_label.setStyleSheet("color: #2e7d32")
+        bal = f"{info.current_balance:.2f} 算力单元" if info.current_balance is not None else "未知"
+        cache_tag = "（上次缓存，后台更新中）" if from_cache else ""
+        self.balance_label.setText(
+            f"{bal}  |  当前消耗速率：{info.consumption_rate_hourly:.2f}/小时  |  "
+            f"远端活跃实例：{info.active_assignments} 个{cache_tag}"
+        )
+        self._last_eligible_gpus = list(info.eligible_gpus)
+        self._last_ineligible_gpus = list(info.ineligible_gpus)
+        self._has_refreshed_specs = True
+        self._populate_gpu_combo(
+            self._last_eligible_gpus,
+            ineligible_gpus=self._last_ineligible_gpus,
+        )
+        self.monitor_status.setText(
+            f"可用 GPU：{', '.join(info.eligible_gpus) or '无'}"
+            + (f"（不可用：{', '.join(info.ineligible_gpus)}）" if info.ineligible_gpus else "")
+        )
+
+    def _restore_cached_account_info(self) -> bool:
+        if not self._signed_in:
+            return False
+        cached = get_colab_pool().get_cached_account_info(model_variant=self._effective_variant())
+        if cached is None:
+            return False
+        info, updated_at = cached
+        age = time.time() - float(updated_at or 0.0)
+        is_fresh = bool(info.eligible_gpus) and age <= 300.0
+        self._apply_account_info(info, from_cache=not is_fresh)
+        return is_fresh
 
     def _run_async(self, fn: Callable[[], Any], on_ok: Callable[[Any], None], on_err: Callable[[str], None]) -> None:
         worker = _AsyncCallWorker(fn, self)
@@ -462,8 +570,11 @@ class ColabSettingsPanel(QWidget):
     def _logout(self) -> None:
         pool = get_colab_pool()
         pool.auth.logout()
+        pool.clear_account_cache()
         self._last_eligible_gpus = []
-        self._populate_gpu_combo([], configured=self.accelerator.currentData() or "auto")
+        self._last_ineligible_gpus = []
+        self._has_refreshed_specs = False
+        self._populate_gpu_combo([], ineligible_gpus=[], configured=self.accelerator.currentData() or "auto")
         self.balance_label.setText("—")
         self._reload_local_auth_status()
         self.monitor_status.setText("已退出 Google Colab 登录并清除本地令牌。")
@@ -479,30 +590,24 @@ class ColabSettingsPanel(QWidget):
         variant = self._effective_variant()
 
         self.btn_refresh.setEnabled(False)
-        self.balance_label.setText("正在查询 Google Colab 余额与算力规格…")
+        if not self._has_refreshed_specs:
+            self.balance_label.setText("正在查询 Google Colab 余额与算力规格…")
 
         def ok(info) -> None:
+            if self._closing:
+                return
             self.btn_refresh.setEnabled(True)
-            email = info.email or "Google 账号"
-            self.account_label.setText(f"已登录：{email}（{info.subscription_tier}）")
-            self.account_label.setStyleSheet("color: #2e7d32")
-            bal = f"{info.current_balance:.2f} 算力单元" if info.current_balance is not None else "未知"
-            self.balance_label.setText(
-                f"{bal}  |  当前消耗速率：{info.consumption_rate_hourly:.2f}/小时  |  远端活跃实例：{info.active_assignments} 个"
-            )
-            self._last_eligible_gpus = list(info.eligible_gpus)
-            self._populate_gpu_combo(self._last_eligible_gpus)
-            self.monitor_status.setText(
-                f"可用 GPU：{', '.join(info.eligible_gpus) or '无'}"
-                + (f"（不可用：{', '.join(info.ineligible_gpus)}）" if info.ineligible_gpus else "")
-            )
+            self._apply_account_info(info, from_cache=False)
 
         def err(msg: str) -> None:
+            if self._closing:
+                return
             self.btn_refresh.setEnabled(True)
-            self.balance_label.setText(f"查询失败：{msg}")
+            if not self._has_refreshed_specs:
+                self.balance_label.setText(f"查询失败：{msg}")
             self.monitor_status.setText(f"查询余额/规格失败：{msg}")
 
-        self._run_async(lambda: pool.client.get_account_info(model_variant=variant), ok, err)
+        self._run_async(lambda: pool.fetch_account_info(model_variant=variant), ok, err)
 
     def _warmup_test(self) -> None:
         pool = get_colab_pool()
@@ -643,7 +748,7 @@ class ColabSettingsPanel(QWidget):
             "dubbing.colab.proxy": self.proxy.text().strip(),
             "dubbing.colab.model_variant": str(self.model_variant.currentData() or "follow_local"),
             "dubbing.colab.accelerator": str(self.accelerator.currentData() or "auto"),
-            "dubbing.colab.shape": str(self.shape.currentData() or "standard"),
+            "dubbing.colab.shape": self._user_shape,
             "dubbing.colab.instance_count": int(self.instance_count.value()),
             "dubbing.colab.idle_release_minutes": int(self.idle_release_minutes.value()),
             "dubbing.colab.prefer_numeric_remote": self.prefer_numeric_remote.isChecked(),

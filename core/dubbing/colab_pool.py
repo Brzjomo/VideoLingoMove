@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from core.config_utils import load_key_or
 
-from .colab_api import ColabClient, choose_default_accelerator
+from .colab_api import (
+    GPU_CATALOG,
+    ColabAccountInfo,
+    ColabApiError,
+    ColabClient,
+    build_gpu_specs,
+    ordered_accelerators,
+)
 from .colab_auth import ColabAuthManager
 from .colab_worker import ColabWorkerSlot
+
+DEFAULT_ACCOUNT_CACHE_PATH = Path(".state") / "colab_account_cache.json"
 
 
 class ColabRuntimePool:
     """Manage 1..N reusable Colab GPU workers with keep-alive and idle auto-release."""
 
-    def __init__(self):
+    def __init__(self, *, account_cache_path: Optional[Path] = None):
         self._lock = threading.RLock()
         self._auth = ColabAuthManager()
         self._client = ColabClient(self._auth)
@@ -28,6 +40,9 @@ class ColabRuntimePool:
         self._config_signature: Optional[tuple] = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: Optional[threading.Thread] = None
+        self._account_cache_path = Path(account_cache_path or DEFAULT_ACCOUNT_CACHE_PATH)
+        self._cached_account: Optional[ColabAccountInfo] = None
+        self._cached_account_at: float = 0.0
 
     # ------------------------------------------------------------------ auth / client sync
 
@@ -137,15 +152,127 @@ class ColabRuntimePool:
             self._idle_deadline = 0.0
         self.release_all(log=log, reason="空闲超时自动释放")
 
-    def resolve_accelerator(self, configured: str, model_variant: str) -> str:
+    # ------------------------------------------------------------------ account info cache
+
+    @staticmethod
+    def _clone_account_with_variant(info: ColabAccountInfo, model_variant: str) -> ColabAccountInfo:
+        specs = build_gpu_specs(
+            info.eligible_gpus,
+            info.ineligible_gpus,
+            model_variant=model_variant,
+        )
+        return ColabAccountInfo(
+            email=info.email,
+            subscription_tier=info.subscription_tier,
+            current_balance=info.current_balance,
+            consumption_rate_hourly=info.consumption_rate_hourly,
+            active_assignments=info.active_assignments,
+            eligible_gpus=list(info.eligible_gpus),
+            ineligible_gpus=list(info.ineligible_gpus),
+            eligible_tpus=list(info.eligible_tpus),
+            specs=specs,
+            raw=dict(info.raw),
+        )
+
+    def get_cached_account_info(
+        self,
+        *,
+        model_variant: str = "0.5b",
+    ) -> Optional[tuple[ColabAccountInfo, float]]:
+        with self._lock:
+            if self._cached_account is not None:
+                return (
+                    self._clone_account_with_variant(self._cached_account, model_variant),
+                    self._cached_account_at,
+                )
+            path = self._account_cache_path
+            if not path.is_file():
+                return None
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    return None
+                eligible = [str(g) for g in (data.get("eligible_gpus") or [])]
+                ineligible = [str(g) for g in (data.get("ineligible_gpus") or [])]
+                tpus = [str(g) for g in (data.get("eligible_tpus") or [])]
+                bal = data.get("current_balance")
+                info = ColabAccountInfo(
+                    email=str(data.get("email") or ""),
+                    subscription_tier=str(data.get("subscription_tier") or "UNKNOWN"),
+                    current_balance=float(bal) if bal is not None else None,
+                    consumption_rate_hourly=float(data.get("consumption_rate_hourly") or 0.0),
+                    active_assignments=int(data.get("active_assignments") or 0),
+                    eligible_gpus=eligible,
+                    ineligible_gpus=ineligible,
+                    eligible_tpus=tpus,
+                    specs=build_gpu_specs(eligible, ineligible, model_variant=model_variant),
+                )
+                updated_at = float(data.get("updated_at") or 0.0)
+                self._cached_account = info
+                self._cached_account_at = updated_at
+                return self._clone_account_with_variant(info, model_variant), updated_at
+            except (OSError, ValueError, TypeError):
+                return None
+
+    def fetch_account_info(self, *, model_variant: str = "0.5b") -> ColabAccountInfo:
+        info = self.client.get_account_info(model_variant=model_variant)
+        now = time.time()
+        payload = {
+            "email": info.email,
+            "subscription_tier": info.subscription_tier,
+            "current_balance": info.current_balance,
+            "consumption_rate_hourly": info.consumption_rate_hourly,
+            "active_assignments": info.active_assignments,
+            "eligible_gpus": list(info.eligible_gpus),
+            "ineligible_gpus": list(info.ineligible_gpus),
+            "eligible_tpus": list(info.eligible_tpus),
+            "updated_at": now,
+        }
+        with self._lock:
+            self._cached_account = info
+            self._cached_account_at = now
+            path = self._account_cache_path
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                pass
+        return info
+
+    def clear_account_cache(self) -> None:
+        with self._lock:
+            self._cached_account = None
+            self._cached_account_at = 0.0
+            try:
+                if self._account_cache_path.is_file():
+                    self._account_cache_path.unlink()
+            except OSError:
+                pass
+
+    def resolve_accelerator_candidates(self, configured: str, model_variant: str) -> List[str]:
         choice = str(configured or "auto").strip()
         if choice and choice.lower() != "auto":
-            return choice.upper()
+            return [choice.upper()]
+        info: Optional[ColabAccountInfo] = None
         try:
-            info = self.client.get_account_info(model_variant=model_variant)
-            return choose_default_accelerator(info.eligible_gpus, model_variant=model_variant)
+            info = self.fetch_account_info(model_variant=model_variant)
         except Exception:
-            return "L4" if str(model_variant).lower() == "tiny" else "L4"
+            cached = self.get_cached_account_info(model_variant=model_variant)
+            info = cached[0] if cached is not None else None
+        if info is not None and info.eligible_gpus:
+            ordered = ordered_accelerators(info.eligible_gpus, model_variant=model_variant)
+        else:
+            ordered = ["L4", "T4"]
+        if str(model_variant or "0.5b").strip().lower() == "tiny":
+            tiny_ok = [g for g in ordered if bool(GPU_CATALOG.get(g, {}).get("supports_tiny", True))]
+            if tiny_ok:
+                ordered = tiny_ok
+        return ordered
+
+    def resolve_accelerator(self, configured: str, model_variant: str) -> str:
+        return self.resolve_accelerator_candidates(configured, model_variant)[0]
 
     def acquire_workers(
         self,
@@ -164,7 +291,9 @@ class ColabRuntimePool:
     ) -> List[ColabWorkerSlot]:
         """Ensure ``count`` Colab workers are booted concurrently (reusing warm matching slots)."""
         target_count = max(1, min(4, int(count or 1)))
-        resolved_acc = self.resolve_accelerator(accelerator, model_variant)
+        candidates = self.resolve_accelerator_candidates(accelerator, model_variant)
+        resolved_acc = candidates[0]
+        fallback_accs = candidates[1:] if str(accelerator or "auto").strip().lower() == "auto" else []
         sig = (model_variant, resolved_acc, str(shape or "standard").lower(), git_url)
 
         _, client = self.refresh_client_config()
@@ -209,6 +338,7 @@ class ColabRuntimePool:
                     client,
                     model_variant=model_variant,
                     accelerator=resolved_acc,
+                    fallback_accelerators=fallback_accs,
                     shape=shape,
                     git_url=git_url,
                     startup_timeout=startup_timeout,

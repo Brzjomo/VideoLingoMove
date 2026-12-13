@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .colab_api import ColabApiError, ColabClient, ColabRuntime, ColabSessionLostError
 from .ming import TTSError
@@ -21,6 +22,9 @@ MARKER_PREFIX = "__MING_COLAB_JSON__:"
 #: Uploaded & executed inside Colab Jupyter kernel. Kept self-contained so no
 #: external files or Windows dependencies are needed on the Linux VM.
 COLAB_MING_RUNTIME_PY = r'''
+import contextlib
+import importlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -78,20 +82,152 @@ def _run(cmd, cwd=None, check=True):
 def _ensure_pynini() -> bool:
     if importlib.util.find_spec("pynini") is not None:
         return True
-    # Try pip first (many Linux Python 3.10/3.11/3.12 environments have pynini wheels or conda-forge).
-    res = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "pynini==2.1.6"],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
-    if res.returncode == 0 and importlib.util.find_spec("pynini") is not None:
-        return True
-    # Fallback: try wetext / WeTextProcessing or conda if available
+    # Try pip first (many Linux Python 3.10/3.11/3.12 environments have pynini wheels;
+    # on Python 3.13 fall back to unpinned pynini or conda if 2.1.6 wheel is absent).
+    for pkg in ("pynini==2.1.6", "pynini"):
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", pkg],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        importlib.invalidate_caches()
+        if res.returncode == 0 and importlib.util.find_spec("pynini") is not None:
+            return True
     if shutil.which("conda"):
         subprocess.run(
             ["conda", "install", "-y", "-c", "conda-forge", "pynini==2.1.6"],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
+        importlib.invalidate_caches()
     return importlib.util.find_spec("pynini") is not None
+
+def _pkg_version(dist_name: str) -> str:
+    try:
+        return str(importlib.metadata.version(dist_name) or "")
+    except Exception:
+        return ""
+
+def _purge_modules(prefixes: tuple) -> None:
+    for mod_name in list(sys.modules):
+        if any(mod_name == p or mod_name.startswith(p + ".") for p in prefixes):
+            sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+
+def _no_bcomplex32(force: bool = False):
+    """Avoid PyTorch 2.10+ experimental bcomplex32 (missing CUDA mul_cuda kernel)."""
+    import torch
+
+    bcomplex32_dtype = getattr(torch, "bcomplex32", None)
+    if bcomplex32_dtype is None and not force:
+        return contextlib.nullcontext()
+
+    from torch.overrides import TorchFunctionMode
+
+    _COMPLEX_BINOPS = {
+        torch.Tensor.__mul__,
+        torch.Tensor.__rmul__,
+        torch.Tensor.mul,
+        torch.Tensor.mul_,
+        torch.mul,
+        torch.Tensor.__add__,
+        torch.Tensor.__radd__,
+        torch.Tensor.add,
+        torch.Tensor.add_,
+        torch.add,
+        torch.Tensor.__sub__,
+        torch.Tensor.__rsub__,
+        torch.Tensor.sub,
+        torch.Tensor.sub_,
+        torch.sub,
+        torch.Tensor.__truediv__,
+        torch.Tensor.__rtruediv__,
+        torch.Tensor.div,
+        torch.Tensor.div_,
+        torch.div,
+        torch.true_divide,
+    }
+    _COMPLEX_FUNCS = {
+        torch.polar,
+        torch.complex,
+        torch.view_as_complex,
+        torch.stft,
+        torch.istft,
+        torch.fft.rfft,
+        torch.fft.fft,
+        torch.fft.irfft,
+        torch.fft.ifft,
+    }
+    _CAST_FUNCS = {
+        torch.Tensor.to,
+        torch.Tensor.float,
+        torch.Tensor.type,
+    }
+
+    def _has_complex(obj) -> bool:
+        if isinstance(obj, complex):
+            return True
+        if isinstance(obj, torch.Tensor):
+            return obj.is_complex()
+        if isinstance(obj, (list, tuple)):
+            return any(_has_complex(x) for x in obj)
+        if isinstance(obj, dict):
+            return any(_has_complex(v) for v in obj.values())
+        return False
+
+    def _has_bcomplex32(obj) -> bool:
+        if bcomplex32_dtype is None:
+            return False
+        if isinstance(obj, torch.Tensor):
+            return obj.dtype == bcomplex32_dtype
+        if isinstance(obj, (list, tuple)):
+            return any(_has_bcomplex32(x) for x in obj)
+        if isinstance(obj, dict):
+            return any(_has_bcomplex32(v) for v in obj.values())
+        return False
+
+    def _promote_bf16_and_bc32(obj):
+        if isinstance(obj, torch.Tensor):
+            if bcomplex32_dtype is not None and obj.dtype == bcomplex32_dtype:
+                return obj.to(torch.complex64)
+            if obj.dtype == torch.bfloat16:
+                return obj.float()
+            return obj
+        if isinstance(obj, list):
+            return [_promote_bf16_and_bc32(x) for x in obj]
+        if isinstance(obj, tuple):
+            return tuple(_promote_bf16_and_bc32(x) for x in obj)
+        if isinstance(obj, dict):
+            return {k: _promote_bf16_and_bc32(v) for k, v in obj.items()}
+        return obj
+
+    def _promote_bc32_only(obj):
+        if bcomplex32_dtype is None:
+            return obj
+        if isinstance(obj, torch.Tensor):
+            if obj.dtype == bcomplex32_dtype:
+                return obj.to(torch.complex64)
+            return obj
+        if isinstance(obj, list):
+            return [_promote_bc32_only(x) for x in obj]
+        if isinstance(obj, tuple):
+            return tuple(_promote_bc32_only(x) for x in obj)
+        if isinstance(obj, dict):
+            return {k: _promote_bc32_only(v) for k, v in obj.items()}
+        return obj
+
+    class _NoBComplex32Mode(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if func in _COMPLEX_FUNCS or (
+                func in _COMPLEX_BINOPS and (_has_complex(args) or _has_complex(kwargs))
+            ):
+                args = _promote_bf16_and_bc32(args)
+                kwargs = _promote_bf16_and_bc32(kwargs)
+            elif func not in _CAST_FUNCS and (_has_bcomplex32(args) or _has_bcomplex32(kwargs)):
+                args = _promote_bc32_only(args)
+                kwargs = _promote_bc32_only(kwargs)
+            return func(*args, **kwargs)
+
+    return _NoBComplex32Mode()
 
 def _install_packages(variant: str) -> None:
     reqs = _REPO_DIR / ("requirements-tiny.txt" if variant == "tiny" else "requirements.txt")
@@ -128,16 +264,25 @@ def _install_packages(variant: str) -> None:
     for mod, pkg in packages:
         if importlib.util.find_spec(mod) is None:
             needed.append(pkg)
-    # transformers version pinned to 4.46.3 for Ming compatibility
-    try:
-        import transformers
-        if not str(getattr(transformers, "__version__", "")).startswith("4.46"):
-            if "transformers==4.46.3" not in needed:
-                needed.append("transformers==4.46.3")
-    except Exception:
-        pass
+    # Check version via importlib.metadata WITHOUT importing transformers into sys.modules,
+    # otherwise pip downgrading transformers leaves stale submodules cached in-process.
+    if not _pkg_version("transformers").startswith("4.46."):
+        if "transformers==4.46.3" not in needed:
+            needed.append("transformers==4.46.3")
+    if variant != "tiny" and not _pkg_version("diffusers").startswith("0.33."):
+        if "diffusers==0.33.0" not in needed:
+            needed.append("diffusers==0.33.0")
     if needed:
         _run([sys.executable, "-m", "pip", "install", "-q", *needed])
+        _purge_modules((
+            "transformers",
+            "tokenizers",
+            "huggingface_hub",
+            "accelerate",
+            "diffusers",
+            "x_transformers",
+            "onnxruntime",
+        ))
     elif reqs.is_file():
         print("[colab-ming] Core packages already present", flush=True)
 
@@ -176,12 +321,13 @@ def bootstrap_and_load(model_variant: str = "0.5b", git_url: str = "https://gith
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        if variant == "tiny":
-            from ming_tiny import MingTinyTTS
-            _STATE["model"] = MingTinyTTS.from_pretrained(str(model_dir), device=device)
-        else:
-            from ming_tts import MingTTS
-            _STATE["model"] = MingTTS(str(model_dir), device=device, text_normalization=True)
+        with _no_bcomplex32():
+            if variant == "tiny":
+                from ming_tiny import MingTinyTTS
+                _STATE["model"] = MingTinyTTS.from_pretrained(str(model_dir), device=device)
+            else:
+                from ming_tts import MingTTS
+                _STATE["model"] = MingTTS(str(model_dir), device=device, text_normalization=True)
         _STATE["sample_rate"] = int(getattr(_STATE["model"], "sample_rate", 44100))
         _STATE["loaded_variant"] = variant
 
@@ -252,46 +398,47 @@ def synthesize_job(job: dict) -> None:
 
     out_name = f"{job_id}.wav"
     out_path = _OUT_DIR / out_name
-    if variant == "tiny":
-        if task == "IP":
-            if not ip:
-                raise ValueError("IP task requires ip")
-            res = model.generate(task="ip", text=text, ip=ip, output_path=str(out_path), seed=1895)
+    with _no_bcomplex32():
+        if variant == "tiny":
+            if task == "IP":
+                if not ip:
+                    raise ValueError("IP task requires ip")
+                res = model.generate(task="ip", text=text, ip=ip, output_path=str(out_path), seed=1895)
+            else:
+                if not ref_wav or not os.path.isfile(ref_wav):
+                    raise FileNotFoundError(f"Reference voice missing on Colab: {ref_wav}")
+                res = model.generate(
+                    task="seed",
+                    text=text,
+                    target_language=language,
+                    prompt_wav=ref_wav,
+                    prompt_text=ref_text,
+                    output_path=str(out_path),
+                    seed=1895,
+                )
+            duration = float(res.waveform.shape[-1]) / float(_STATE["sample_rate"])
         else:
-            if not ref_wav or not os.path.isfile(ref_wav):
-                raise FileNotFoundError(f"Reference voice missing on Colab: {ref_wav}")
-            res = model.generate(
-                task="seed",
-                text=text,
-                target_language=language,
-                prompt_wav=ref_wav,
-                prompt_text=ref_text,
-                output_path=str(out_path),
-                seed=1895,
-            )
-        duration = float(res.waveform.shape[-1]) / float(_STATE["sample_rate"])
-    else:
-        if task == "IP":
-            if not ip:
-                raise ValueError("IP task requires ip")
-            wav = model.synthesize(
-                task="IP", text=text, controls={"ip": ip},
-                use_zero_spk_emb=True, max_length=24,
-            )
-        else:
-            if not ref_wav or not os.path.isfile(ref_wav):
-                raise FileNotFoundError(f"Reference voice missing on Colab: {ref_wav}")
-            wav = model.synthesize(
-                task="TTS",
-                text=text,
-                language_id=language,
-                prompt_wav_path=ref_wav,
-                prompt_text=ref_text,
-                use_spk_emb=True, max_length=24,
-            )
-        array = wav.squeeze(0).cpu().numpy().astype(np.float32)
-        sf.write(str(out_path), array, _STATE["sample_rate"])
-        duration = float(array.shape[-1]) / float(_STATE["sample_rate"])
+            if task == "IP":
+                if not ip:
+                    raise ValueError("IP task requires ip")
+                wav = model.synthesize(
+                    task="IP", text=text, controls={"ip": ip},
+                    use_zero_spk_emb=True, max_length=24,
+                )
+            else:
+                if not ref_wav or not os.path.isfile(ref_wav):
+                    raise FileNotFoundError(f"Reference voice missing on Colab: {ref_wav}")
+                wav = model.synthesize(
+                    task="TTS",
+                    text=text,
+                    language_id=language,
+                    prompt_wav_path=ref_wav,
+                    prompt_text=ref_text,
+                    use_spk_emb=True, max_length=24,
+                )
+            array = wav.squeeze(0).cpu().numpy().astype(np.float32)
+            sf.write(str(out_path), array, _STATE["sample_rate"])
+            duration = float(array.shape[-1]) / float(_STATE["sample_rate"])
 
     try:
         rel_wav = out_path.relative_to(_WORK_BASE.parent).as_posix()
@@ -316,6 +463,10 @@ def cleanup_job_wav(rel_wav: str) -> None:
 '''
 
 
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text or ""))
+
+
 def _parse_marker_json(stdout: str) -> Dict[str, Any]:
     for line in reversed((stdout or "").splitlines()):
         line = line.strip()
@@ -335,6 +486,7 @@ class ColabWorkerSlot:
         *,
         model_variant: str = "0.5b",
         accelerator: str = "L4",
+        fallback_accelerators: Optional[List[str]] = None,
         shape: str = "standard",
         git_url: str = "https://github.com/inclusionAI/Ming-3.0-tts.git",
         startup_timeout: float = 900.0,
@@ -345,6 +497,9 @@ class ColabWorkerSlot:
         self.client = client
         self.model_variant = "tiny" if str(model_variant).strip().lower() == "tiny" else "0.5b"
         self.accelerator = str(accelerator or "L4").strip().upper()
+        self.fallback_accelerators: List[str] = [
+            str(a).strip().upper() for a in (fallback_accelerators or []) if str(a).strip()
+        ]
         self.shape = str(shape or "standard").strip().lower()
         self.git_url = str(git_url or "https://github.com/inclusionAI/Ming-3.0-tts.git").strip()
         self.startup_timeout = float(startup_timeout or 900.0)
@@ -379,13 +534,33 @@ class ColabWorkerSlot:
                 if cancel_check:
                     cancel_check()
                 if self.runtime is None:
-                    self.log(
-                        f"[{self.slot_id}] 正在申请 Colab 实例（{self.accelerator} / {self.model_variant}）…"
-                    )
-                    self.runtime = self.client.assign_runtime(
-                        accelerator=self.accelerator,
-                        shape=self.shape,
-                    )
+                    candidates = [
+                        self.accelerator,
+                        *[a for a in self.fallback_accelerators if a != self.accelerator],
+                    ]
+                    for idx, acc in enumerate(candidates):
+                        if cancel_check:
+                            cancel_check()
+                        self.log(
+                            f"[{self.slot_id}] 正在申请 Colab 实例（{acc} / {self.model_variant}）…"
+                        )
+                        try:
+                            self.runtime = self.client.assign_runtime(
+                                accelerator=acc,
+                                shape=self.shape,
+                            )
+                            self.accelerator = acc
+                            break
+                        except ColabApiError as exc:
+                            if exc.status_code in (502, 503, 504) and idx + 1 < len(candidates):
+                                next_acc = candidates[idx + 1]
+                                self.log(
+                                    f"[{self.slot_id}] {acc} 暂不可用（HTTP {exc.status_code}），"
+                                    f"自动尝试下一档可用 GPU：{next_acc}…"
+                                )
+                                continue
+                            raise
+                    assert self.runtime is not None
                     self.gpu_name = self.runtime.accelerator or self.accelerator
                     self.log(
                         f"[{self.slot_id}] 实例已分配（{self.runtime.endpoint[:10]} / {self.gpu_name}），"
@@ -394,7 +569,7 @@ class ColabWorkerSlot:
                 if cancel_check:
                     cancel_check()
                 if not self.runtime.kernel_id:
-                    self.client.create_kernel(self.runtime)
+                    self.client.create_kernel(self.runtime, cancel_check=cancel_check)
                 if not self._script_loaded:
                     self.client.upload_bytes(
                         self.runtime,
@@ -433,9 +608,10 @@ class ColabWorkerSlot:
                     cancel_check=cancel_check,
                 )
                 if not res.ok:
+                    clean_tb = "\n".join(_strip_ansi(line) for line in res.traceback[-4:])
                     raise TTSError(
-                        f"Colab 部署/加载 Ming 失败：{res.error_name}: {res.error_value}\n"
-                        + "\n".join(res.traceback[-4:])
+                        f"Colab 部署/加载 Ming 失败：{res.error_name}: {_strip_ansi(res.error_value)}\n"
+                        + clean_tb
                     )
                 payload = _parse_marker_json(res.stdout)
                 self.sample_rate = int(payload.get("sample_rate") or 44100)
@@ -540,7 +716,15 @@ class ColabWorkerSlot:
                     cancel_check=cancel_check,
                 )
                 if not res.ok:
-                    raise TTSError(f"Colab 合成失败：{res.error_name}: {res.error_value}")
+                    tail_tb = " | ".join(
+                        _strip_ansi(line).strip()
+                        for line in res.traceback[-2:]
+                        if _strip_ansi(line).strip()
+                    )
+                    tb_suffix = f"（{tail_tb}）" if tail_tb else ""
+                    raise TTSError(
+                        f"Colab 合成失败：{res.error_name}: {_strip_ansi(res.error_value)}{tb_suffix}"
+                    )
                 payload = _parse_marker_json(res.stdout)
                 rel_wav = str(payload.get("rel_wav") or "")
                 if not rel_wav:

@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.dubbing import colab_api, colab_auth, colab_pool, colab_worker, reference, scheduler  # noqa: E402
+from core.dubbing import colab_api, colab_auth, colab_pool, colab_worker, reference, scheduler, timeline  # noqa: E402
 from core.task_runner import StopTask  # noqa: E402
 
 
@@ -43,6 +43,33 @@ class TestColabAuth(unittest.TestCase):
 
         ws_socks = colab_auth.parse_websocket_proxy("socks5://127.0.0.1:1080")
         self.assertEqual(ws_socks["proxy_type"], "socks5")
+
+    def test_ssl_context_and_requests_session_adapter(self):
+        import ssl
+
+        ctx = colab_auth.build_colab_ssl_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            self.assertTrue(ctx.options & ssl.OP_IGNORE_UNEXPECTED_EOF)
+        sess = colab_auth.build_requests_session("")
+        adapter = sess.get_adapter("https://8080-test.prod.r.colab.dev")
+        self.assertIsInstance(adapter, colab_auth._ColabHTTPAdapter)  # noqa: SLF001
+        sess.close()
+
+    def test_parse_websocket_proxy_falls_back_to_system_proxies(self):
+        import urllib.request
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                urllib.request,
+                "getproxies",
+                return_value={"https": "http://127.0.0.1:7892"},
+            ),
+        ):
+            ws_sys = colab_auth.parse_websocket_proxy("")
+        self.assertEqual(ws_sys["http_proxy_host"], "127.0.0.1")
+        self.assertEqual(ws_sys["http_proxy_port"], 7892)
+        self.assertEqual(ws_sys["proxy_type"], "http")
 
     def test_begin_oauth_and_file_token_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,6 +116,16 @@ class TestColabApi(unittest.TestCase):
             colab_api.choose_default_accelerator(["T4"], model_variant="0.5b"),
             "T4",
         )
+        self.assertEqual(
+            colab_api.ordered_accelerators(["T4", "L4", "A100"], model_variant="0.5b"),
+            ["L4", "T4", "A100"],
+        )
+        self.assertEqual(
+            colab_api.ordered_accelerators(["T4", "L4", "A100"], model_variant="tiny"),
+            ["L4", "A100", "T4"],
+        )
+        self.assertIn("G4", colab_api.HIGH_MEM_ONLY_ACCELERATORS)
+        self.assertIn("L4", colab_api.HIGH_MEM_ONLY_ACCELERATORS)
 
     def test_account_info_and_runtime_assign_unassign_handshake(self):
         fake_auth = mock.MagicMock()
@@ -178,6 +215,255 @@ class TestColabApi(unittest.TestCase):
             unassign_posts = [c for c in calls if c[0] == "POST" and "unassign" in c[1]]
             self.assertEqual(len(unassign_posts), 1)
 
+    def test_create_kernel_retries_on_transient_ssl_eof(self):
+        import requests
+
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="secret-jwt",
+            token_expires_at=time.time() + 3600,
+        )
+
+        attempts = {"n": 0}
+
+        def fake_request(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise requests.exceptions.SSLError(
+                    "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol"
+                )
+            resp = mock.MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = {"id": "k-123"}
+            return resp
+
+        fake_session = mock.MagicMock()
+        fake_session.request.side_effect = fake_request
+        with (
+            mock.patch.object(client, "_session", return_value=fake_session),
+            mock.patch.object(colab_api.time, "sleep") as sleep_mock,
+        ):
+            kid = client.create_kernel(rt)
+
+        self.assertEqual(kid, "k-123")
+        self.assertEqual(rt.kernel_id, "k-123")
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_proxy_request_redacts_token_and_adds_colab_dev_hint(self):
+        import requests
+
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="secret-jwt",
+            token_expires_at=time.time() + 3600,
+        )
+
+        fake_session = mock.MagicMock()
+        fake_session.request.side_effect = requests.exceptions.SSLError(
+            "Max retries exceeded with url: /api/kernels?authuser=0&colab-runtime-proxy-token=secret-jwt "
+            "(Caused by SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]')))"
+        )
+        with (
+            mock.patch.object(client, "_session", return_value=fake_session),
+            mock.patch.object(colab_api.time, "sleep"),
+        ):
+            with self.assertRaises(colab_api.ColabApiError) as ctx:
+                client._proxy_request(rt, "POST", "/api/kernels", retries=1)  # noqa: SLF001
+
+        msg = str(ctx.exception)
+        self.assertNotIn("secret-jwt", msg)
+        self.assertIn("colab-runtime-proxy-token=***", msg)
+        self.assertIn("DOMAIN-SUFFIX,colab.dev", msg)
+
+    def test_create_kernel_waits_for_starting_kernel_to_become_idle(self):
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+        )
+
+        responses = [
+            {"id": "k-1", "execution_state": "starting"},
+            {"id": "k-1", "execution_state": "starting"},
+            {"id": "k-1", "execution_state": "idle"},
+        ]
+        calls = []
+
+        def fake_request(method, url, **kwargs):
+            calls.append((method, url))
+            resp = mock.MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            resp.json.return_value = responses[len(calls) - 1]
+            return resp
+
+        fake_session = mock.MagicMock()
+        fake_session.request.side_effect = fake_request
+        with (
+            mock.patch.object(client, "_session", return_value=fake_session),
+            mock.patch.object(colab_api.time, "sleep") as sleep_mock,
+        ):
+            kid = client.create_kernel(rt)
+
+        self.assertEqual(kid, "k-1")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][0], "POST")
+        self.assertEqual(calls[1][0], "GET")
+        self.assertEqual(calls[2][0], "GET")
+        self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_execute_code_sends_matching_session_id_and_handles_binary_and_grace(self):
+        import struct
+        import websocket
+
+        # 1) Binary frame decoding
+        parts = [
+            json.dumps({"msg_type": "stream"}).encode("utf-8"),
+            json.dumps({"msg_id": "m1"}).encode("utf-8"),
+            json.dumps({}).encode("utf-8"),
+            json.dumps({"name": "stdout", "text": "bin\n"}).encode("utf-8"),
+        ]
+        offset = 4 + 4 * len(parts)
+        offsets = []
+        for p in parts:
+            offsets.append(offset)
+            offset += len(p)
+        binary_frame = struct.pack(f"!I{len(parts)}I", len(parts), *offsets) + b"".join(parts)
+        decoded = colab_api._decode_jupyter_ws_message(binary_frame)  # noqa: SLF001
+        self.assertIsNotNone(decoded)
+        self.assertEqual(decoded["content"]["text"], "bin\n")
+
+        # 2) Matching session_id + date header + normal completion
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k-1",
+        )
+
+        captured = {}
+
+        class FakeWS:
+            def __init__(self, mode="normal"):
+                self.mode = mode
+                self.sent = []
+                self.recv_idx = 0
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, payload):
+                self.sent.append(json.loads(payload))
+
+            def recv(self):
+                msg_id = self.sent[0]["header"]["msg_id"]
+                if self.mode == "normal":
+                    frames = [
+                        json.dumps({
+                            "header": {"msg_type": "stream"},
+                            "parent_header": {"msg_id": msg_id},
+                            "content": {"name": "stdout", "text": "hello\n"},
+                        }),
+                        json.dumps({
+                            "header": {"msg_type": "execute_reply"},
+                            "parent_header": {"msg_id": msg_id},
+                            "content": {"status": "ok"},
+                        }),
+                        json.dumps({
+                            "header": {"msg_type": "status"},
+                            "parent_header": {"msg_id": msg_id},
+                            "content": {"execution_state": "idle"},
+                        }),
+                    ]
+                else:
+                    frames = [
+                        json.dumps({
+                            "header": {"msg_type": "execute_reply"},
+                            "parent_header": {"msg_id": msg_id},
+                            "content": {"status": "ok"},
+                        }),
+                    ]
+                if self.recv_idx < len(frames):
+                    frame = frames[self.recv_idx]
+                    self.recv_idx += 1
+                    return frame
+                raise websocket.WebSocketTimeoutException("timeout")
+
+            def close(self):
+                pass
+
+        def fake_create_conn(url, **kwargs):
+            captured["url"] = url
+            ws = FakeWS("normal")
+            captured["ws"] = ws
+            return ws
+
+        with mock.patch("websocket.create_connection", side_effect=fake_create_conn):
+            res = client.execute_code(rt, "print('hello')", timeout=60.0)
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.stdout, "hello\n")
+        sent_header = captured["ws"].sent[0]["header"]
+        self.assertIn("date", sent_header)
+        self.assertIn(f"session_id={sent_header['session']}", captured["url"])
+
+        # 3) Grace period exit when execute_reply arrives without status: idle
+        clock = {"t": 100.0}
+
+        def fake_monotonic():
+            clock["t"] += 0.6
+            return clock["t"]
+
+        with (
+            mock.patch("websocket.create_connection", return_value=FakeWS("no_idle")),
+            mock.patch.object(colab_api.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            res2 = client.execute_code(rt, "x = 1", timeout=60.0)
+        self.assertTrue(res2.ok)
+        self.assertLess(clock["t"], 110.0)
+
 
 class TestColabWorkerAndPool(unittest.TestCase):
     def test_model_variant_inference(self):
@@ -185,6 +471,42 @@ class TestColabWorkerAndPool(unittest.TestCase):
         self.assertEqual(reference.infer_local_model_variant(r"M:\Ming-3.0-tts\Ming-3.0-tts-tiny"), "tiny")
         self.assertEqual(reference.resolve_colab_model_variant(r"M:\Ming-3.0-tts\Ming-3.0-tts-tiny", "follow_local"), "tiny")
         self.assertEqual(reference.resolve_colab_model_variant(r"M:\Ming-3.0-tts\Ming-3.0-tts-0.5b", "tiny"), "tiny")
+
+    def test_runtime_script_avoids_preimport_and_tracks_l4_rate_and_ansi_strip(self):
+        import ast
+
+        ast.parse(colab_worker.COLAB_MING_RUNTIME_PY)
+        self.assertNotIn("import transformers", colab_worker.COLAB_MING_RUNTIME_PY)
+        self.assertIn("importlib.metadata", colab_worker.COLAB_MING_RUNTIME_PY)
+        self.assertIn("_purge_modules", colab_worker.COLAB_MING_RUNTIME_PY)
+        self.assertEqual(colab_api.GPU_CATALOG["L4"]["approx_cu_rate"], 2.73)
+        self.assertEqual(
+            colab_worker._strip_ansi("\x1b[0;31mImportError\x1b[0m: boom"),  # noqa: SLF001
+            "ImportError: boom",
+        )
+
+    def test_no_bcomplex32_promotes_complex_bf16_without_touching_plain_bf16(self):
+        import ast
+        import contextlib
+        import torch
+
+        tree = ast.parse(colab_worker.COLAB_MING_RUNTIME_PY)
+        fn_node = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_no_bcomplex32"
+        )
+        mod_ast = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod_ast)
+        ns = {"contextlib": contextlib}
+        exec(compile(mod_ast, "<colab_runtime>", "exec"), ns)
+
+        bf16 = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+        with ns["_no_bcomplex32"](force=True):
+            self.assertEqual((1j * bf16).dtype, torch.complex64)
+            self.assertEqual((bf16 * 1j).dtype, torch.complex64)
+            self.assertEqual(torch.polar(bf16, bf16).dtype, torch.complex64)
+            self.assertEqual(torch.complex(bf16, bf16).dtype, torch.complex64)
+            self.assertEqual((bf16 * bf16).dtype, torch.bfloat16)
 
     def test_voice_sync_deduplicates_by_sha256(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,49 +537,125 @@ class TestColabWorkerAndPool(unittest.TestCase):
             self.assertEqual(fake_client.upload_bytes.call_count, 1)
 
     def test_pool_multi_instance_reuse_and_idle_release(self):
-        pool = colab_pool.ColabRuntimePool()
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = colab_pool.ColabRuntimePool(account_cache_path=Path(tmp) / "cache.json")
 
-        def fake_start(self_slot, cancel_check=None):
-            self_slot.runtime = colab_api.ColabRuntime(
-                runtime_id=self_slot.slot_id,
-                endpoint=f"ep-{self_slot.slot_id}",
-                nbh=self_slot.slot_id,
-                accelerator=self_slot.accelerator,
-                shape=self_slot.shape,
+            def fake_start(self_slot, cancel_check=None):
+                self_slot.runtime = colab_api.ColabRuntime(
+                    runtime_id=self_slot.slot_id,
+                    endpoint=f"ep-{self_slot.slot_id}",
+                    nbh=self_slot.slot_id,
+                    accelerator=self_slot.accelerator,
+                    shape=self_slot.shape,
+                    variant="GPU",
+                    proxy_url="https://example",
+                    proxy_token="tok",
+                    token_expires_at=time.time() + 3600,
+                    kernel_id="k1",
+                )
+                self_slot.status = "ready"
+                self_slot._script_loaded = True  # noqa: SLF001
+
+            released_ids = []
+
+            def fake_release(self_slot):
+                if self_slot.runtime is not None:
+                    released_ids.append(self_slot.slot_id)
+                self_slot.runtime = None
+                self_slot.status = "released"
+
+            with (
+                mock.patch.object(colab_pool, "load_key_or", return_value=""),
+                mock.patch.object(colab_worker.ColabWorkerSlot, "start", fake_start),
+                mock.patch.object(colab_worker.ColabWorkerSlot, "release", fake_release),
+            ):
+                pool.mark_busy()
+                slots = pool.acquire_workers(count=2, model_variant="0.5b", accelerator="L4")
+                self.assertEqual(len(slots), 2)
+                # Re-acquiring with same config reuses warm instances
+                slots2 = pool.acquire_workers(count=2, model_variant="0.5b", accelerator="L4")
+                self.assertEqual([s.slot_id for s in slots2], [s.slot_id for s in slots])
+                self.assertEqual(released_ids, [])
+
+                # Idle 0 minutes releases immediately after mark_idle
+                pool.mark_idle(idle_minutes=0.0)
+                self.assertEqual(len(released_ids), 2)
+                self.assertEqual(pool.snapshot(), [])
+
+    def test_pool_account_cache_persistence_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "colab_account_cache.json"
+            pool1 = colab_pool.ColabRuntimePool(account_cache_path=cache_path)
+            fake_info = colab_api.ColabAccountInfo(
+                email="user@example.com",
+                subscription_tier="Colab Pro",
+                current_balance=98.5,
+                consumption_rate_hourly=1.9,
+                active_assignments=0,
+                eligible_gpus=["T4", "L4", "A100"],
+                ineligible_gpus=["H100"],
+                eligible_tpus=[],
+                specs=colab_api.build_gpu_specs(["T4", "L4", "A100"], ["H100"], model_variant="0.5b"),
+            )
+            with mock.patch.object(pool1.client, "get_account_info", return_value=fake_info):
+                fetched = pool1.fetch_account_info(model_variant="0.5b")
+            self.assertEqual(fetched.eligible_gpus, ["T4", "L4", "A100"])
+            self.assertTrue(cache_path.is_file())
+
+            pool2 = colab_pool.ColabRuntimePool(account_cache_path=cache_path)
+            cached = pool2.get_cached_account_info(model_variant="tiny")
+            self.assertIsNotNone(cached)
+            cached_info, updated_at = cached
+            self.assertGreater(updated_at, 0.0)
+            self.assertEqual(cached_info.email, "user@example.com")
+            self.assertEqual(cached_info.eligible_gpus, ["T4", "L4", "A100"])
+            self.assertIn("tiny", next(s.note for s in cached_info.specs if s.name == "T4"))
+
+            pool2.clear_account_cache()
+            self.assertFalse(cache_path.is_file())
+            self.assertIsNone(pool2.get_cached_account_info(model_variant="0.5b"))
+
+    def test_worker_slot_falls_back_on_503_in_auto_mode(self):
+        assigned = []
+
+        def fake_assign_runtime(accelerator="L4", shape="standard"):
+            assigned.append(accelerator)
+            if accelerator == "L4":
+                raise colab_api.ColabApiError("503 unavailable", status_code=503, body="busy")
+            return colab_api.ColabRuntime(
+                runtime_id="ep-t4",
+                endpoint="ep-t4",
+                nbh="n1",
+                accelerator=accelerator,
+                shape=shape,
                 variant="GPU",
                 proxy_url="https://example",
                 proxy_token="tok",
                 token_expires_at=time.time() + 3600,
-                kernel_id="k1",
             )
-            self_slot.status = "ready"
-            self_slot._script_loaded = True  # noqa: SLF001
 
-        released_ids = []
-
-        def fake_release(self_slot):
-            if self_slot.runtime is not None:
-                released_ids.append(self_slot.slot_id)
-            self_slot.runtime = None
-            self_slot.status = "released"
-
-        with (
-            mock.patch.object(colab_pool, "load_key_or", return_value=""),
-            mock.patch.object(colab_worker.ColabWorkerSlot, "start", fake_start),
-            mock.patch.object(colab_worker.ColabWorkerSlot, "release", fake_release),
-        ):
-            pool.mark_busy()
-            slots = pool.acquire_workers(count=2, model_variant="0.5b", accelerator="L4")
-            self.assertEqual(len(slots), 2)
-            # Re-acquiring with same config reuses warm instances
-            slots2 = pool.acquire_workers(count=2, model_variant="0.5b", accelerator="L4")
-            self.assertEqual([s.slot_id for s in slots2], [s.slot_id for s in slots])
-            self.assertEqual(released_ids, [])
-
-            # Idle 0 minutes releases immediately after mark_idle
-            pool.mark_idle(idle_minutes=0.0)
-            self.assertEqual(len(released_ids), 2)
-            self.assertEqual(pool.snapshot(), [])
+        fake_client = mock.MagicMock()
+        fake_client.assign_runtime.side_effect = fake_assign_runtime
+        fake_client.execute_code.side_effect = [
+            colab_api.ExecResult(ok=True),
+            colab_api.ExecResult(
+                ok=True,
+                stdout='__MING_COLAB_JSON__: {"ok": true, "sample_rate": 44100, "fst_normalization": true, "gpu": "Tesla T4"}\n',
+            ),
+        ]
+        logs = []
+        slot = colab_worker.ColabWorkerSlot(
+            "colab-1",
+            fake_client,
+            accelerator="L4",
+            fallback_accelerators=["T4"],
+            log=logs.append,
+        )
+        slot.start()
+        self.assertEqual(assigned, ["L4", "T4"])
+        self.assertEqual(slot.accelerator, "T4")
+        self.assertEqual(slot.status, "ready")
+        self.assertTrue(any("自动尝试下一档可用 GPU：T4" in msg for msg in logs))
 
 
 class TestTTSScheduler(unittest.TestCase):
@@ -375,6 +773,377 @@ class TestTTSScheduler(unittest.TestCase):
 
         with self.assertRaises(StopTask):
             sched.claim_next("local", "local", cancel_check=stop_now)
+
+
+class TestHybridDubbingIntegration(unittest.TestCase):
+    def test_run_dubbing_hybrid_local_and_colab_parallel(self):
+        import numpy as np
+        import soundfile as sf
+
+        def write_wav(path: Path, seconds: float = 0.8, sr: int = 24000) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            samples = np.zeros(int(sr * seconds), dtype=np.float32)
+            sf.write(str(path), samples, sr)
+
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / "1.Overview.mp4"
+            media.write_bytes(b"mp4")
+            table = root / "output" / "log" / "translation_results_for_subtitles.xlsx"
+            table.parent.mkdir(parents=True, exist_ok=True)
+            table.write_bytes(b"xlsx")
+            dub_dir = root / "output" / "dubbing"
+            cache_root = root / ".cache" / "tts"
+
+            cfg = {
+                "dubbing.enabled": True,
+                "dubbing.execution_mode": "hybrid",
+                "dubbing.colab.instance_count": 1,
+                "dubbing.colab.prefer_numeric_remote": True,
+                "dubbing.loudness_mode": "off",
+                "dubbing.overwrite_source": False,
+                "dubbing.model": r"M:\Ming-3.0-tts\Ming-3.0-tts-0.5b",
+                "dubbing.colab.model_variant": "follow_local",
+                "dubbing.colab.accelerator": "auto",
+                "dubbing.colab.shape": "standard",
+                "dubbing.voice_mode": "preset",
+                "dubbing.voice_preset": "builtin:灵小川",
+                "dubbing.track_mode": "auto",
+                "dubbing.replace_track": 2,
+                "dubbing.merge_max_gap": 0.35,
+                "dubbing.trim_lead": 0.05,
+                "dubbing.trim_trail": 0.08,
+                "dubbing.max_speedup": 1.15,
+                "dubbing.drive_wait_seconds": 0,
+                "dubbing.tts_retry_attempts": 1,
+                "dubbing.start_timeout_seconds": 10,
+                "dubbing.tts_timeout_seconds": 10,
+                "dubbing.colab.startup_timeout_seconds": 10,
+                "dubbing.colab.request_timeout_seconds": 10,
+            }
+
+            rows = [
+                {"Source": "Hello", "Translation": "大家好，欢迎观看。", "start": 0.0, "end": 1.0},
+                {"Source": "Growth", "Translation": "同比增长了 25%。", "start": 2.0, "end": 3.0},
+                {"Source": "Next", "Translation": "接下来看功能介绍。", "start": 4.0, "end": 5.0},
+                {"Source": "Price", "Translation": "价格只需 ￥100 元。", "start": 6.0, "end": 7.0},
+            ]
+
+            class FakeMingProvider:
+                def __init__(self, *args, **kwargs):
+                    self.sample_rate = 24000
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    time.sleep(0.02)
+                    write_wav(Path(output_path), seconds=0.8, sr=24000)
+                    return 0.8
+
+                def close(self):
+                    return None
+
+            class FakeColabSlot:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    time.sleep(0.02)
+                    write_wav(Path(output_path), seconds=0.8, sr=24000)
+                    return 0.8
+
+            class FakePool:
+                def __init__(self):
+                    self.busy_calls = 0
+                    self.idle_calls = 0
+
+                def mark_busy(self):
+                    self.busy_calls += 1
+
+                def mark_idle(self, log=print):
+                    self.idle_calls += 1
+
+                def acquire_workers(self, **kwargs):
+                    on_ready = kwargs.get("on_worker_ready")
+                    slot = FakeColabSlot()
+                    if on_ready is not None:
+                        on_ready(slot)
+                    return [slot]
+
+            fake_pool = FakePool()
+            logs = []
+
+            def fake_trim(raw, trimmed, lead, trail):
+                Path(trimmed).write_bytes(Path(raw).read_bytes())
+                return 0.8
+
+            def fake_fit(trimmed, fitted, ratio, gain):
+                Path(fitted).write_bytes(Path(trimmed).read_bytes())
+
+            def fake_assemble(scheduled, sample_rate, dub_wav):
+                write_wav(Path(dub_wav), seconds=8.0, sr=sample_rate)
+                return 8.0
+
+            def fake_mux(final_video, dub_wav, output, tracks, plan):
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                Path(output).write_bytes(b"muxed-mp4")
+
+            try:
+                os.chdir(root)
+                with (
+                    mock.patch.object(timeline, "TABLE", table),
+                    mock.patch.object(timeline, "DUB_DIR", dub_dir),
+                    mock.patch.object(timeline, "TTS_CACHE_ROOT", cache_root),
+                    mock.patch.object(timeline, "load_key_or", side_effect=lambda k, d=None: cfg.get(k, d)),
+                    mock.patch.object(timeline, "wait_for_ming"),
+                    mock.patch.object(
+                        timeline,
+                        "resolve_voice",
+                        return_value={"task": "IP", "ip": "灵小川", "text": "测试参考"},
+                    ),
+                    mock.patch.object(timeline, "_media_duration", return_value=10.0),
+                    mock.patch.object(
+                        timeline,
+                        "_probe_audio_tracks",
+                        return_value=[timeline.AudioTrack(number=1, codec="aac", default=True)],
+                    ),
+                    mock.patch.object(timeline, "_load_rows", return_value=rows),
+                    mock.patch.object(timeline, "MingProvider", FakeMingProvider),
+                    mock.patch.object(colab_pool, "get_colab_pool", return_value=fake_pool),
+                    mock.patch.object(timeline, "_trim_edges", side_effect=fake_trim),
+                    mock.patch.object(timeline, "_fit_audio", side_effect=fake_fit),
+                    mock.patch.object(timeline, "_assemble", side_effect=fake_assemble),
+                    mock.patch.object(timeline, "_mux", side_effect=fake_mux),
+                ):
+                    result = timeline.run_dubbing(media, log=logs.append)
+                    self.assertIsNotNone(result)
+                    self.assertTrue(result.is_file())
+            finally:
+                os.chdir(orig_cwd)
+
+            self.assertEqual(fake_pool.busy_calls, 1)
+            self.assertEqual(fake_pool.idle_calls, 1)
+
+            meta = json.loads((dub_dir / "dubbing.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["execution_mode"], "hybrid")
+            self.assertEqual(meta["numeric_remote_count"], 2)
+            self.assertEqual(sum(meta["worker_stats"].values()), 4)
+            self.assertGreaterEqual(meta["worker_stats"].get("colab-1", 0), 2)
+            self.assertTrue((dub_dir / "manifest.json").is_file())
+            manifests = list(cache_root.glob("*/manifest.json"))
+            self.assertEqual(len(manifests), 1)
+
+    def test_synthesize_distributed_raises_when_both_local_and_colab_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = [
+                scheduler.TTSJob(0, "普通句子。", 2.0, "k0", Path(tmp) / "0.wav", prefer_remote=False),
+            ]
+
+            class FailingProvider:
+                sample_rate = 24000
+
+                def start(self):
+                    raise RuntimeError("local boom")
+
+                def close(self):
+                    return None
+
+            class FailingPool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    raise RuntimeError("colab boom")
+
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=FailingPool()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    timeline._synthesize_distributed(  # noqa: SLF001
+                        jobs=jobs,
+                        voice={"task": "IP", "ip": "灵小川", "text": ""},
+                        reference_text="",
+                        use_local=True,
+                        local_provider=FailingProvider(),
+                        colab_count=1,
+                        colab_variant="0.5b",
+                        colab_accelerator="auto",
+                        colab_shape="standard",
+                        colab_git_url="https://example.invalid/ming.git",
+                        colab_startup_timeout=10.0,
+                        colab_request_timeout=10.0,
+                        prefer_numeric_remote=True,
+                        total_groups=1,
+                        initial_done=0,
+                        on_job_done=lambda _job: None,
+                        log=lambda _msg: None,
+                    )
+            self.assertIn("失败", str(ctx.exception))
+
+    def test_remote_worker_circuit_breaks_after_three_failures_and_local_finishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = [
+                scheduler.TTSJob(i, f"第{i}句。", 2.0, f"k{i}", root / f"{i}.wav", prefer_remote=(i == 0))
+                for i in range(5)
+            ]
+
+            class LocalOkProvider:
+                sample_rate = 24000
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    time.sleep(0.02)
+                    Path(output_path).write_bytes(b"RIFF-local")
+                    return 1.0
+
+                def close(self):
+                    return None
+
+            colab_calls = {"n": 0}
+
+            class FailingSlot:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    colab_calls["n"] += 1
+                    raise colab_worker.TTSError("NotImplementedError: mul_cuda BComplex32")
+
+            class PoolWithFailingSlot:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    on_ready = kwargs.get("on_worker_ready")
+                    slot = FailingSlot()
+                    if on_ready is not None:
+                        on_ready(slot)
+                    return [slot]
+
+            logs = []
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=PoolWithFailingSlot()):
+                sr, stats = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=LocalOkProvider(),
+                    colab_count=1,
+                    colab_variant="0.5b",
+                    colab_accelerator="auto",
+                    colab_shape="standard",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=5,
+                    initial_done=0,
+                    on_job_done=lambda _job: None,
+                    log=logs.append,
+                )
+
+            self.assertEqual(sr, 24000)
+            self.assertEqual(colab_calls["n"], 3)
+            self.assertEqual(stats, {"local": 5})
+            self.assertTrue(any("连续 3 句合成失败" in msg for msg in logs))
+
+    def test_local_processes_jobs_while_colab_deploying_and_logs_every_sentence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = [
+                scheduler.TTSJob(0, "普通句一。", 2.0, "k0", root / "0.wav", prefer_remote=False, group_number=1),
+                scheduler.TTSJob(1, "普通句二。", 2.0, "k1", root / "1.wav", prefer_remote=False, group_number=2),
+                scheduler.TTSJob(2, "增长 88%。", 2.0, "k2", root / "2.wav", prefer_remote=True, group_number=3),
+            ]
+            local_did_work = threading.Event()
+            colab_waited_ok = {"ok": False}
+
+            class LocalParallelProvider:
+                sample_rate = 24000
+
+                def __init__(self):
+                    self.count = 0
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    Path(output_path).write_bytes(b"RIFF-local")
+                    self.count += 1
+                    if self.count >= 2:
+                        local_did_work.set()
+                    return 1.1
+
+                def close(self):
+                    return None
+
+            class ReadyColabSlot:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    Path(output_path).write_bytes(b"RIFF-colab")
+                    return 1.2
+
+            class SlowDeployPool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    colab_waited_ok["ok"] = local_did_work.wait(timeout=5.0)
+                    on_ready = kwargs.get("on_worker_ready")
+                    slot = ReadyColabSlot()
+                    if on_ready is not None:
+                        on_ready(slot)
+                    return [slot]
+
+            logs = []
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=SlowDeployPool()):
+                sr, stats = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=LocalParallelProvider(),
+                    colab_count=1,
+                    colab_variant="0.5b",
+                    colab_accelerator="auto",
+                    colab_shape="standard",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=3,
+                    initial_done=0,
+                    on_job_done=lambda _job: None,
+                    log=logs.append,
+                )
+
+            self.assertEqual(sr, 24000)
+            self.assertTrue(colab_waited_ok["ok"])
+            self.assertEqual(stats, {"local": 2, "colab-1": 1})
+            self.assertTrue(any("[本地] 本地算力就绪" in msg for msg in logs))
+            local_done_logs = [m for m in logs if m.startswith("[本地] 完成第 ") and "剩余 " in m]
+            self.assertEqual(len(local_done_logs), 2)
+            self.assertTrue(any("[本地] 普通句已全部完成" in msg for msg in logs))
+            self.assertTrue(
+                any(m.startswith("[colab-1] 完成第 3 组配音") and "剩余 0 句" in m for m in logs)
+            )
 
 
 if __name__ == "__main__":
