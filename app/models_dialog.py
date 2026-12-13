@@ -82,7 +82,7 @@ class ModelsDialog(QDialog):
 
     def __init__(self, parent=None, startup: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("模型管理")
+        self.setWindowTitle("本地模型管理")
         self.resize(760, 520)
         self.worker: DownloadWorker | None = None
         self._startup = startup
@@ -91,7 +91,7 @@ class ModelsDialog(QDialog):
         if startup:
             hint = QLabel(
                 "首次使用需要先下载本地 ASR 模型（约 8.4 GB，只需一次）：\n"
-                "魔搭（ModelScope）优先，下载中断可续传；也可以稍后在「模型…」里再下。"
+                "魔搭（ModelScope）优先，下载中断可续传；也可以稍后在「本地模型管理…」里再下。"
             )
         else:
             hint = QLabel("模型存放在项目内的 asr.model_dir，可在设置里改成离线目录。")

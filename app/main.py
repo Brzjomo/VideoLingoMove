@@ -435,7 +435,7 @@ class MainWindow(QMainWindow):
         self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止")
         self.btn_open = QPushButton("打开结果目录")
-        self.btn_models = QPushButton("模型…")
+        self.btn_models = QPushButton("本地模型管理…")
         self.btn_settings = QPushButton("设置…")
         for button in (self.btn_files, self.btn_dir, self.btn_start, self.btn_pause,
                        self.btn_stop, self.btn_open, self.btn_models, self.btn_settings):
@@ -1762,6 +1762,12 @@ class MainWindow(QMainWindow):
 
         dialog = SettingsDialog(self)
         if dialog.exec():
+            current_language = str(load_key_or("whisper.language", "auto") or "auto")
+            idx = self.source_language.findData(current_language)
+            if idx >= 0 and idx != self.source_language.currentIndex():
+                self.source_language.blockSignals(True)
+                self.source_language.setCurrentIndex(idx)
+                self.source_language.blockSignals(False)
             self.append_log("设置已保存（config.yaml）。")
             # 配音/仅转录/压制等设置会改变估算，后台刷新所有未完成项
             self._reestimate_pending()

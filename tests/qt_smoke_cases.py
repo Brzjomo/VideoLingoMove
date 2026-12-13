@@ -43,6 +43,7 @@ def main() -> int:
             queue_mod.QUEUE_PATH = str(Path(tmp) / "queue.json")
             try:
                 window = MainWindow()
+                assert "本地模型管理" in window.btn_models.text(), window.btn_models.text()
                 assert window.table.rowCount() == 0
                 root = Path(tmp)
                 (root / "one.mp4").write_bytes(b"x")
@@ -124,6 +125,14 @@ def main() -> int:
         from app.settings import SettingsDialog
 
         dialog = SettingsDialog()
+        ratio = dialog.width() / max(1, dialog.height())
+        assert 1.5 <= ratio <= 2.0, f"期望接近 16:9 横屏，实际 {dialog.width()}x{dialog.height()}"
+        assert dialog.nav.count() == 5 and dialog.pages.count() == 5
+        dialog.nav.setCurrentRow(dialog.PAGE_LLM)
+        assert dialog.pages.currentIndex() == dialog.PAGE_LLM
+        assert hasattr(dialog, "api_base_url") and hasattr(dialog, "api_key")
+        assert hasattr(dialog, "api_model") and hasattr(dialog, "api_max_tokens")
+        assert hasattr(dialog, "api_workers")
         assert hasattr(dialog, "offline_dir")
         assert dialog.backend.currentData() in ("auto", "qwen", "whisper")
         assert hasattr(dialog, "copy_subtitle") and hasattr(dialog, "copy_which")
@@ -132,7 +141,11 @@ def main() -> int:
         assert dialog.skip_with_subtitle.isChecked()
         dialog.skip_with_subtitle.setChecked(False)
         assert hasattr(dialog, "utterance_mode")
-        assert hasattr(dialog, "dubbing")
+        assert hasattr(dialog, "dubbing") and hasattr(dialog, "dubbing_panel")
+        dialog.dubbing.setChecked(True)
+        assert dialog.dubbing_panel.enabled.isChecked()
+        dialog.dubbing_panel.enabled.setChecked(False)
+        assert not dialog.dubbing.isChecked()
         dialog.copy_subtitle.setChecked(False)
         assert not dialog.copy_which.isEnabled()
         dialog.copy_subtitle.setChecked(True)

@@ -1,34 +1,53 @@
-"""独立配音设置窗口。"""
+"""配音设置面板与独立弹窗（可在 SettingsDialog 内嵌，也可单独弹出）。"""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QSpinBox, QVBoxLayout,
+    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from core.config_utils import load_key_or, update_key
 from core.dubbing.reference import list_voice_presets, ming_runtime_problem
 
 
-class DubbingSettingsDialog(QDialog):
+class DubbingSettingsPanel(QWidget):
+    """可复用的配音设置表单面板，供设置窗口「配音（TTS）」页与独立弹窗共用。"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("配音设置")
-        self.setMinimumWidth(620)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
+        self._initial_overwrite = bool(load_key_or("dubbing.overwrite_source", False))
 
-        self.enabled = QCheckBox("生成配音（副音轨）")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+
+        # ---- 1. 基础与运行环境 ----
+        base_box = QGroupBox("基础与运行环境")
+        base_form = QFormLayout(base_box)
+        base_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.enabled = QCheckBox("生成配音（副音轨，保留原音）")
         self.enabled.setChecked(bool(load_key_or("dubbing.enabled", False)))
-        form.addRow("", self.enabled)
+        self.enabled.setToolTip(
+            "用 Ming-3.0-tts 生成译文配音，默认作为第 2 条音轨写入成片（原视频已有音轨时"
+            "自动后移，不覆盖原音）；可在下方改成替换指定音轨")
+        base_form.addRow("", self.enabled)
 
         self.backend = QComboBox()
         self.backend.addItem("Ming-3.0-tts（本地）", "ming")
-        form.addRow("配音后端", self.backend)
+        self.device = QComboBox()
+        self.device.setEditable(True)
+        for item in ("cuda:0", "cuda:1", "cpu"):
+            self.device.addItem(item)
+        self.device.setCurrentText(str(load_key_or("dubbing.device", "cuda:0")))
+        backend_row = QHBoxLayout()
+        backend_row.addWidget(self.backend, 2)
+        backend_row.addSpacing(12)
+        backend_row.addWidget(QLabel("设备"))
+        backend_row.addWidget(self.device, 1)
+        base_form.addRow("配音后端", backend_row)
 
         self.repo = QLineEdit(str(load_key_or("dubbing.ming_repo", r"M:\Ming-3.0-tts")))
         repo_row = QHBoxLayout()
@@ -36,7 +55,7 @@ class DubbingSettingsDialog(QDialog):
         repo_browse = QPushButton("选择…")
         repo_browse.clicked.connect(self._browse_repo)
         repo_row.addWidget(repo_browse)
-        form.addRow("Ming 目录", repo_row)
+        base_form.addRow("Ming 目录", repo_row)
 
         self.python = QLineEdit(str(load_key_or(
             "dubbing.ming_python", r"M:\Ming-3.0-tts\venv_tiny\Scripts\python.exe")))
@@ -45,7 +64,7 @@ class DubbingSettingsDialog(QDialog):
         py_browse = QPushButton("选择…")
         py_browse.clicked.connect(self._browse_python)
         py_row.addWidget(py_browse)
-        form.addRow("Ming Python", py_row)
+        base_form.addRow("Ming Python", py_row)
 
         self.model = QLineEdit(str(load_key_or(
             "dubbing.model", r"M:\Ming-3.0-tts\Ming-3.0-tts-0.5b")))
@@ -54,14 +73,13 @@ class DubbingSettingsDialog(QDialog):
         model_browse = QPushButton("选择…")
         model_browse.clicked.connect(self._browse_model)
         model_row.addWidget(model_browse)
-        form.addRow("模型目录", model_row)
+        base_form.addRow("模型目录", model_row)
+        root.addWidget(base_box)
 
-        self.device = QComboBox()
-        self.device.setEditable(True)
-        for item in ("cuda:0", "cuda:1", "cpu"):
-            self.device.addItem(item)
-        self.device.setCurrentText(str(load_key_or("dubbing.device", "cuda:0")))
-        form.addRow("设备", self.device)
+        # ---- 2. 音色、语速与响度 ----
+        voice_box = QGroupBox("音色、语速与响度")
+        voice_form = QFormLayout(voice_box)
+        voice_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.voice_mode = QComboBox()
         self.voice_mode.addItem("自动从视频截取音色", "auto")
@@ -69,7 +87,7 @@ class DubbingSettingsDialog(QDialog):
         current_mode = str(load_key_or("dubbing.voice_mode", "auto") or "auto")
         self.voice_mode.setCurrentIndex(max(0, self.voice_mode.findData(current_mode)))
         self.voice_mode.currentIndexChanged.connect(self._sync_voice_controls)
-        form.addRow("音色来源", self.voice_mode)
+        voice_form.addRow("音色来源", self.voice_mode)
 
         self.preset = QComboBox()
         self.preset_refresh = QPushButton("刷新")
@@ -77,23 +95,29 @@ class DubbingSettingsDialog(QDialog):
         preset_row = QHBoxLayout()
         preset_row.addWidget(self.preset, 1)
         preset_row.addWidget(self.preset_refresh)
-        form.addRow("现有音色", preset_row)
+        voice_form.addRow("现有音色", preset_row)
         self.preset_hint = QLabel("会读取 Ming 内置音色和 Studio 上传音色（studio/data/uploads），新增后刷新即可")
         self.preset_hint.setStyleSheet("color: gray")
-        form.addRow("", self.preset_hint)
+        self.preset_hint.setWordWrap(True)
+        voice_form.addRow("", self.preset_hint)
 
         self.max_speedup = QDoubleSpinBox()
         self.max_speedup.setRange(1.0, 2.0)
         self.max_speedup.setSingleStep(0.05)
         self.max_speedup.setValue(float(load_key_or("dubbing.max_speedup", 1.15) or 1.15))
         self.max_speedup.setToolTip("配音比字幕长时最多加速到多少；过大会影响听感")
-        form.addRow("最大加速", self.max_speedup)
 
         self.merge_gap = QDoubleSpinBox()
         self.merge_gap.setRange(0.0, 2.0)
         self.merge_gap.setSingleStep(0.05)
         self.merge_gap.setValue(float(load_key_or("dubbing.merge_max_gap", 0.35) or 0.35))
-        form.addRow("短句合并间隔", self.merge_gap)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(self.max_speedup, 1)
+        speed_row.addSpacing(12)
+        speed_row.addWidget(QLabel("短句合并间隔(秒)"))
+        speed_row.addWidget(self.merge_gap, 1)
+        voice_form.addRow("最大加速", speed_row)
 
         self.loudness_mode = QComboBox()
         self.loudness_mode.addItem("标准化到标准响度（推荐，不参考原音轨）", "standard")
@@ -103,7 +127,6 @@ class DubbingSettingsDialog(QDialog):
         self.loudness_mode.setCurrentIndex(
             max(0, self.loudness_mode.findData(current_loudness)))
         self.loudness_mode.currentIndexChanged.connect(self._sync_loudness_controls)
-        form.addRow("响度", self.loudness_mode)
 
         self.loudness_target = QDoubleSpinBox()
         self.loudness_target.setRange(-30.0, -14.0)
@@ -112,12 +135,24 @@ class DubbingSettingsDialog(QDialog):
         self.loudness_target.setSuffix(" LUFS")
         self.loudness_target.setValue(self._current_loudness_target())
         self.loudness_target.setToolTip("目标 integrated loudness；数值越大越响")
-        form.addRow("目标响度", self.loudness_target)
+
+        loudness_row = QHBoxLayout()
+        loudness_row.addWidget(self.loudness_mode, 2)
+        loudness_row.addSpacing(12)
+        loudness_row.addWidget(QLabel("目标响度"))
+        loudness_row.addWidget(self.loudness_target, 1)
+        voice_form.addRow("响度", loudness_row)
 
         self.loudness_hint = QLabel()
         self.loudness_hint.setStyleSheet("color: gray")
         self.loudness_hint.setWordWrap(True)
-        form.addRow("", self.loudness_hint)
+        voice_form.addRow("", self.loudness_hint)
+        root.addWidget(voice_box)
+
+        # ---- 3. 音轨与写入方式 ----
+        track_box = QGroupBox("音轨与写入方式")
+        track_form = QFormLayout(track_box)
+        track_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.track_mode = QComboBox()
         self.track_mode.addItem("自动：从第 2 轨起找空位，不覆盖已有音轨", "auto")
@@ -128,7 +163,6 @@ class DubbingSettingsDialog(QDialog):
         self.track_mode.setCurrentIndex(
             max(0, self.track_mode.findData(current_track_mode)))
         self.track_mode.currentIndexChanged.connect(self._sync_track_controls)
-        form.addRow("音轨位置", self.track_mode)
 
         self.replace_track = QSpinBox()
         self.replace_track.setRange(1, 20)
@@ -139,27 +173,27 @@ class DubbingSettingsDialog(QDialog):
         self.replace_track.setValue(replace_default)
         self.replace_track.setToolTip("替换模式：配音占据第几音轨（从 1 开始）")
         self.replace_track.valueChanged.connect(self._sync_track_controls)
-        form.addRow("替换第几音轨", self.replace_track)
+
+        track_row = QHBoxLayout()
+        track_row.addWidget(self.track_mode, 2)
+        track_row.addSpacing(12)
+        track_row.addWidget(QLabel("替换第几音轨"))
+        track_row.addWidget(self.replace_track, 1)
+        track_form.addRow("音轨位置", track_row)
 
         self.track_hint = QLabel()
         self.track_hint.setStyleSheet("color: gray")
         self.track_hint.setWordWrap(True)
-        form.addRow("", self.track_hint)
+        track_form.addRow("", self.track_hint)
 
         self.overwrite = QCheckBox("直接写回原视频（覆盖原文件，不备份）")
-        self.overwrite.setChecked(bool(load_key_or("dubbing.overwrite_source", False)))
+        self.overwrite.setChecked(self._initial_overwrite)
         self.overwrite.setToolTip("关闭时新建 <视频名>_dub.mp4；开启时把配音写入原视频路径")
-        form.addRow("", self.overwrite)
+        track_form.addRow("", self.overwrite)
         warning = QLabel("⚠ 开启“直接写回”会覆盖原视频，操作不可恢复")
         warning.setStyleSheet("color: #c0392b")
-        form.addRow("", warning)
-
-        layout.addLayout(form)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        track_form.addRow("", warning)
+        root.addWidget(track_box)
 
         self._reload_presets()
         self._sync_voice_controls()
@@ -269,19 +303,28 @@ class DubbingSettingsDialog(QDialog):
         if path:
             self.model.setText(path)
 
-    def _save(self) -> None:
-        if self.voice_mode.currentData() == "preset" and not self.preset.currentData():
-            QMessageBox.warning(self, "未选择音色", "请选择一个现有音色，或改回自动截取。")
-            return
-        if self.overwrite.isChecked():
+    def validate(self, parent=None, *, only_when_enabled: bool = False) -> bool:
+        """校验音色与覆盖确认；内嵌到主设置时仅在开启配音或新勾选覆盖时提示。"""
+        host = parent or self
+        if (not only_when_enabled or self.enabled.isChecked()) and (
+                self.voice_mode.currentData() == "preset" and not self.preset.currentData()):
+            QMessageBox.warning(host, "未选择音色", "请选择一个现有音色，或改回自动截取。")
+            return False
+        need_confirm_overwrite = self.overwrite.isChecked() and (
+            not only_when_enabled or (self.enabled.isChecked() and not self._initial_overwrite)
+        )
+        if need_confirm_overwrite:
             answer = QMessageBox.warning(
-                self, "确认覆盖原视频",
+                host, "确认覆盖原视频",
                 "开启后会把配音直接写入原视频路径，原文件会被覆盖且不备份。\n继续保存吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
-                return
-        values = {
+                return False
+        return True
+
+    def collect_updates(self) -> dict:
+        return {
             "dubbing.enabled": self.enabled.isChecked(),
             "dubbing.provider": self.backend.currentData(),
             "dubbing.ming_repo": self.repo.text().strip(),
@@ -298,6 +341,39 @@ class DubbingSettingsDialog(QDialog):
             "dubbing.replace_track": int(self.replace_track.value()),
             "dubbing.overwrite_source": self.overwrite.isChecked(),
         }
+
+
+class DubbingSettingsDialog(QDialog):
+    """独立配音设置窗口（保留兼容旧调用与单测，内部复用 DubbingSettingsPanel）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("配音设置")
+        self.setMinimumWidth(680)
+        layout = QVBoxLayout(self)
+
+        self.panel = DubbingSettingsPanel(self)
+        layout.addWidget(self.panel)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        # 代理常用控件属性，保持与历史单测/调用方的完全兼容
+        for name in (
+            "enabled", "backend", "repo", "python", "model", "device",
+            "voice_mode", "preset", "preset_refresh", "preset_hint",
+            "max_speedup", "merge_gap", "loudness_mode", "loudness_target",
+            "loudness_hint", "track_mode", "replace_track", "track_hint", "overwrite",
+        ):
+            setattr(self, name, getattr(self.panel, name))
+
+    def _save(self) -> None:
+        if not self.panel.validate(self, only_when_enabled=False):
+            return
+        values = self.panel.collect_updates()
         try:
             for key, value in values.items():
                 update_key(key, value, add_missing=True)
