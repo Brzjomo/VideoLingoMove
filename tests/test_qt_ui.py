@@ -14,10 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tests" / "qt_smoke_cases.py"
 EXPECTED = ("OK window", "OK estimate-columns", "OK queue", "OK done-summary",
             "OK skipped", "OK pause-stop", "OK cost", "OK skip-srt",
-            "OK models", "OK settings", "OK dubbing-settings",
+            "OK models", "OK settings", "OK dubbing-settings", "OK colab-settings",
             "OK single-instance", "DONE")
-#: 0 正常；其余是 PySide6 退出阶段 abort（有符号/无符号两种表示）
-ALLOWED_CODES = {0, -1073740791, 3221226505}
+#: 0 正常；其余是 PySide6 退出阶段已知崩溃码（0xC0000409 / 0xC0000005，有符号/无符号两种表示）
+ALLOWED_CODES = {0, -1073740791, 3221226505, -1073741819, 3221225477}
 
 
 class TestQtSmoke(unittest.TestCase):

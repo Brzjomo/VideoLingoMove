@@ -10,10 +10,10 @@ import json
 import os
 import sys
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+
+import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -28,45 +28,24 @@ USAGE = {
 }
 
 
-class _Handler(BaseHTTPRequestHandler):
+class _Handler:
     finish_reason = "stop"
 
-    def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler 的约定
-        length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+    @classmethod
+    def handle(cls, request: httpx.Request) -> httpx.Response:
         payload = {
             "id": "chatcmpl-test",
             "object": "chat.completion",
             "created": 0,
             "model": "deepseek-flash",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"},
-                         "finish_reason": type(self).finish_reason}],
+                         "finish_reason": cls.finish_reason}],
             "usage": USAGE,
         }
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):
-        pass
+        return httpx.Response(200, json=payload)
 
 
 class TestAskGptPricing(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-
     def setUp(self):
         pricing.reset()
         self.tmp = tempfile.TemporaryDirectory()
@@ -74,11 +53,17 @@ class TestAskGptPricing(unittest.TestCase):
         import core.ask_gpt as ask_module
 
         self.ask_module = ask_module
+        real_openai = ask_module.OpenAI
+        self.http_client = httpx.Client(transport=httpx.MockTransport(_Handler.handle))
+
+        def fake_openai(*args, **kwargs):
+            kwargs.setdefault("http_client", self.http_client)
+            return real_openai(*args, **kwargs)
 
         def fake_load(key):
             if key == "api":
                 return {"key": "test-key",
-                        "base_url": f"http://127.0.0.1:{self.port}/v1",
+                        "base_url": "http://127.0.0.1/v1",
                         "model": "deepseek-flash"}
             if key == "llm_support_json":
                 return []
@@ -88,6 +73,7 @@ class TestAskGptPricing(unittest.TestCase):
             mock.patch.object(pricing, "LEDGER_PATH", self.ledger_path),
             mock.patch.object(pricing, "REPORT_PATH", os.path.join(self.tmp.name, "cost_report.txt")),
             mock.patch.object(ask_module, "load_key", side_effect=fake_load),
+            mock.patch.object(ask_module, "OpenAI", side_effect=fake_openai),
         ]
         for patch in self.patches:
             patch.start()
@@ -95,6 +81,7 @@ class TestAskGptPricing(unittest.TestCase):
     def tearDown(self):
         for patch in reversed(self.patches):
             patch.stop()
+        self.http_client.close()
         pricing.reset()
         self.tmp.cleanup()
 

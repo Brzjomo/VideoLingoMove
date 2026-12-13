@@ -49,6 +49,20 @@ class DubbingSettingsPanel(QWidget):
         backend_row.addWidget(self.device, 1)
         base_form.addRow("配音后端", backend_row)
 
+        self.execution_mode = QComboBox()
+        self.execution_mode.addItem("仅本地", "local")
+        self.execution_mode.addItem("本地 + Colab 负载均衡", "hybrid")
+        self.execution_mode.addItem("仅 Colab（本地可干别的）", "colab_only")
+        cur_exec_mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
+        self.execution_mode.setCurrentIndex(max(0, self.execution_mode.findData(cur_exec_mode)))
+        self.execution_mode.currentIndexChanged.connect(self._reload_presets)
+        self.btn_colab_config = QPushButton("配置 Colab 算力 →")
+        self.btn_colab_config.clicked.connect(self._open_colab_settings)
+        exec_row = QHBoxLayout()
+        exec_row.addWidget(self.execution_mode, 1)
+        exec_row.addWidget(self.btn_colab_config)
+        base_form.addRow("算力模式", exec_row)
+
         self.repo = QLineEdit(str(load_key_or("dubbing.ming_repo", r"M:\Ming-3.0-tts")))
         repo_row = QHBoxLayout()
         repo_row.addWidget(self.repo, 1)
@@ -200,11 +214,25 @@ class DubbingSettingsPanel(QWidget):
         self._sync_track_controls()
         self._sync_loudness_controls()
 
+    def _open_colab_settings(self) -> None:
+        from app.colab_settings import ColabManagerDialog
+
+        dialog = ColabManagerDialog(self)
+        if dialog.exec():
+            new_mode = str(dialog.execution_mode.currentData() or "local")
+            idx = self.execution_mode.findData(new_mode)
+            if idx >= 0:
+                self.execution_mode.setCurrentIndex(idx)
+
     def _reload_presets(self) -> None:
         current = str(load_key_or("dubbing.voice_preset", "") or "")
         self.preset.clear()
         self.preset.addItem("— 选择 —", "")
-        presets = list_voice_presets(self.repo.text().strip())
+        colab_only = str(self.execution_mode.currentData() or "local") == "colab_only"
+        presets = list_voice_presets(
+            self.repo.text().strip(),
+            include_builtin_fallback=colab_only,
+        )
         for item in presets:
             self.preset.addItem(item["name"], item["id"])
         if not presets:
@@ -327,6 +355,7 @@ class DubbingSettingsPanel(QWidget):
         return {
             "dubbing.enabled": self.enabled.isChecked(),
             "dubbing.provider": self.backend.currentData(),
+            "dubbing.execution_mode": self.execution_mode.currentData(),
             "dubbing.ming_repo": self.repo.text().strip(),
             "dubbing.ming_python": self.python.text().strip(),
             "dubbing.model": self.model.text().strip(),
@@ -363,7 +392,8 @@ class DubbingSettingsDialog(QDialog):
 
         # 代理常用控件属性，保持与历史单测/调用方的完全兼容
         for name in (
-            "enabled", "backend", "repo", "python", "model", "device",
+            "enabled", "backend", "execution_mode", "btn_colab_config",
+            "repo", "python", "model", "device",
             "voice_mode", "preset", "preset_refresh", "preset_hint",
             "max_speedup", "merge_gap", "loudness_mode", "loudness_target",
             "loudness_hint", "track_mode", "replace_track", "track_hint", "overwrite",

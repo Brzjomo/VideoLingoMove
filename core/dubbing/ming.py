@@ -189,9 +189,12 @@ class MingProvider:
             if target.poll() is None and os.name == "nt":
                 # venv 里的 python.exe 其实是 py.exe 启动器，会再拉起一个真正的
                 # python 子进程；只 terminate 启动器会把持着显存的子进程留成孤儿。
-                run_hidden(["taskkill", "/F", "/T", "/PID", str(target.pid)],
-                           capture_output=True, text=True)
-            elif target.poll() is None:
+                try:
+                    run_hidden(["taskkill", "/F", "/T", "/PID", str(target.pid)],
+                               capture_output=True, text=True, timeout=5)
+                except Exception:  # noqa: BLE001 - taskkill 超时或受限时走兜底强杀
+                    pass
+            if target.poll() is None:
                 target.kill()
         except Exception:  # noqa: BLE001 - 清理失败不应掩盖真正的错误
             pass

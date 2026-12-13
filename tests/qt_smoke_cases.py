@@ -127,7 +127,7 @@ def main() -> int:
         dialog = SettingsDialog()
         ratio = dialog.width() / max(1, dialog.height())
         assert 1.5 <= ratio <= 2.0, f"期望接近 16:9 横屏，实际 {dialog.width()}x{dialog.height()}"
-        assert dialog.nav.count() == 5 and dialog.pages.count() == 5
+        assert dialog.nav.count() == 6 and dialog.pages.count() == 6
         dialog.nav.setCurrentRow(dialog.PAGE_LLM)
         assert dialog.pages.currentIndex() == dialog.PAGE_LLM
         assert hasattr(dialog, "api_base_url") and hasattr(dialog, "api_key")
@@ -142,15 +142,55 @@ def main() -> int:
         dialog.skip_with_subtitle.setChecked(False)
         assert hasattr(dialog, "utterance_mode")
         assert hasattr(dialog, "dubbing") and hasattr(dialog, "dubbing_panel")
+        assert hasattr(dialog, "colab_panel")
         dialog.dubbing.setChecked(True)
         assert dialog.dubbing_panel.enabled.isChecked()
         dialog.dubbing_panel.enabled.setChecked(False)
         assert not dialog.dubbing.isChecked()
+        # 配音页与 Colab 算力页的 execution_mode 双向同步
+        dialog.dubbing_panel.execution_mode.setCurrentIndex(
+            dialog.dubbing_panel.execution_mode.findData("hybrid")
+        )
+        assert dialog.colab_panel.execution_mode.currentData() == "hybrid"
+        dialog.colab_panel.execution_mode.setCurrentIndex(
+            dialog.colab_panel.execution_mode.findData("colab_only")
+        )
+        assert dialog.dubbing_panel.execution_mode.currentData() == "colab_only"
         dialog.copy_subtitle.setChecked(False)
         assert not dialog.copy_which.isEnabled()
         dialog.copy_subtitle.setChecked(True)
         assert dialog.copy_which.isEnabled()
         dialog.close()
+
+    def colab_settings_case():
+        """Colab 算力管理弹窗：默认权重跟随本地、默认 GPU auto、并发与空闲释放保存。"""
+        from unittest import mock
+
+        from app.colab_settings import ColabManagerDialog
+
+        saved = {}
+
+        with mock.patch("app.colab_settings.load_key_or",
+                        side_effect=lambda key, default=None: default), \
+                mock.patch("app.colab_settings.update_key",
+                           side_effect=lambda key, value, **_kwargs: saved.update({key: value})):
+            dialog = ColabManagerDialog()
+            assert dialog.execution_mode.currentData() == "local"
+            assert dialog.model_variant.currentData() == "follow_local"
+            assert dialog.accelerator.currentData() == "auto"
+            assert dialog.instance_count.value() == 1
+            assert dialog.idle_release_minutes.value() == 5
+            assert dialog.prefer_numeric_remote.isChecked()
+            dialog.execution_mode.setCurrentIndex(dialog.execution_mode.findData("hybrid"))
+            dialog.instance_count.setValue(2)
+            dialog.idle_release_minutes.setValue(8)
+            dialog._save()
+            assert saved.get("dubbing.execution_mode") == "hybrid", saved
+            assert saved.get("dubbing.colab.instance_count") == 2, saved
+            assert saved.get("dubbing.colab.idle_release_minutes") == 8, saved
+            assert saved.get("dubbing.colab.model_variant") == "follow_local", saved
+            assert saved.get("dubbing.colab.accelerator") == "auto", saved
+            dialog.close()
 
     def dubbing_settings_case():
         """配音设置窗：响度模式/目标响度存在、联动禁用、保存写对键。"""
@@ -580,6 +620,7 @@ def main() -> int:
     ok &= _check("models", models_case)
     ok &= _check("settings", settings_case)
     ok &= _check("dubbing-settings", dubbing_settings_case)
+    ok &= _check("colab-settings", colab_settings_case)
     ok &= _check("single-instance", lock_case)
     print("DONE", flush=True)
     return 0 if ok else 1

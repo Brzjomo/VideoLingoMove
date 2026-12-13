@@ -37,9 +37,18 @@ def main() -> int:
     import numpy as np
     import soundfile as sf
     import torch
-    from ming_tts import MingTTS
 
-    model = MingTTS(args.model, device=args.device, text_normalization=False)
+    model_path = Path(args.model)
+    is_tiny = ("tiny" in model_path.name.lower()
+               or (model_path / "model.safetensors.index.json").is_file())
+    if is_tiny:
+        from ming_tiny import MingTinyTTS
+
+        model = MingTinyTTS.from_pretrained(args.model, device=args.device)
+    else:
+        from ming_tts import MingTTS
+
+        model = MingTTS(args.model, device=args.device, text_normalization=False)
     print(json.dumps({"ready": True, "sample_rate": model.sample_rate}), flush=True)
 
     for line in sys.stdin:
@@ -58,33 +67,60 @@ def main() -> int:
                 raise ValueError("text/output required")
             language = str(job.get("language", "Chinese"))
             task = str(job.get("task", "TTS")).upper()
-            # 与 Studio 的 0.5b 参数对齐：固定种子；IP 用 zero speaker embedding
-            # 且不传 language_id；克隆 TTS 使用 speaker embedding。
+            # 与 Studio 的参数对齐：固定种子；IP 用内置音色；克隆 TTS 使用参考音频。
             random.seed(1895); np.random.seed(1895)
-            torch.manual_seed(1895); torch.cuda.manual_seed_all(1895)
-            if task == "IP":
-                ip = str(job.get("ip", "")).strip()
-                if not ip:
-                    raise ValueError("IP task requires ip")
-                wav = model.synthesize(
-                    task="IP", text=text, controls={"ip": ip},
-                    use_zero_spk_emb=True, max_length=24,
-                )
-            else:
-                if not reference_wav:
-                    raise ValueError("TTS task requires reference_wav")
-                wav = model.synthesize(
-                    task="TTS",
-                    text=text,
-                    language_id=language,
-                    prompt_wav_path=reference_wav,
-                    prompt_text=reference_text,
-                    use_spk_emb=True, max_length=24,
-                )
-            array = wav.squeeze(0).cpu().numpy().astype(np.float32)
+            torch.manual_seed(1895)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(1895)
             Path(output).parent.mkdir(parents=True, exist_ok=True)
-            sf.write(output, array, model.sample_rate)
-            duration = float(array.shape[-1]) / float(model.sample_rate)
+            if is_tiny:
+                if task == "IP":
+                    ip = str(job.get("ip", "")).strip()
+                    if not ip:
+                        raise ValueError("IP task requires ip")
+                    res = model.generate(
+                        task="ip",
+                        text=text,
+                        ip=ip,
+                        output_path=output,
+                        seed=1895,
+                    )
+                else:
+                    if not reference_wav:
+                        raise ValueError("TTS task requires reference_wav")
+                    res = model.generate(
+                        task="seed",
+                        text=text,
+                        target_language=language,
+                        prompt_wav=reference_wav,
+                        prompt_text=reference_text,
+                        output_path=output,
+                        seed=1895,
+                    )
+                duration = float(res.waveform.shape[-1]) / float(model.sample_rate)
+            else:
+                if task == "IP":
+                    ip = str(job.get("ip", "")).strip()
+                    if not ip:
+                        raise ValueError("IP task requires ip")
+                    wav = model.synthesize(
+                        task="IP", text=text, controls={"ip": ip},
+                        use_zero_spk_emb=True, max_length=24,
+                    )
+                else:
+                    if not reference_wav:
+                        raise ValueError("TTS task requires reference_wav")
+                    wav = model.synthesize(
+                        task="TTS",
+                        text=text,
+                        language_id=language,
+                        prompt_wav_path=reference_wav,
+                        prompt_text=reference_text,
+                        use_spk_emb=True, max_length=24,
+                    )
+                array = wav.squeeze(0).cpu().numpy().astype(np.float32)
+                sf.write(output, array, model.sample_rate)
+                duration = float(array.shape[-1]) / float(model.sample_rate)
             print(json.dumps({"id": job.get("id"), "duration": duration,
                               "output": output, "sample_rate": model.sample_rate}),
                   flush=True)

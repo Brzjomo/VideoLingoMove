@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from app.colab_settings import ColabSettingsPanel
 from app.dubbing_settings import DubbingSettingsPanel
 from core.config_utils import load_key_or, update_key
 
@@ -52,7 +53,8 @@ class SettingsDialog(QDialog):
     PAGE_LLM = 1
     PAGE_ASR = 2
     PAGE_DUBBING = 3
-    PAGE_MAINTENANCE = 4
+    PAGE_COLAB = 4
+    PAGE_MAINTENANCE = 5
 
     def __init__(self, parent=None, *, initial_page: int = 0):
         super().__init__(parent)
@@ -77,6 +79,7 @@ class SettingsDialog(QDialog):
             "大模型与计费",
             "语音识别（ASR）",
             "配音（TTS）",
+            "Colab 算力（TTS）",
             "输出与维护",
         ):
             self.nav.addItem(QListWidgetItem(title))
@@ -99,6 +102,10 @@ class SettingsDialog(QDialog):
             self._build_dubbing_page(),
         ))
         self.pages.addWidget(self._wrap_page(
+            "Colab 算力（TTS）", "配置 Google Colab 账号余额、GPU 规格、Ming 3.0 权重与自动释放",
+            self._build_colab_page(),
+        ))
+        self.pages.addWidget(self._wrap_page(
             "输出与维护", "管理结果目录、本地缓存与运行环境诊断",
             self._build_maintenance_page(),
         ))
@@ -106,6 +113,22 @@ class SettingsDialog(QDialog):
         # 双向同步「常规与字幕」与「配音（TTS）」两处的配音总开关
         self.dubbing.toggled.connect(self.dubbing_panel.enabled.setChecked)
         self.dubbing_panel.enabled.toggled.connect(self.dubbing.setChecked)
+        # 双向同步「配音（TTS）」与「Colab 算力（TTS）」两处的算力模式
+        self._syncing_exec_mode = False
+        self.dubbing_panel.execution_mode.currentIndexChanged.connect(
+            lambda _idx: self._sync_exec_mode(self.dubbing_panel.execution_mode, self.colab_panel.execution_mode)
+        )
+        self.colab_panel.execution_mode.currentIndexChanged.connect(
+            lambda _idx: self._sync_exec_mode(self.colab_panel.execution_mode, self.dubbing_panel.execution_mode)
+        )
+        # 在设置窗内点「配置 Colab 算力 →」直接切到 Colab 算力页，避免弹窗套弹窗
+        try:
+            self.dubbing_panel.btn_colab_config.clicked.disconnect()
+        except Exception:
+            pass
+        self.dubbing_panel.btn_colab_config.clicked.connect(
+            lambda: self.nav.setCurrentRow(self.PAGE_COLAB)
+        )
 
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
         target_page = max(0, min(self.nav.count() - 1, int(initial_page)))
@@ -458,6 +481,22 @@ class SettingsDialog(QDialog):
         self.dubbing_panel = DubbingSettingsPanel(self)
         return self.dubbing_panel
 
+    def _build_colab_page(self) -> QWidget:
+        self.colab_panel = ColabSettingsPanel(self, embedded=True)
+        return self.colab_panel
+
+    def _sync_exec_mode(self, source: QComboBox, target: QComboBox) -> None:
+        if self._syncing_exec_mode:
+            return
+        self._syncing_exec_mode = True
+        try:
+            val = source.currentData()
+            idx = target.findData(val)
+            if idx >= 0 and idx != target.currentIndex():
+                target.setCurrentIndex(idx)
+        finally:
+            self._syncing_exec_mode = False
+
     def _build_maintenance_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -730,6 +769,7 @@ class SettingsDialog(QDialog):
             "output.results_dir": self.results_dir.text().strip() or "./results",
         }
         updates.update(self.dubbing_panel.collect_updates())
+        updates.update(self.colab_panel.collect_updates())
 
         failures = []
         for key, value in updates.items():
@@ -740,4 +780,13 @@ class SettingsDialog(QDialog):
         if failures:
             QMessageBox.warning(self, "部分设置未保存", "\n".join(failures))
         else:
+            self.colab_panel.stop_polling()
             self.accept()
+
+    def reject(self) -> None:
+        self.colab_panel.stop_polling()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.colab_panel.stop_polling()
+        super().closeEvent(event)

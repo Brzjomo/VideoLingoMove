@@ -436,9 +436,10 @@ class MainWindow(QMainWindow):
         self.btn_stop = QPushButton("停止")
         self.btn_open = QPushButton("打开结果目录")
         self.btn_models = QPushButton("本地模型管理…")
+        self.btn_colab = QPushButton("Colab 算力…")
         self.btn_settings = QPushButton("设置…")
         for button in (self.btn_files, self.btn_dir, self.btn_start, self.btn_pause,
-                       self.btn_stop, self.btn_open, self.btn_models, self.btn_settings):
+                       self.btn_stop, self.btn_open, self.btn_models, self.btn_colab, self.btn_settings):
             buttons.addWidget(button)
         buttons.addStretch(1)
         buttons.addWidget(QLabel("源语言"))
@@ -508,6 +509,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.log_view, 2)
 
         self.status = self.statusBar()
+        self.colab_status_label = QLabel("")
+        self.colab_status_label.setStyleSheet("color: #555; padding-right: 8px;")
+        self.status.addPermanentWidget(self.colab_status_label)
         self.setCentralWidget(central)
 
         self.btn_files.clicked.connect(self.pick_files)
@@ -518,6 +522,7 @@ class MainWindow(QMainWindow):
         self.btn_open.clicked.connect(self.open_results)
         self.source_language.currentIndexChanged.connect(self.on_source_language_changed)
         self.btn_models.clicked.connect(self.open_models)
+        self.btn_colab.clicked.connect(self.open_colab)
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_remove.clicked.connect(self.remove_selected)
         self.btn_clear.clicked.connect(self.clear_finished)
@@ -1013,6 +1018,7 @@ class MainWindow(QMainWindow):
         self._redub_previous_status = item.status
         self.log_view.clear()
         self.append_log(f"重新配音：{dialog.video_path.name} ← {dialog.subtitle_path}")
+        self._mark_colab_busy_if_enabled()
         task = partial(
             engine.run_dubbing_task,
             subtitle_path=str(dialog.subtitle_path),
@@ -1113,6 +1119,7 @@ class MainWindow(QMainWindow):
         self._actual_finished_at = 0.0
         self.log_view.clear()
         self.rebuild_table()
+        self._mark_colab_busy_if_enabled()
         self.worker = QueueWorker(runnable, self)
         self.worker.log.connect(self.append_log)
         self.worker.updated.connect(self.on_task_update)
@@ -1467,6 +1474,7 @@ class MainWindow(QMainWindow):
     def update_queue_summary(self) -> None:
         from app import task_queue as queue_mod
 
+        self._refresh_colab_status_bar()
         if not self.items:
             self.queue_totals.setVisible(False)
             self.queue_summary.setVisible(False)
@@ -1658,6 +1666,12 @@ class MainWindow(QMainWindow):
                for item in self.items):
             self._reestimate_pending()
         self.update_queue_summary()
+        try:
+            from core.dubbing.colab_pool import get_colab_pool
+
+            get_colab_pool().mark_idle(log=self.append_log)
+        except Exception:  # noqa: BLE001
+            pass
 
     def toggle_pause(self) -> None:
         """暂停/继续整批任务：暂停期间不会再开始下一项。"""
@@ -1757,6 +1771,53 @@ class MainWindow(QMainWindow):
         self.append_log(f"检测到本地 ASR 模型缺失（{'、'.join(missing)}），已打开模型下载向导。")
         ModelsDialog(self, startup=True).exec()
 
+    def open_colab(self) -> None:
+        from app.colab_settings import ColabManagerDialog
+
+        dialog = ColabManagerDialog(self)
+        if dialog.exec():
+            self.append_log("Colab 算力设置已保存（config.yaml）。")
+            self._refresh_colab_status_bar()
+
+    def _mark_colab_busy_if_enabled(self) -> None:
+        try:
+            mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
+            if bool(load_key_or("dubbing.enabled", False)) and mode in ("hybrid", "colab_only"):
+                from core.dubbing.colab_pool import get_colab_pool
+
+                get_colab_pool().mark_busy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_colab_status_bar(self) -> None:
+        try:
+            from core.dubbing.colab_pool import get_colab_pool
+
+            pool = get_colab_pool()
+            snaps = pool.snapshot()
+            active = [s for s in snaps if s.get("status") not in ("released", "error")]
+            if not active:
+                mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
+                if bool(load_key_or("dubbing.enabled", False)) and mode in ("hybrid", "colab_only"):
+                    label = "仅 Colab" if mode == "colab_only" else "混合负载均衡"
+                    self.colab_status_label.setText(f"Colab: 待机（{label}）")
+                else:
+                    self.colab_status_label.setText("")
+                return
+            gpus = "+".join(str(s.get("accelerator") or "GPU") for s in active)
+            idle_rem = pool.idle_remaining_seconds()
+            if idle_rem > 0:
+                mins, secs = divmod(int(idle_rem), 60)
+                self.colab_status_label.setText(
+                    f"Colab: {len(active)}×{gpus} 就绪（空闲释放 {mins:02d}:{secs:02d}）"
+                )
+            else:
+                busy = sum(1 for s in active if s.get("status") in ("starting", "busy"))
+                state_txt = "运行中" if busy else "就绪"
+                self.colab_status_label.setText(f"Colab: {len(active)}×{gpus} {state_txt}")
+        except Exception:  # noqa: BLE001
+            pass
+
     def open_settings(self) -> None:
         from app.settings import SettingsDialog
 
@@ -1787,6 +1848,12 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "summary_timer", None)
         if timer is not None:
             timer.stop()
+        try:
+            from core.dubbing.colab_pool import get_colab_pool
+
+            get_colab_pool().release_all(log=self.append_log, reason="应用退出释放")
+        except Exception:  # noqa: BLE001
+            pass
         self.persist_queue()
         super().closeEvent(event)
 

@@ -19,10 +19,16 @@ import easy_util as eu
 from core.config_utils import get_source_language, load_key_or
 from core.subtitle_limits import measure
 from core.subprocess_utils import run_hidden
-from core.task_runner import TaskRunner
+from core.task_runner import StopTask, TaskRunner
 
 from .ming import MingProvider, TTSError
-from .reference import extract_reference, resolve_voice, wait_for_ming
+from .reference import (
+    infer_local_model_variant,
+    resolve_colab_model_variant,
+    resolve_voice,
+    wait_for_ming,
+)
+from .scheduler import TTSJob, TTSScheduler, needs_remote_text_norm
 
 
 TABLE = Path("output/log/translation_results_for_subtitles.xlsx")
@@ -877,6 +883,255 @@ def _load_tts_cache(cache_root: Path, cache_dir: Optional[Path],
     return merged
 
 
+def _synthesize_distributed(
+    *,
+    jobs: List[TTSJob],
+    voice: Dict[str, Any],
+    reference_text: str,
+    use_local: bool,
+    local_provider: Optional[MingProvider],
+    colab_count: int,
+    colab_variant: str,
+    colab_accelerator: str,
+    colab_shape: str,
+    colab_git_url: str,
+    colab_startup_timeout: float,
+    colab_request_timeout: float,
+    prefer_numeric_remote: bool,
+    total_groups: int,
+    initial_done: int,
+    on_job_done: Callable[[TTSJob], None],
+    log: Callable[[str], None],
+) -> tuple[int, Dict[str, int]]:
+    """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
+    import threading
+    from .colab_pool import get_colab_pool
+
+    scheduler = TTSScheduler(
+        jobs,
+        prefer_numeric_remote=prefer_numeric_remote,
+        log=log,
+    )
+    if use_local and local_provider is not None:
+        scheduler.register_worker("local", "local", "STARTING")
+
+    remote_ids = [f"colab-{i}" for i in range(1, colab_count + 1)]
+    for rid in remote_ids:
+        scheduler.register_worker(rid, "remote", "STARTING")
+
+    sample_rates: List[int] = []
+    sr_lock = threading.Lock()
+    threads: List[threading.Thread] = []
+    threads_lock = threading.Lock()
+
+    def run_local_worker() -> None:
+        assert local_provider is not None
+        try:
+            eu.check_cancel()
+            local_provider.start()
+            with sr_lock:
+                sample_rates.append(local_provider.sample_rate or 44100)
+            scheduler.set_worker_state("local", "READY")
+            while True:
+                job = scheduler.claim_next("local", "local", cancel_check=eu.check_cancel)
+                if job is None:
+                    break
+                scheduler.set_worker_state("local", "BUSY")
+                try:
+                    duration = local_provider.synthesize_with_retry(
+                        job.text,
+                        Path(voice["audio"]) if voice.get("audio") else None,
+                        reference_text,
+                        job.output_path,
+                        task=voice.get("task", "TTS"),
+                        ip=voice.get("ip") or None,
+                    )
+                    if duration > max(10.0, job.window * 3.0):
+                        log(f"配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
+                        duration = local_provider.synthesize_with_retry(
+                            job.text,
+                            Path(voice["audio"]) if voice.get("audio") else None,
+                            reference_text,
+                            job.output_path,
+                            task=voice.get("task", "TTS"),
+                            ip=voice.get("ip") or None,
+                        )
+                        if duration > max(10.0, job.window * 3.0):
+                            scheduler.report_failure(
+                                "local",
+                                job.index,
+                                f"配音时长异常：{duration:.1f}s（字幕窗口 {job.window:.1f}s）",
+                                retryable=False,
+                            )
+                            break
+                    job.duration = float(duration)
+                    on_job_done(job)
+                    scheduler.report_success("local", job.index, duration)
+                    TaskRunner.report_subprogress(
+                        min(0.99, (initial_done + scheduler.completed_count()) / max(1, total_groups))
+                    )
+                except StopTask as exc:
+                    scheduler.abort(exc)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[local] 第 {job.index + 1} 组失败：{exc}")
+                    retryable = isinstance(exc, TTSError)
+                    scheduler.report_failure("local", job.index, str(exc), retryable=retryable)
+                    if not retryable:
+                        break
+                finally:
+                    scheduler.set_worker_state("local", "READY")
+        except StopTask as exc:
+            scheduler.abort(exc)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[local] 本地配音引擎异常：{exc}")
+            scheduler.set_worker_state("local", "DEAD")
+            if not any(
+                w["state"] != "DEAD"
+                for wid, w in scheduler._workers.items()  # noqa: SLF001
+                if wid != "local"
+            ):
+                scheduler.abort(exc)
+        finally:
+            try:
+                local_provider.close()
+            except Exception:
+                pass
+
+    def spawn_remote_worker(slot) -> None:
+        wid = slot.slot_id
+        with sr_lock:
+            sample_rates.append(slot.sample_rate or 44100)
+        scheduler.register_worker(wid, "remote", "READY")
+
+        def run_remote() -> None:
+            try:
+                while True:
+                    job = scheduler.claim_next(wid, "remote", cancel_check=eu.check_cancel)
+                    if job is None:
+                        break
+                    scheduler.set_worker_state(wid, "BUSY")
+                    try:
+                        duration = slot.synthesize(
+                            job.text,
+                            voice,
+                            job.output_path,
+                            cancel_check=eu.check_cancel,
+                        )
+                        if duration > max(10.0, job.window * 3.0):
+                            log(f"[{wid}] 配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
+                            duration = slot.synthesize(
+                                job.text,
+                                voice,
+                                job.output_path,
+                                cancel_check=eu.check_cancel,
+                            )
+                            if duration > max(10.0, job.window * 3.0):
+                                scheduler.report_failure(
+                                    wid,
+                                    job.index,
+                                    f"配音时长异常：{duration:.1f}s（字幕窗口 {job.window:.1f}s）",
+                                    retryable=False,
+                                )
+                                break
+                        job.duration = float(duration)
+                        on_job_done(job)
+                        scheduler.report_success(wid, job.index, duration)
+                        TaskRunner.report_subprogress(
+                            min(0.99, (initial_done + scheduler.completed_count()) / max(1, total_groups))
+                        )
+                    except StopTask as exc:
+                        scheduler.abort(exc)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[{wid}] 第 {job.index + 1} 组失败：{exc}")
+                        scheduler.report_failure(wid, job.index, str(exc), retryable=True)
+                        if slot.status == "error":
+                            scheduler.set_worker_state(wid, "DEAD")
+                            break
+                    finally:
+                        if slot.status != "error":
+                            scheduler.set_worker_state(wid, "READY")
+            except StopTask as exc:
+                scheduler.abort(exc)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[{wid}] 远端 worker 异常：{exc}")
+                scheduler.set_worker_state(wid, "DEAD")
+
+        thread = threading.Thread(target=run_remote, name=f"tts-{wid}", daemon=True)
+        with threads_lock:
+            threads.append(thread)
+        thread.start()
+
+    def on_remote_failed(slot_id: str, exc: Exception) -> None:
+        scheduler.set_worker_state(slot_id, "DEAD")
+        if not use_local:
+            # In colab_only mode, if all remote slots died, abort with the first error.
+            with scheduler._cond:  # noqa: SLF001
+                if not scheduler._any_remote_alive_locked():  # noqa: SLF001
+                    scheduler.abort(RuntimeError(f"Colab 实例启动失败：{exc}"))
+
+    if use_local and local_provider is not None:
+        local_thread = threading.Thread(target=run_local_worker, name="tts-local", daemon=True)
+        with threads_lock:
+            threads.append(local_thread)
+        local_thread.start()
+
+    pool = get_colab_pool()
+    pool.mark_busy()
+    try:
+        try:
+            pool.acquire_workers(
+                count=colab_count,
+                model_variant=colab_variant,
+                accelerator=colab_accelerator,
+                shape=colab_shape,
+                git_url=colab_git_url,
+                startup_timeout=colab_startup_timeout,
+                request_timeout=colab_request_timeout,
+                log=log,
+                cancel_check=eu.check_cancel,
+                on_worker_ready=spawn_remote_worker,
+                on_worker_failed=on_remote_failed,
+            )
+            # Mark any pre-registered remote IDs still in STARTING (e.g. reused slot with
+            # a different ID) as DEAD so local workers don't wait forever on a phantom slot.
+            with scheduler._cond:  # noqa: SLF001
+                for rid in remote_ids:
+                    if scheduler._workers.get(rid, {}).get("state") == "STARTING":  # noqa: SLF001
+                        scheduler._workers[rid]["state"] = "DEAD"  # noqa: SLF001
+                scheduler._cond.notify_all()  # noqa: SLF001
+        except StopTask as exc:
+            scheduler.abort(exc)
+        except Exception as exc:
+            if not use_local:
+                scheduler.abort(exc)
+            else:
+                log(f"⚠ Colab 启动失败（{exc}），全部任务转由本地处理")
+                for rid in remote_ids:
+                    scheduler.set_worker_state(rid, "DEAD")
+
+        # Wait for all spawned worker threads (local + ready remotes) to finish.
+        while True:
+            with threads_lock:
+                pending = [t for t in threads if t.is_alive()]
+            if not pending:
+                break
+            for t in pending:
+                t.join(timeout=0.5)
+                try:
+                    eu.check_cancel()
+                except StopTask as exc:
+                    scheduler.abort(exc)
+                    raise
+    finally:
+        pool.mark_idle(log=log)
+
+    if scheduler.fatal_error is not None:
+        raise scheduler.fatal_error
+    return (sample_rates[0] if sample_rates else 44100), scheduler.worker_stats()
+
+
 def run_dubbing(media: Path, log: Callable[[str], None] = print,
                 overwrite: Optional[bool] = None,
                 cache_dir: Optional[Path] = None) -> Optional[Path]:
@@ -895,18 +1150,51 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     model = str(load_key_or("dubbing.model", "M:\\Ming-3.0-tts\\Ming-3.0-tts-0.5b"))
     device = str(load_key_or("dubbing.device", "cuda:0"))
     max_speedup = float(load_key_or("dubbing.max_speedup", 1.15))
+    execution_mode = str(load_key_or("dubbing.execution_mode", "local") or "local").strip().lower()
+    if execution_mode not in ("local", "hybrid", "colab_only"):
+        execution_mode = "local"
+    use_colab = execution_mode in ("hybrid", "colab_only")
+    use_local = execution_mode in ("local", "hybrid")
+    colab_only = execution_mode == "colab_only"
+
+    local_variant = infer_local_model_variant(model)
+    colab_variant = resolve_colab_model_variant(
+        model,
+        str(load_key_or("dubbing.colab.model_variant", "follow_local") or "follow_local"),
+    )
+    colab_accelerator = str(load_key_or("dubbing.colab.accelerator", "auto") or "auto")
+    colab_shape = str(load_key_or("dubbing.colab.shape", "standard") or "standard")
+    colab_count = max(1, min(4, int(load_key_or("dubbing.colab.instance_count", 1) or 1)))
+    prefer_numeric_remote = bool(load_key_or("dubbing.colab.prefer_numeric_remote", True))
+    colab_git_url = str(load_key_or(
+        "dubbing.colab.ming_git_url", "https://github.com/inclusionAI/Ming-3.0-tts.git"
+    ) or "https://github.com/inclusionAI/Ming-3.0-tts.git")
+    colab_startup_timeout = float(load_key_or("dubbing.colab.startup_timeout_seconds", 900) or 900)
+    colab_request_timeout = float(load_key_or("dubbing.colab.request_timeout_seconds", 180) or 180)
+
     DUB_DIR.mkdir(parents=True, exist_ok=True)
     voice_mode = str(load_key_or("dubbing.voice_mode", "auto") or "auto")
     voice_preset = str(load_key_or("dubbing.voice_preset", "") or "")
     # Ming 的 venv/模型/音色目录常放在外置盘上（本项目是 M: 的 USB SSD）。
-    # 盘短暂掉线时先等它回来；等不到就给出明确原因，而不是含糊的“音色不存在”。
+    # 盘短暂掉线时先等它回来；仅 Colab 模式下不阻塞于本地 python/model。
     drive_wait = float(load_key_or("dubbing.drive_wait_seconds", 120) or 0)
-    wait_for_ming(repo, python, model, timeout=drive_wait, log=log)
-    voice = resolve_voice(Path(media), repo, voice_mode, voice_preset)
+    if use_local:
+        wait_for_ming(repo, python, model, timeout=drive_wait, log=log)
+    voice = resolve_voice(
+        Path(media),
+        repo,
+        voice_mode,
+        voice_preset,
+        allow_builtin_fallback=colab_only,
+    )
     reference_text = voice.get("text", "")
     log(f"音色：{voice.get('ip') or Path(voice.get('audio', '')).name or '自动截取'}"
         f"（{reference_text[:20]}…）")
-    voice_key = _voice_cache_key(voice, model)
+    if use_colab:
+        mode_label = "仅 Colab" if colab_only else "本地 + Colab 负载均衡"
+        log(f"配音算力：{mode_label}（权重 {colab_variant}，实例数 {colab_count}，规格 {colab_accelerator}）")
+    cache_model_id = model if (not use_colab or colab_variant == local_variant) else f"{model}+colab:{colab_variant}"
+    voice_key = _voice_cache_key(voice, cache_model_id)
     cache_root = TTS_CACHE_ROOT / voice_key[:32]
     cache = _load_tts_cache(cache_root, cache_dir, voice_key)
     clips_dir = DUB_DIR / "clips"
@@ -968,14 +1256,20 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         retry_attempts=int(load_key_or("dubbing.tts_retry_attempts", 3) or 3),
         start_timeout=float(load_key_or("dubbing.start_timeout_seconds", 900) or 0),
         request_timeout=float(load_key_or("dubbing.tts_timeout_seconds", 300) or 0),
-    )
+    ) if use_local else None
     scheduled: List[Dict[str, Any]] = []
+    cache_lock = threading.Lock()
+    worker_stats: Dict[str, int] = {}
+    numeric_remote_count = 0
+    detected_sample_rate = 44100
 
     def flush_cache() -> None:
         """增量落盘 TTS 缓存：长时间合成中途崩溃也能复用已完成的片段。"""
+        with cache_lock:
+            snapshot = dict(used_cache)
         for directory in (cache_root, DUB_DIR):
             try:
-                _save_tts_manifest(directory, voice_key, used_cache)
+                _save_tts_manifest(directory, voice_key, snapshot)
             except OSError as error:  # noqa: BLE001 - 缓存写失败不应中断配音
                 log(f"[warn] 写入 TTS 缓存失败：{type(error).__name__}: {error}")
 
@@ -987,74 +1281,171 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     try:
         # 暂停：在启动引擎前也能停住；停止：直接抛 StopTask（还没开始合成，无损失）
         eu.check_cancel()
-        if need_tts:
-            provider.start()
-        else:
-            log("TTS 缓存全部命中，跳过配音引擎启动")
         durations: List[float] = []
         trimmed_paths: List[Path] = []
         clip_gains: List[float] = []
-        for index, group in enumerate(groups):
-            # 暂停时在这里阻塞、停止时抛 StopTask：当前这一句已经合成完（上一轮），
-            # 所以“暂停/停止”都表现为「做完当前这句再停」；已完成的片段会在
-            # finally 里落盘到 TTS 缓存，下次继续时直接复用，不会重配。
-            eu.check_cancel()
-            text = _tts_text(str(group["Translation"]))
-            raw = DUB_DIR / f"clip_{index:04d}.wav"
-            window = max(0.05, float(group["end"]) - float(group["start"]))
-            key = _tts_cache_key(text, voice_key)
-            cached = cache.get(key)
-            if cached:
-                entry, source_root = cached
-                source_clip = Path(source_root) / "clips" / str(entry.get("clip") or "")
-                if source_clip.is_file():
-                    shutil.copy2(source_clip, raw)
-                    duration = float(entry.get("duration") or _audio_duration(raw))
-                    target_clip = clips_dir / f"{key}.wav"
-                    if not target_clip.is_file():
-                        shutil.copy2(raw, target_clip)
-                    _store_cache_clip(cache_root, key, raw)
-                    used_cache[key] = {**entry, "clip": f"{key}.wav", "duration": duration}
-                    cache_hits += 1
-                else:
-                    cached = None
-            if not cached:
-                duration = provider.synthesize_with_retry(
-                    text, Path(voice["audio"]) if voice.get("audio") else None,
-                    reference_text, raw, task=voice.get("task", "TTS"),
-                    ip=voice.get("ip") or None)
-                if duration > max(10.0, window * 3.0):
-                    log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
+
+        if not use_colab:
+            if need_tts:
+                assert provider is not None
+                provider.start()
+                detected_sample_rate = provider.sample_rate or 44100
+            else:
+                log("TTS 缓存全部命中，跳过配音引擎启动")
+            for index, group in enumerate(groups):
+                # 暂停时在这里阻塞、停止时抛 StopTask：当前这一句已经合成完（上一轮），
+                # 所以“暂停/停止”都表现为「做完当前这句再停」；已完成的片段会在
+                # finally 里落盘到 TTS 缓存，下次继续时直接复用，不会重配。
+                eu.check_cancel()
+                text = _tts_text(str(group["Translation"]))
+                raw = DUB_DIR / f"clip_{index:04d}.wav"
+                window = max(0.05, float(group["end"]) - float(group["start"]))
+                key = _tts_cache_key(text, voice_key)
+                cached = cache.get(key)
+                if cached:
+                    entry, source_root = cached
+                    source_clip = Path(source_root) / "clips" / str(entry.get("clip") or "")
+                    if source_clip.is_file():
+                        shutil.copy2(source_clip, raw)
+                        duration = float(entry.get("duration") or _audio_duration(raw))
+                        target_clip = clips_dir / f"{key}.wav"
+                        if not target_clip.is_file():
+                            shutil.copy2(raw, target_clip)
+                        _store_cache_clip(cache_root, key, raw)
+                        used_cache[key] = {**entry, "clip": f"{key}.wav", "duration": duration}
+                        cache_hits += 1
+                    else:
+                        cached = None
+                if not cached:
+                    assert provider is not None
                     duration = provider.synthesize_with_retry(
                         text, Path(voice["audio"]) if voice.get("audio") else None,
                         reference_text, raw, task=voice.get("task", "TTS"),
                         ip=voice.get("ip") or None)
                     if duration > max(10.0, window * 3.0):
-                        raise RuntimeError(
-                            f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
-                        )
-                clip_name = f"{key}.wav"
-                shutil.copy2(raw, clips_dir / clip_name)
-                _store_cache_clip(cache_root, key, raw)
-                used_cache[key] = {"key": key, "text": text, "clip": clip_name,
-                                   "duration": duration}
-            trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
-            trimmed_duration = _trim_edges(raw, trimmed, trim_lead, trim_trail)
-            durations.append(trimmed_duration)
-            trimmed_paths.append(trimmed)
-            measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
-            gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
-            clip_gains.append(gain)
-            if index % 10 == 0:
-                log(f"配音合成 {index + 1}/{len(groups)}：{duration:.2f}s → 裁剪后 "
-                    f"{trimmed_duration:.2f}s"
-                    + ("（缓存）" if cached else "")
-                    + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
-                flush_cache()
-            # 让队列用“已合成组数/总组数”算配音剩余，而不是只靠步骤数。
-            # 留 1% 给最后的对齐/拼轨，避免最后一组刚完成就显示剩余 0。
-            TaskRunner.report_subprogress(
-                min(0.99, (index + 1) / max(1, len(groups))))
+                        log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
+                        duration = provider.synthesize_with_retry(
+                            text, Path(voice["audio"]) if voice.get("audio") else None,
+                            reference_text, raw, task=voice.get("task", "TTS"),
+                            ip=voice.get("ip") or None)
+                        if duration > max(10.0, window * 3.0):
+                            raise RuntimeError(
+                                f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
+                            )
+                    clip_name = f"{key}.wav"
+                    shutil.copy2(raw, clips_dir / clip_name)
+                    _store_cache_clip(cache_root, key, raw)
+                    used_cache[key] = {"key": key, "text": text, "clip": clip_name,
+                                       "duration": duration}
+                trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
+                trimmed_duration = _trim_edges(raw, trimmed, trim_lead, trim_trail)
+                durations.append(trimmed_duration)
+                trimmed_paths.append(trimmed)
+                measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
+                gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
+                clip_gains.append(gain)
+                if index % 10 == 0:
+                    log(f"配音合成 {index + 1}/{len(groups)}：{duration:.2f}s → 裁剪后 "
+                        f"{trimmed_duration:.2f}s"
+                        + ("（缓存）" if cached else "")
+                        + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
+                    flush_cache()
+                TaskRunner.report_subprogress(
+                    min(0.99, (index + 1) / max(1, len(groups))))
+        else:
+            pending_jobs: List[TTSJob] = []
+            raw_paths: List[Path] = []
+            for index, group in enumerate(groups):
+                text = _tts_text(str(group["Translation"]))
+                raw = DUB_DIR / f"clip_{index:04d}.wav"
+                raw_paths.append(raw)
+                window = max(0.05, float(group["end"]) - float(group["start"]))
+                key = _tts_cache_key(text, voice_key)
+                cached = cache.get(key)
+                if cached:
+                    entry, source_root = cached
+                    source_clip = Path(source_root) / "clips" / str(entry.get("clip") or "")
+                    if source_clip.is_file():
+                        shutil.copy2(source_clip, raw)
+                        duration = float(entry.get("duration") or _audio_duration(raw))
+                        target_clip = clips_dir / f"{key}.wav"
+                        if not target_clip.is_file():
+                            shutil.copy2(raw, target_clip)
+                        _store_cache_clip(cache_root, key, raw)
+                        used_cache[key] = {**entry, "clip": f"{key}.wav", "duration": duration}
+                        cache_hits += 1
+                        continue
+                is_numeric = prefer_numeric_remote and needs_remote_text_norm(text)
+                if is_numeric:
+                    numeric_remote_count += 1
+                pending_jobs.append(
+                    TTSJob(
+                        index=len(pending_jobs),
+                        text=text,
+                        window=window,
+                        cache_key=key,
+                        output_path=raw,
+                        prefer_remote=is_numeric,
+                    )
+                )
+
+            if not pending_jobs:
+                log("TTS 缓存全部命中，跳过本地与 Colab 引擎启动")
+            else:
+                log(f"任务调度：共 {len(pending_jobs)} 组待合成"
+                    + (f"（其中 {numeric_remote_count} 组含数字/符号，优先派往 Colab Linux）"
+                       if prefer_numeric_remote and numeric_remote_count else ""))
+                completed_counter = {"n": 0}
+
+                def on_job_done(job: TTSJob) -> None:
+                    clip_name = f"{job.cache_key}.wav"
+                    with cache_lock:
+                        shutil.copy2(job.output_path, clips_dir / clip_name)
+                        _store_cache_clip(cache_root, job.cache_key, job.output_path)
+                        used_cache[job.cache_key] = {
+                            "key": job.cache_key,
+                            "text": job.text,
+                            "clip": clip_name,
+                            "duration": job.duration,
+                        }
+                        completed_counter["n"] += 1
+                        done_now = completed_counter["n"]
+                    if done_now % 10 == 0 or done_now == len(pending_jobs):
+                        flush_cache()
+
+                detected_sample_rate, worker_stats = _synthesize_distributed(
+                    jobs=pending_jobs,
+                    voice=voice,
+                    reference_text=reference_text,
+                    use_local=use_local,
+                    local_provider=provider,
+                    colab_count=colab_count,
+                    colab_variant=colab_variant,
+                    colab_accelerator=colab_accelerator,
+                    colab_shape=colab_shape,
+                    colab_git_url=colab_git_url,
+                    colab_startup_timeout=colab_startup_timeout,
+                    colab_request_timeout=colab_request_timeout,
+                    prefer_numeric_remote=prefer_numeric_remote,
+                    total_groups=len(groups),
+                    initial_done=cache_hits,
+                    on_job_done=on_job_done,
+                    log=log,
+                )
+                if worker_stats:
+                    summary = "，".join(f"{k}: {v} 句" for k, v in sorted(worker_stats.items()))
+                    log(f"算力分工统计：{summary}")
+
+            for index, raw in enumerate(raw_paths):
+                eu.check_cancel()
+                trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
+                trimmed_duration = _trim_edges(raw, trimmed, trim_lead, trim_trail)
+                durations.append(trimmed_duration)
+                trimmed_paths.append(trimmed)
+                measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
+                gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
+                clip_gains.append(gain)
+
         if cache_hits:
             log(f"TTS 复用：{cache_hits}/{len(groups)} 组未变，跳过合成")
         scheduled = _schedule_timing(groups, durations, max_speedup, video_duration)
@@ -1069,12 +1460,13 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
             f"最大偏移 {max((abs(item['drift']) for item in scheduled), default=0.0):.2f}s")
     finally:
         flush_cache()
-        provider.close()
+        if provider is not None:
+            provider.close()
 
     adjusted = _adjust_subtitles(groups, scheduled)
     _write_srt(adjusted, DUB_DIR / "dub.srt")
     eu.check_cancel()  # 拼接整轨前也可暂停/停止（此时所有片段都已缓存）
-    sample_rate = provider.sample_rate or 44100
+    sample_rate = (provider.sample_rate if provider is not None else None) or detected_sample_rate or 44100
     dub_wav = DUB_DIR / "dub.wav"
     total = _assemble(scheduled, sample_rate, dub_wav)
     track_lufs: Optional[float] = None
@@ -1089,6 +1481,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     (DUB_DIR / "dubbing.json").write_text(json.dumps({
         "groups": len(groups), "rows": len(adjusted), "duration": total,
         "max_drift": max((abs(item["drift"]) for item in scheduled), default=0.0),
+        "execution_mode": execution_mode,
+        "colab_model": colab_variant if use_colab else None,
+        "worker_stats": worker_stats,
+        "numeric_remote_count": numeric_remote_count,
         "loudness": {"mode": loudness_mode,
                      "clip_target": target_lufs,
                      "track_target": target_lufs,
