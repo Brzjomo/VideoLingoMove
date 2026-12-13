@@ -35,6 +35,31 @@ class TestTaskRunnerProgress(unittest.TestCase):
             runner.stop()
             runner.wait(2)
 
+    def test_subprogress_meta_resets_across_steps(self):
+        seen_in_second = {}
+        gate = threading.Event()
+
+        def first():
+            TaskRunner.report_subprogress(0.4, meta={"phase": "synthesizing", "pending_done": 4})
+            self.assertEqual(runner.subprogress_meta.get("phase"), "synthesizing")
+            gate.set()
+
+        def second():
+            gate.wait(2)
+            seen_in_second["meta"] = dict(runner.subprogress_meta)
+            TaskRunner.report_subprogress(0.5)  # single-arg backward compat
+            seen_in_second["sub"] = runner.subprogress
+
+        runner = TaskRunner()
+        runner.start([("first", first), ("second", second)])
+        try:
+            self.assertTrue(runner.wait(5))
+            self.assertEqual(seen_in_second["meta"], {})
+            self.assertAlmostEqual(seen_in_second["sub"], 0.5)
+        finally:
+            runner.stop()
+            runner.wait(2)
+
 
     def test_last_step_still_below_100(self):
         started = threading.Event()
@@ -58,6 +83,31 @@ class TestTaskRunnerProgress(unittest.TestCase):
             self.assertEqual(runner.progress, 1.0)
         finally:
             release.set()
+            runner.stop()
+            runner.wait(2)
+
+    def test_subprogress_meta_resets_across_steps(self):
+        seen_in_second = {}
+        gate = threading.Event()
+
+        def first():
+            TaskRunner.report_subprogress(0.4, meta={"phase": "synthesizing", "pending_done": 4})
+            self.assertEqual(runner.subprogress_meta.get("phase"), "synthesizing")
+            gate.set()
+
+        def second():
+            gate.wait(2)
+            seen_in_second["meta"] = dict(runner.subprogress_meta)
+            TaskRunner.report_subprogress(0.5)  # single-arg backward compat
+            seen_in_second["sub"] = runner.subprogress
+
+        runner = TaskRunner()
+        runner.start([("first", first), ("second", second)])
+        try:
+            self.assertTrue(runner.wait(5))
+            self.assertEqual(seen_in_second["meta"], {})
+            self.assertAlmostEqual(seen_in_second["sub"], 0.5)
+        finally:
             runner.stop()
             runner.wait(2)
 

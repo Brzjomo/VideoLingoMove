@@ -514,6 +514,8 @@ class ColabWorkerSlot:
         self.gpu_name: str = self.accelerator
         self.completed_jobs: int = 0
         self.started_at: float = 0.0
+        self.last_boot_seconds: float = 0.0
+        self.boot_count: int = 0
         self._synced_voices: set[str] = set()
         self._exec_lock = threading.Lock()
         self._script_loaded: bool = False
@@ -528,6 +530,7 @@ class ColabWorkerSlot:
                 return
             self.status = "starting"
             self.last_error = ""
+            boot_t0 = time.monotonic()
             if self.started_at <= 0:
                 self.started_at = time.time()
             try:
@@ -618,6 +621,8 @@ class ColabWorkerSlot:
                 self.fst_normalization = bool(payload.get("fst_normalization"))
                 self.gpu_name = str(payload.get("gpu") or self.gpu_name)
                 self.status = "ready"
+                self.last_boot_seconds = max(0.0, time.monotonic() - boot_t0)
+                self.boot_count += 1
                 fst_note = "pynini FST 完整正则化已开启" if self.fst_normalization else "仅正则文本清理"
                 self.log(
                     f"[{self.slot_id}] Colab 就绪（{self.gpu_name} / {self.model_variant} / {fst_note}）"

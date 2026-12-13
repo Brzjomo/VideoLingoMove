@@ -575,6 +575,40 @@ def main() -> int:
                     is_last_step=True)
                 assert abs(dub_remaining - 200 * 0.593 / 0.407) < 1.0, dub_remaining
 
+                # 分阶段与实时遥测：启动阶段不会炸表；滑动窗口遥测优先使用实时并发速率
+                stages = {
+                    "asr": 200.0,
+                    "translate": 30.0,
+                    "dubbing": 800.0,
+                    "dubbing_boot": 45.0,
+                    "dubbing_synth": 700.0,
+                    "dubbing_post": 55.0,
+                }
+                asr_rem = window._current_remaining(
+                    1030, 50, 0.08, step_elapsed=50, step_label="转录（ASR）", stages=stages)
+                assert abs(asr_rem - (150.0 + 30.0 + 800.0)) < 1.0, asr_rem
+                boot_rem = window._current_remaining(
+                    1030, 350, 0.85, step_elapsed=120, step_label="配音（副音轨）",
+                    stages=stages, subprogress_meta={"phase": "booting"})
+                assert abs(boot_rem - (700.0 + 55.0)) < 1.0, boot_rem
+                synth_rem = window._current_remaining(
+                    1030, 450, 0.92, step_elapsed=200, step_label="配音（副音轨）",
+                    stages=stages, subprogress_meta={
+                        "phase": "synthesizing",
+                        "pending_done": 10,
+                        "remaining_chars": 1000,
+                        "total_pending_chars": 2000,
+                        "recent_chars_per_sec": 5.0,
+                    })
+                assert abs(synth_rem - (200.0 + 55.0)) < 1.0, synth_rem
+
+                # open_colab 保存后应触发未完成项重估
+                with mock.patch("app.colab_settings.ColabManagerDialog") as colab_dlg, \
+                        mock.patch.object(window, "_reestimate_pending") as reest:
+                    colab_dlg.return_value.exec.return_value = True
+                    window.open_colab()
+                assert reest.called, "Colab 设置保存后应重估队列"
+
                 videos = Path(tmp) / "videos"
                 videos.mkdir()
                 (videos / "new.mp4").write_bytes(b"x")

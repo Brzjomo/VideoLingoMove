@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import threading
-import hashlib
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -884,6 +886,64 @@ def _load_tts_cache(cache_root: Path, cache_dir: Optional[Path],
     return merged
 
 
+def _clean_char_count(text: str) -> int:
+    return len(re.sub(r"\s+", "", str(text or "")))
+
+
+class _RecentThroughputTracker:
+    """线程安全的滑动窗口吞吐追踪器：用窗口墙钟跨度反映单卡/多卡合并吞吐（字/秒）。"""
+
+    def __init__(self, total_chars: int, total_jobs: int) -> None:
+        self._lock = threading.Lock()
+        self._total_chars = max(0, int(total_chars))
+        self._total_jobs = max(0, int(total_jobs))
+        self._completed_jobs = 0
+        self._completed_chars = 0
+        self._events: deque[tuple[float, float, int]] = deque(maxlen=48)
+
+    def record(self, chars: int, started_at: float, finished_at: float) -> tuple[int, int, float]:
+        chars = max(0, int(chars))
+        started_at = float(started_at)
+        finished_at = max(started_at, float(finished_at))
+        with self._lock:
+            self._completed_jobs += 1
+            self._completed_chars += chars
+            self._events.append((started_at, finished_at, chars))
+            rate = self._recent_rate_locked(now=finished_at)
+            rem_chars = max(0, self._total_chars - self._completed_chars)
+            return self._completed_jobs, rem_chars, rate
+
+    def _recent_rate_locked(
+        self,
+        *,
+        now: float,
+        window_seconds: float = 90.0,
+        min_samples: int = 2,
+    ) -> float:
+        if len(self._events) < min_samples:
+            return 0.0
+        cutoff = now - window_seconds
+        recent = [ev for ev in self._events if ev[1] >= cutoff]
+        if len(recent) < min_samples:
+            recent = list(self._events)[-min_samples:]
+        if len(recent) > 12:
+            recent = recent[-12:]
+        earliest = min(ev[0] for ev in recent)
+        latest = max(ev[1] for ev in recent)
+        span = max(0.5, latest - earliest)
+        chars_sum = sum(ev[2] for ev in recent)
+        if chars_sum <= 0:
+            return 0.0
+        return chars_sum / span
+
+    def snapshot(self) -> tuple[int, int, int, float]:
+        with self._lock:
+            now = time.monotonic()
+            rem = max(0, self._total_chars - self._completed_chars)
+            rate = self._recent_rate_locked(now=now)
+            return self._completed_jobs, self._completed_chars, rem, rate
+
+
 def _synthesize_distributed(
     *,
     jobs: List[TTSJob],
@@ -903,6 +963,7 @@ def _synthesize_distributed(
     initial_done: int,
     on_job_done: Callable[[TTSJob], None],
     log: Callable[[str], None],
+    telemetry_out: Optional[Dict[str, Any]] = None,
 ) -> tuple[int, Dict[str, int]]:
     """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
     from .colab_pool import get_colab_pool
@@ -925,6 +986,54 @@ def _synthesize_distributed(
     for rid in remote_ids:
         scheduler.register_worker(rid, "remote", "STARTING")
 
+    job_chars_list = [_clean_char_count(job.text) for job in jobs]
+    total_pending_chars = sum(job_chars_list)
+    expected_workers = (1 if (use_local and local_provider is not None) else 0) + max(0, int(colab_count))
+    tracker = _RecentThroughputTracker(total_pending_chars, len(jobs))
+    telem_lock = threading.Lock()
+    telem: Dict[str, Any] = {
+        "local_boot_seconds": 0.0,
+        "colab_boot_seconds": 0.0,
+        "colab_cold_slots": 0,
+        "local_synth_seconds": 0.0,
+        "local_synth_chars": 0,
+        "local_synth_jobs": 0,
+        "remote_synth_seconds": 0.0,
+        "remote_synth_chars": 0,
+        "remote_synth_jobs": 0,
+        "remote_gpu_stats": {},
+        "pending_jobs": len(jobs),
+        "pending_chars": total_pending_chars,
+    }
+
+    def active_worker_count() -> int:
+        with scheduler._cond:  # noqa: SLF001
+            return sum(
+                1 for w in scheduler._workers.values()  # noqa: SLF001
+                if w.get("state") in ("READY", "BUSY")
+            )
+
+    def report_progress_meta(phase: str) -> None:
+        done_jobs, completed_chars, rem_chars, recent_rate = tracker.snapshot()
+        fraction = min(0.99, (initial_done + done_jobs) / max(1, total_groups))
+        TaskRunner.report_subprogress(
+            fraction,
+            meta={
+                "phase": phase,
+                "pending_done": done_jobs,
+                "pending_total": len(jobs),
+                "completed_chars": completed_chars,
+                "remaining_chars": rem_chars,
+                "total_pending_chars": total_pending_chars,
+                "recent_chars_per_sec": round(recent_rate, 3),
+                "active_workers": active_worker_count(),
+                "expected_workers": expected_workers,
+                "cache_hits": initial_done,
+            },
+        )
+
+    report_progress_meta("booting")
+
     sample_rates: List[int] = []
     sr_lock = threading.Lock()
     threads: List[threading.Thread] = []
@@ -944,7 +1053,11 @@ def _synthesize_distributed(
         assert local_provider is not None
         try:
             eu.check_cancel()
+            boot_t0 = time.monotonic()
             local_provider.start()
+            boot_dt = max(0.0, time.monotonic() - boot_t0)
+            with telem_lock:
+                telem["local_boot_seconds"] = round(boot_dt, 3)
             with sr_lock:
                 sample_rates.append(local_provider.sample_rate or 44100)
             scheduler.set_worker_state("local", "READY")
@@ -955,6 +1068,7 @@ def _synthesize_distributed(
                     break
                 scheduler.set_worker_state("local", "BUSY")
                 try:
+                    t0 = time.monotonic()
                     duration = local_provider.synthesize_with_retry(
                         job.text,
                         Path(voice["audio"]) if voice.get("audio") else None,
@@ -981,13 +1095,18 @@ def _synthesize_distributed(
                                 retryable=False,
                             )
                             break
+                    t1 = time.monotonic()
                     job.duration = float(duration)
                     on_job_done(job)
                     scheduler.report_success("local", job.index, duration)
                     log_job_completed("local", job, duration)
-                    TaskRunner.report_subprogress(
-                        min(0.99, (initial_done + scheduler.completed_count()) / max(1, total_groups))
-                    )
+                    jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
+                    with telem_lock:
+                        telem["local_synth_seconds"] = round(telem["local_synth_seconds"] + max(0.0, t1 - t0), 3)
+                        telem["local_synth_chars"] += jchars
+                        telem["local_synth_jobs"] += 1
+                    tracker.record(jchars, t0, t1)
+                    report_progress_meta("synthesizing")
                 except StopTask as exc:
                     scheduler.abort(exc)
                     break
@@ -1016,8 +1135,26 @@ def _synthesize_distributed(
             except Exception:
                 pass
 
+    pool = get_colab_pool()
+    pre_warm_ids: set[str] = set()
+    try:
+        for snap in getattr(pool, "snapshot", lambda: [])() or ():
+            if isinstance(snap, dict) and snap.get("status") in ("ready", "busy") and snap.get("slot_id"):
+                pre_warm_ids.add(str(snap["slot_id"]))
+    except Exception:
+        pre_warm_ids = set()
+    acquire_t0 = time.monotonic()
+
     def spawn_remote_worker(slot) -> None:
         wid = slot.slot_id
+        gpu_key = str(getattr(slot, "gpu_name", "") or getattr(slot, "accelerator", "") or colab_accelerator or "GPU").upper()
+        if wid not in pre_warm_ids:
+            slot_boot = float(getattr(slot, "last_boot_seconds", 0.0) or 0.0)
+            if slot_boot <= 0.0:
+                slot_boot = max(0.0, time.monotonic() - acquire_t0)
+            with telem_lock:
+                telem["colab_cold_slots"] += 1
+                telem["colab_boot_seconds"] = round(max(telem["colab_boot_seconds"], slot_boot), 3)
         with sr_lock:
             sample_rates.append(slot.sample_rate or 44100)
         scheduler.register_worker(wid, "remote", "READY")
@@ -1031,6 +1168,7 @@ def _synthesize_distributed(
                         break
                     scheduler.set_worker_state(wid, "BUSY")
                     try:
+                        t0 = time.monotonic()
                         duration = slot.synthesize(
                             job.text,
                             voice,
@@ -1053,14 +1191,26 @@ def _synthesize_distributed(
                                     retryable=False,
                                 )
                                 break
+                        t1 = time.monotonic()
                         job.duration = float(duration)
                         on_job_done(job)
                         scheduler.report_success(wid, job.index, duration)
                         log_job_completed(wid, job, duration)
                         consecutive_failures = 0
-                        TaskRunner.report_subprogress(
-                            min(0.99, (initial_done + scheduler.completed_count()) / max(1, total_groups))
-                        )
+                        jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
+                        dt = max(0.0, t1 - t0)
+                        with telem_lock:
+                            telem["remote_synth_seconds"] = round(telem["remote_synth_seconds"] + dt, 3)
+                            telem["remote_synth_chars"] += jchars
+                            telem["remote_synth_jobs"] += 1
+                            gstat = telem["remote_gpu_stats"].setdefault(
+                                gpu_key, {"seconds": 0.0, "chars": 0, "jobs": 0}
+                            )
+                            gstat["seconds"] = round(float(gstat["seconds"]) + dt, 3)
+                            gstat["chars"] = int(gstat["chars"]) + jchars
+                            gstat["jobs"] = int(gstat["jobs"]) + 1
+                        tracker.record(jchars, t0, t1)
+                        report_progress_meta("synthesizing")
                     except StopTask as exc:
                         scheduler.abort(exc)
                         break
@@ -1105,7 +1255,6 @@ def _synthesize_distributed(
             threads.append(local_thread)
         local_thread.start()
 
-    pool = get_colab_pool()
     pool.mark_busy()
     try:
         try:
@@ -1164,6 +1313,9 @@ def _synthesize_distributed(
         raise RuntimeError(
             f"配音未完成：仅完成 {scheduler.completed_count()}/{len(jobs)} 组（本地与 Colab 算力均已中止）"
         )
+    if telemetry_out is not None:
+        with telem_lock:
+            telemetry_out.update(telem)
     return (sample_rates[0] if sample_rates else 44100), scheduler.worker_stats()
 
 
@@ -1298,6 +1450,29 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     worker_stats: Dict[str, int] = {}
     numeric_remote_count = 0
     detected_sample_rate = 44100
+    total_chars = sum(_clean_char_count(str(group["Translation"])) for group in groups)
+    telemetry: Dict[str, Any] = {
+        "execution_mode": execution_mode,
+        "local_variant": local_variant,
+        "colab_variant": colab_variant if use_colab else None,
+        "colab_accelerator": colab_accelerator if use_colab else None,
+        "colab_count": colab_count if use_colab else 0,
+        "local_boot_seconds": 0.0,
+        "colab_boot_seconds": 0.0,
+        "colab_cold_slots": 0,
+        "local_synth_seconds": 0.0,
+        "local_synth_chars": 0,
+        "local_synth_jobs": 0,
+        "remote_synth_seconds": 0.0,
+        "remote_synth_chars": 0,
+        "remote_synth_jobs": 0,
+        "remote_gpu_stats": {},
+        "post_seconds": 0.0,
+        "pending_jobs": 0,
+        "pending_chars": 0,
+        "total_chars": total_chars,
+        "cache_hits": 0,
+    }
 
     def flush_cache() -> None:
         """增量落盘 TTS 缓存：长时间合成中途崩溃也能复用已完成的片段。"""
@@ -1323,9 +1498,38 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         clip_gains: List[float] = []
 
         if not use_colab:
+            pending_total = 0
+            pending_total_chars = 0
+            for group in groups:
+                text = _tts_text(str(group["Translation"]))
+                key = _tts_cache_key(text, voice_key)
+                if key not in cache:
+                    pending_total += 1
+                    pending_total_chars += _clean_char_count(text)
+            telemetry["pending_jobs"] = pending_total
+            telemetry["pending_chars"] = pending_total_chars
+            local_tracker = _RecentThroughputTracker(pending_total_chars, pending_total)
+            local_pre_hits = len(groups) - pending_total
+            TaskRunner.report_subprogress(
+                min(0.99, local_pre_hits / max(1, len(groups))),
+                meta={
+                    "phase": "booting" if need_tts else "synthesizing",
+                    "pending_done": 0,
+                    "pending_total": pending_total,
+                    "completed_chars": 0,
+                    "remaining_chars": pending_total_chars,
+                    "total_pending_chars": pending_total_chars,
+                    "recent_chars_per_sec": 0.0,
+                    "active_workers": 0,
+                    "expected_workers": 1,
+                    "cache_hits": local_pre_hits,
+                },
+            )
             if need_tts:
                 assert provider is not None
+                boot_t0 = time.monotonic()
                 provider.start()
+                telemetry["local_boot_seconds"] = round(max(0.0, time.monotonic() - boot_t0), 3)
                 detected_sample_rate = provider.sample_rate or 44100
             else:
                 log("TTS 缓存全部命中，跳过配音引擎启动")
@@ -1355,6 +1559,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                         cached = None
                 if not cached:
                     assert provider is not None
+                    synth_t0 = time.monotonic()
                     duration = provider.synthesize_with_retry(
                         text, Path(voice["audio"]) if voice.get("audio") else None,
                         reference_text, raw, task=voice.get("task", "TTS"),
@@ -1369,11 +1574,20 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                             raise RuntimeError(
                                 f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
                             )
+                    synth_t1 = time.monotonic()
+                    jchars = _clean_char_count(text)
+                    telemetry["local_synth_seconds"] = round(
+                        telemetry["local_synth_seconds"] + max(0.0, synth_t1 - synth_t0), 3
+                    )
+                    telemetry["local_synth_chars"] += jchars
+                    telemetry["local_synth_jobs"] += 1
+                    local_tracker.record(jchars, synth_t0, synth_t1)
                     clip_name = f"{key}.wav"
                     shutil.copy2(raw, clips_dir / clip_name)
                     _store_cache_clip(cache_root, key, raw)
                     used_cache[key] = {"key": key, "text": text, "clip": clip_name,
                                        "duration": duration}
+                post_clip_t0 = time.monotonic()
                 trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
                 trimmed_duration = _trim_edges(raw, trimmed, trim_lead, trim_trail)
                 durations.append(trimmed_duration)
@@ -1381,6 +1595,9 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                 measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
                 gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
                 clip_gains.append(gain)
+                telemetry["post_seconds"] = round(
+                    telemetry["post_seconds"] + max(0.0, time.monotonic() - post_clip_t0), 3
+                )
                 if not cached:
                     log(
                         f"[本地] 完成第 {index + 1} 组配音（{duration:.2f}s → 裁剪后 "
@@ -1394,8 +1611,22 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                         + (f"，响度 {measured:.1f} LUFS，补 {gain:+.1f}dB" if measured is not None else ""))
                 if index % 10 == 0:
                     flush_cache()
+                done_jobs, completed_chars, rem_chars, recent_rate = local_tracker.snapshot()
                 TaskRunner.report_subprogress(
-                    min(0.99, (index + 1) / max(1, len(groups))))
+                    min(0.99, (index + 1) / max(1, len(groups))),
+                    meta={
+                        "phase": "synthesizing",
+                        "pending_done": done_jobs,
+                        "pending_total": pending_total,
+                        "completed_chars": completed_chars,
+                        "remaining_chars": rem_chars,
+                        "total_pending_chars": pending_total_chars,
+                        "recent_chars_per_sec": round(recent_rate, 3),
+                        "active_workers": 1,
+                        "expected_workers": 1,
+                        "cache_hits": cache_hits,
+                    },
+                )
         else:
             pending_jobs: List[TTSJob] = []
             raw_paths: List[Path] = []
@@ -1434,6 +1665,9 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     )
                 )
 
+            telemetry["cache_hits"] = cache_hits
+            telemetry["pending_jobs"] = len(pending_jobs)
+            telemetry["pending_chars"] = sum(_clean_char_count(job.text) for job in pending_jobs)
             if not pending_jobs:
                 log("TTS 缓存全部命中，跳过本地与 Colab 引擎启动")
             else:
@@ -1476,11 +1710,13 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     initial_done=cache_hits,
                     on_job_done=on_job_done,
                     log=log,
+                    telemetry_out=telemetry,
                 )
                 if worker_stats:
                     summary = "，".join(f"{k}: {v} 句" for k, v in sorted(worker_stats.items()))
                     log(f"算力分工统计：{summary}")
 
+            post_dist_t0 = time.monotonic()
             for index, raw in enumerate(raw_paths):
                 eu.check_cancel()
                 trimmed = DUB_DIR / f"clip_{index:04d}_trim.wav"
@@ -1490,15 +1726,43 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                 measured = _measure_clip_loudness(trimmed) if target_lufs is not None else None
                 gain = _loudness_gain(measured, target_lufs) if measured is not None else 0.0
                 clip_gains.append(gain)
+                if index % 10 == 0 or index + 1 == len(raw_paths):
+                    TaskRunner.report_subprogress(
+                        0.99,
+                        meta={
+                            "phase": "post",
+                            "post_done": index + 1,
+                            "post_total": len(raw_paths) * 2,
+                            "cache_hits": cache_hits,
+                        },
+                    )
+            telemetry["post_seconds"] = round(
+                telemetry["post_seconds"] + max(0.0, time.monotonic() - post_dist_t0), 3
+            )
 
+        telemetry["cache_hits"] = cache_hits
         if cache_hits:
             log(f"TTS 复用：{cache_hits}/{len(groups)} 组未变，跳过合成")
+        post_fit_t0 = time.monotonic()
         scheduled = _schedule_timing(groups, durations, max_speedup, video_duration)
         for index, (trimmed, timing) in enumerate(zip(trimmed_paths, scheduled)):
             eu.check_cancel()  # 变速/对齐阶段也能暂停（每段十几毫秒，检查点很细）
             fitted = DUB_DIR / f"clip_{index:04d}_fit.wav"
             _fit_audio(trimmed, fitted, timing["ratio"], clip_gains[index])
             timing["audio"] = str(fitted)
+            if index % 15 == 0 or index + 1 == len(trimmed_paths):
+                TaskRunner.report_subprogress(
+                    0.99,
+                    meta={
+                        "phase": "post",
+                        "post_done": len(groups) + index + 1,
+                        "post_total": max(1, len(groups) * 2),
+                        "cache_hits": cache_hits,
+                    },
+                )
+        telemetry["post_seconds"] = round(
+            telemetry["post_seconds"] + max(0.0, time.monotonic() - post_fit_t0), 3
+        )
         changed = sum(1 for item in scheduled if item["ratio"] > 1.0001)
         mean_ratio = sum(item["ratio"] for item in scheduled) / max(1, len(scheduled))
         log(f"配音对齐：{len(groups)} 组，{changed} 组需变速；平均 {mean_ratio:.2f}×，"
@@ -1508,6 +1772,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         if provider is not None:
             provider.close()
 
+    post_tail_t0 = time.monotonic()
     adjusted = _adjust_subtitles(groups, scheduled)
     _write_srt(adjusted, DUB_DIR / "dub.srt")
     eu.check_cancel()  # 拼接整轨前也可暂停/停止（此时所有片段都已缓存）
@@ -1523,7 +1788,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
             track_lufs = _measure_loudness(dub_wav)
             log(f"响度：整轨 {before:.1f} → {track_lufs if track_lufs is not None else before + gain:.1f} LUFS"
                 f"（补 {gain:+.1f}dB，目标 {target_lufs:.1f}）")
-    (DUB_DIR / "dubbing.json").write_text(json.dumps({
+    telemetry["post_seconds"] = round(
+        telemetry["post_seconds"] + max(0.0, time.monotonic() - post_tail_t0), 3
+    )
+    dubbing_payload = {
         "groups": len(groups), "rows": len(adjusted), "duration": total,
         "max_drift": max((abs(item["drift"]) for item in scheduled), default=0.0),
         "execution_mode": execution_mode,
@@ -1539,22 +1807,42 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                   "replaces": plan["replaces"],
                   "dropped_track": plan["dropped_track"],
                   "source_tracks": len(tracks)},
+        "telemetry": telemetry,
         "items": scheduled,
-    }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    }
+    (DUB_DIR / "dubbing.json").write_text(
+        json.dumps(dubbing_payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
 
     overwrite = (bool(load_key_or("dubbing.overwrite_source", False))
                  if overwrite is None else bool(overwrite))
     eu.check_cancel()  # 写回视频前最后一道闸：避免暂停后仍改动源文件
+    mux_t0 = time.monotonic()
     if overwrite:
         # 先写临时文件再替换，避免 ffmpeg 读写同一路径
         output = Path(media).with_suffix(".dubbing_tmp.mp4")
         _mux(final_video, dub_wav, output, tracks, plan)
         os.replace(output, Path(media))
+        telemetry["post_seconds"] = round(
+            telemetry["post_seconds"] + max(0.0, time.monotonic() - mux_t0), 3
+        )
+        (DUB_DIR / "dubbing.json").write_text(
+            json.dumps(dubbing_payload, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
         log(f"配音已写入第 {plan['slot']} 音轨：{media}（总时长 {total:.1f}s）")
         return Path(media)
     output = Path("output") / f"{Path(media).stem}.mp4"
     if output.resolve() == Path(media).resolve():
         output = Path("output") / f"{Path(media).stem}_voiced.mp4"
     _mux(final_video, dub_wav, output, tracks, plan)
+    telemetry["post_seconds"] = round(
+        telemetry["post_seconds"] + max(0.0, time.monotonic() - mux_t0), 3
+    )
+    (DUB_DIR / "dubbing.json").write_text(
+        json.dumps(dubbing_payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
     log(f"配音已写入第 {plan['slot']} 音轨：{output}（总时长 {total:.1f}s）")
     return output

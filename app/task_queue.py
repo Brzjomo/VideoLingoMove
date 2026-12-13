@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List
 
@@ -51,11 +51,13 @@ class QueueItem:
     duration: float = 0.0
     chars: int = 0
     chars_source: str = ""
+    trans_chars: int = 0
     estimate: float = 0.0
     estimate_low: float = 0.0
     estimate_high: float = 0.0
     estimate_note: str = ""
     estimate_ready: bool = False
+    estimate_stages: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -68,6 +70,7 @@ class QueueItem:
         if status not in STATUS_LABELS:
             status = PENDING
         estimate = float(data.get("estimate") or 0)
+        stages = data.get("estimate_stages")
         return cls(
             path=str(data.get("path", "")),
             status=status,
@@ -78,11 +81,13 @@ class QueueItem:
             duration=float(data.get("duration") or 0),
             chars=int(data.get("chars") or 0),
             chars_source=str(data.get("chars_source", "")),
+            trans_chars=int(data.get("trans_chars") or 0),
             estimate=estimate,
             estimate_low=float(data.get("estimate_low") or 0),
             estimate_high=float(data.get("estimate_high") or 0),
             estimate_note=str(data.get("estimate_note", "")),
             estimate_ready=bool(data.get("estimate_ready", estimate > 0)),
+            estimate_stages=dict(stages) if isinstance(stages, dict) else {},
         )
 
 

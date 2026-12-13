@@ -309,9 +309,11 @@ class TestRunTaskEstimateData(unittest.TestCase):
             result_dir = root / "results" / "clip"
             result_dir.mkdir(parents=True)
             seen = []
+            seen_trans = []
 
             def fake_step():
                 (workspace / "src.srt").write_text("你好\n", encoding="utf-8")
+                (workspace / "trans.srt").write_text("译文\n", encoding="utf-8")
 
             with mock.patch.object(engine, "build_steps",
                                    return_value=[("转录（ASR）", fake_step)]), \
@@ -324,23 +326,27 @@ class TestRunTaskEstimateData(unittest.TestCase):
                     mock.patch("core.step1_input.probe_duration",
                                return_value=321.0), \
                     mock.patch("app.duration_estimate.srt_text_chars",
-                               return_value=123), \
+                               side_effect=[123, 56]), \
                     mock.patch("app.duration_estimate.current_profile",
                                return_value={"dubbing": False}), \
                     mock.patch("app.duration_estimate.record_completion") as record:
                 result = engine.run_task(
                     video, workspace=str(workspace), log=lambda message: None,
-                    on_text=lambda duration, chars: seen.append((duration, chars)))
+                    on_text=lambda duration, chars: seen.append((duration, chars)),
+                    on_trans_text=lambda duration, chars, tc: seen_trans.append((duration, chars, tc)))
         self.assertTrue(result.ok, result.error)
         self.assertEqual(result.duration, 321.0)
         self.assertEqual(result.chars, 123)
+        self.assertEqual(result.trans_chars, 56)
         self.assertEqual(seen, [(321.0, 123)])
+        self.assertEqual(seen_trans, [(321.0, 123, 56)])
         self.assertIn("转录（ASR）", result.step_seconds)
         record.assert_called_once()
         kwargs = record.call_args.kwargs
         self.assertEqual(kwargs["seconds"], result.seconds)
         self.assertEqual(kwargs["duration"], 321.0)
         self.assertEqual(kwargs["chars"], 123)
+        self.assertEqual(kwargs["trans_chars"], 56)
         self.assertEqual(kwargs["result_dir"], str(result_dir))
 
 

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import itertools
 import os
 import queue as queue_module
@@ -173,6 +174,9 @@ class QueueWorker(QThread):
                         "label": label,
                         # 步骤内细进度（配音 291/715）；-1 表示当前步骤没有
                         "subprogress": -1.0 if raw is None else float(raw),
+                        "subprogress_meta": dict(getattr(runner, "subprogress_meta", None) or {})
+                        if runner else {},
+                        "step_label": str(label or ""),
                         "step_elapsed": float(getattr(runner, "step_elapsed", 0.0) or 0.0)
                         if runner else 0.0,
                         "step_index": int(getattr(runner, "current_step", -1)) if runner else -1,
@@ -183,9 +187,16 @@ class QueueWorker(QThread):
                     kwargs = dict(progress=progress, log=self.log.emit,
                                   on_runner=self._keep_runner)
                     if self.task is None:
-                        # 只有整条流水线会产出原文 SRT；重新配音任务没有 on_text
+                        # 只有整条流水线会产出原文/译文 SRT；重新配音任务没有
                         kwargs["on_text"] = lambda duration, chars, _index=index: \
                             self.updated.emit(_index, {"duration": duration, "chars": chars})
+                        if self._accepts_kwarg(task, "on_trans_text"):
+                            kwargs["on_trans_text"] = lambda duration, chars, trans_chars, _index=index: \
+                                self.updated.emit(_index, {
+                                    "duration": duration,
+                                    "chars": chars,
+                                    "trans_chars": trans_chars,
+                                })
                     result = task(path, **kwargs)
                     if getattr(result, "skipped", False):
                         status = queue_mod.SKIPPED
@@ -213,6 +224,20 @@ class QueueWorker(QThread):
         finally:
             self._current_index = -1
             self.done.emit()
+
+    @staticmethod
+    def _accepts_kwarg(fn, name: str) -> bool:
+        target = getattr(fn, "side_effect", None)
+        if callable(target):
+            fn = target
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        return (
+            name in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
 
     def _wait_until_runnable(self) -> bool:
         """整批暂停闸门；返回 False 表示整批已被停止。"""
@@ -291,7 +316,8 @@ class DurationWorker(QThread):
         self.start()
 
     def schedule(self, paths, *, known_duration=None, known_chars=None,
-                 reload_model: bool = False, result_dirs=None) -> None:
+                 known_trans_chars=None, reload_model: bool = False,
+                 result_dirs=None) -> None:
         """排入待估算路径；同一路径的“按时长估算”在途时不重复排。
 
         ``result_dirs`` 可选 ``{path: result_dir}``：已有归档的条目直接读
@@ -299,18 +325,20 @@ class DurationWorker(QThread):
         """
         tasks = []
         result_dirs = result_dirs or {}
+        has_known = (known_duration is not None
+                     or known_chars is not None
+                     or known_trans_chars is not None)
         with self._lock:
             generation = self._generation
             for path in paths:
                 path = str(path)
-                if known_duration is None and known_chars is None and path in self._pending:
+                if not has_known and path in self._pending:
                     continue
                 self._pending.add(path)
-                priority = 0 if (known_duration is not None
-                                 or known_chars is not None) else 1
+                priority = 0 if has_known else 1
                 tasks.append((priority, next(self._sequence),
                               (generation, path, known_duration, known_chars,
-                               reload_model, result_dirs.get(path))))
+                               known_trans_chars, reload_model, result_dirs.get(path))))
         for task in tasks:
             self._tasks.put(task)
 
@@ -335,6 +363,7 @@ class DurationWorker(QThread):
 
         model = None
         profile = None
+        warm_slots = 0
         while not self._stop_requested:
             try:
                 _priority, _sequence, task = self._tasks.get(timeout=0.2)
@@ -343,7 +372,7 @@ class DurationWorker(QThread):
             if task is None:
                 break
             (generation, path, known_duration, known_chars,
-             _reload_model, result_dir) = task
+             known_trans_chars, _reload_model, result_dir) = task
             with self._lock:
                 stale = generation < self._generation
             if stale:
@@ -358,10 +387,13 @@ class DurationWorker(QThread):
                     model = duration_estimate.load_model(force=True)
                     # 同一批任务共用一次设置快照，避免每条都重新解析 config.yaml
                     profile = duration_estimate.current_profile()
+                    warm_slots = duration_estimate.live_colab_warm_slots(profile)
                     self._loaded_generation = generation
                 info = duration_estimate.estimate_path(
                     path, model=model, profile=profile,
                     known_duration=known_duration, known_chars=known_chars,
+                    known_trans_chars=known_trans_chars,
+                    warm_colab_slots=warm_slots,
                     result_dir=result_dir)
             except Exception as error:  # noqa: BLE001 - 单个估算失败不能拖垮线程
                 info = {"path": str(path),
@@ -410,6 +442,8 @@ class MainWindow(QMainWindow):
         self._run_paused_total = 0.0
         self._run_paused_since = 0.0
         self._subprogress = -1.0
+        self._subprogress_meta: dict = {}
+        self._step_label = ""
         self._step_elapsed = 0.0
         self._step_index = -1
         self._total_steps = 0
@@ -1158,6 +1192,11 @@ class MainWindow(QMainWindow):
                 self._subprogress = float(data.get("subprogress"))
             except (TypeError, ValueError):
                 self._subprogress = -1.0
+        if "subprogress_meta" in data:
+            meta = data.get("subprogress_meta")
+            self._subprogress_meta = dict(meta) if isinstance(meta, dict) else {}
+        if "step_label" in data:
+            self._step_label = str(data.get("step_label") or "")
         if "step_elapsed" in data:
             try:
                 self._step_elapsed = max(0.0, float(data.get("step_elapsed") or 0))
@@ -1192,9 +1231,22 @@ class MainWindow(QMainWindow):
                 item.chars = chars
                 item.chars_source = "subtitle"
                 # 真实字幕出来了：用实际文本量重新估一次（不等待任务结束）
-                if item.duration > 0:
+                if item.duration > 0 and "trans_chars" not in data:
                     self.duration_worker.schedule(
                         [item.path], known_duration=item.duration, known_chars=item.chars,
+                        known_trans_chars=item.trans_chars or None,
+                        reload_model=False,
+                        result_dirs={item.path: item.result_dir}
+                        if item.result_dir else None)
+        if "trans_chars" in data:
+            trans_chars = int(data["trans_chars"] or 0)
+            if trans_chars > 0:
+                item.trans_chars = trans_chars
+                if item.duration > 0:
+                    self.duration_worker.schedule(
+                        [item.path], known_duration=item.duration,
+                        known_chars=item.chars or None,
+                        known_trans_chars=trans_chars,
                         reload_model=False,
                         result_dirs={item.path: item.result_dir}
                         if item.result_dir else None)
@@ -1262,6 +1314,12 @@ class MainWindow(QMainWindow):
         if chars > 0:
             item.chars = chars
             item.chars_source = chars_source
+        trans_chars = int(info.get("trans_chars") or 0)
+        if trans_chars > 0:
+            item.trans_chars = trans_chars
+        stages = info.get("stages")
+        if isinstance(stages, dict) and stages:
+            item.estimate_stages = dict(stages)
         estimate = float(info.get("estimate") or 0)
         if estimate > 0:
             item.estimate = estimate
@@ -1297,11 +1355,26 @@ class MainWindow(QMainWindow):
         pending = [item for item in self.items
                    if item.status not in (queue_mod.DONE, queue_mod.SKIPPED)]
         if pending:
-            result_dirs = {item.path: item.result_dir
-                           for item in pending if item.result_dir}
-            self.duration_worker.schedule([item.path for item in pending],
-                                          reload_model=True,
-                                          result_dirs=result_dirs)
+            plain_paths = []
+            result_dirs = {}
+            for item in pending:
+                if item.result_dir:
+                    result_dirs[item.path] = item.result_dir
+                if item.chars > 0 and item.chars_source in ("subtitle", "known"):
+                    self.duration_worker.schedule(
+                        [item.path],
+                        known_duration=item.duration or None,
+                        known_chars=item.chars,
+                        known_trans_chars=item.trans_chars or None,
+                        reload_model=True,
+                        result_dirs={item.path: item.result_dir} if item.result_dir else None,
+                    )
+                else:
+                    plain_paths.append(item.path)
+            if plain_paths:
+                self.duration_worker.schedule(plain_paths,
+                                              reload_model=True,
+                                              result_dirs=result_dirs)
 
     def _on_item_final(self, row: int) -> None:
         """一项任务刚完成：历史已更新，重算排队中的项，并刷新本项的真实字数。"""
@@ -1317,6 +1390,7 @@ class MainWindow(QMainWindow):
                 and item.chars > 0 and item.chars_source == "subtitle"):
             self.duration_worker.schedule(
                 [item.path], known_duration=item.duration, known_chars=item.chars,
+                known_trans_chars=item.trans_chars or None,
                 reload_model=True,
                 result_dirs={item.path: item.result_dir} if item.result_dir else None)
         if pending:
@@ -1334,6 +1408,8 @@ class MainWindow(QMainWindow):
         self._run_paused_total = 0.0
         self._run_paused_since = 0.0
         self._subprogress = -1.0
+        self._subprogress_meta: dict = {}
+        self._step_label = ""
         self._step_elapsed = 0.0
         self._step_index = -1
         self._total_steps = 0
@@ -1357,6 +1433,8 @@ class MainWindow(QMainWindow):
         self._run_paused_total = 0.0
         self._run_paused_since = 0.0
         self._subprogress = -1.0
+        self._subprogress_meta: dict = {}
+        self._step_label = ""
         self._step_elapsed = 0.0
         self._step_index = -1
         self._total_steps = 0
@@ -1382,17 +1460,116 @@ class MainWindow(QMainWindow):
                            progress: float, *,
                            step_elapsed: float = 0.0,
                            step_progress: float = -1.0,
-                           is_last_step: bool = False) -> float:
-        """当前项剩余耗时：超过原预估后按实际进度外推，而不是归零。
+                           is_last_step: bool = False,
+                           step_label: str = "",
+                           stages: Optional[dict] = None,
+                           subprogress_meta: Optional[dict] = None) -> float:
+        """当前项剩余耗时：优先使用步骤遥测与分阶段模型，缺失时退回总进度外推。
 
-        如果最后一步（配音）能拿到“已合成组数/总组数”的细进度，就直接用
-        该步骤自己的已用时间和细进度外推；否则退回步骤进度/原预估。
+        1. 配音阶段有 ``subprogress_meta`` 时，区分启动（booting）/滑动窗口合成
+           （synthesizing）/后处理（post），避免 Colab 启动等待被线性外推炸表；
+        2. 无细进度但有分阶段拆解 ``stages`` 与当前步骤名时，用“当前阶段剩余 + 未开始
+           各阶段先验耗时”，避免早期快步骤完成后出现总剩余断崖；
+        3. 均未提供时保持与早期接口兼容的兜底估算。
         """
         estimate = max(0.0, float(estimate or 0))
         live = max(0.0, float(live or 0))
         progress = max(0.0, min(1.0, float(progress or 0)))
         step_elapsed = max(0.0, float(step_elapsed or 0))
         step_progress = float(step_progress or -1.0)
+        stages = dict(stages) if isinstance(stages, dict) else {}
+        meta = dict(subprogress_meta) if isinstance(subprogress_meta, dict) else {}
+
+        # 分支 1：配音实时遥测（区分启动 / 滑动窗口并行吞吐 / 后处理）
+        phase = str(meta.get("phase") or "")
+        if phase in ("booting", "synthesizing", "post"):
+            est_dub_total = max(0.0, float(stages.get("dubbing") or 0.0))
+            est_dub_synth = max(0.0, float(stages.get("dubbing_synth") or 0.0))
+            est_dub_post = max(0.0, float(stages.get("dubbing_post") or 0.0))
+            if phase == "booting":
+                if est_dub_total > 0:
+                    return max(est_dub_synth + est_dub_post, est_dub_total - step_elapsed)
+                if estimate > 0:
+                    return max(0.0, estimate - live)
+                return 0.0
+            if phase == "synthesizing":
+                rem_chars = max(0, int(meta.get("remaining_chars") or 0))
+                tot_chars = max(1, int(meta.get("total_pending_chars") or 1))
+                done_jobs = max(0, int(meta.get("pending_done") or 0))
+                recent_rate = float(meta.get("recent_chars_per_sec") or 0.0)
+                if est_dub_synth > 0:
+                    prior_synth_rem = est_dub_synth * (rem_chars / tot_chars)
+                elif 0.02 <= step_progress < 0.999 and step_elapsed > 0:
+                    prior_synth_rem = step_elapsed * (1.0 - step_progress) / step_progress
+                else:
+                    prior_synth_rem = 0.0
+                if rem_chars <= 0:
+                    synth_rem = 0.0
+                elif recent_rate > 0 and done_jobs >= 2:
+                    live_synth_rem = rem_chars / recent_rate
+                    alpha = min(1.0, done_jobs / 8.0)
+                    base_prior = prior_synth_rem if prior_synth_rem > 0 else live_synth_rem
+                    synth_rem = alpha * live_synth_rem + (1.0 - alpha) * base_prior
+                else:
+                    synth_rem = prior_synth_rem
+                return max(0.0, synth_rem + est_dub_post)
+            # phase == "post"
+            post_done = max(0, int(meta.get("post_done") or 0))
+            post_total = max(1, int(meta.get("post_total") or 1))
+            frac = min(1.0, post_done / post_total)
+            if est_dub_post > 0:
+                return max(0.0, est_dub_post * (1.0 - frac))
+            if post_done > 0 and step_elapsed > 0:
+                return max(0.0, step_elapsed * (1.0 - frac) / max(0.05, frac))
+            return 10.0
+
+        # 分支 2：无细进度但有分阶段模型与步骤名称
+        if stages and step_label:
+            label = str(step_label)
+            if "转录" in label:
+                cur_key = "asr"
+            elif any(k in label for k in ("分组", "断句", "术语", "翻译", "切分", "时间轴")):
+                cur_key = "translate"
+            elif "润色" in label:
+                cur_key = "polish"
+            elif "压制" in label:
+                cur_key = "burn"
+            elif "配音" in label:
+                cur_key = "dubbing"
+            else:
+                cur_key = ""
+            order = ("asr", "translate", "polish", "burn", "dubbing")
+            if cur_key in order:
+                idx = order.index(cur_key)
+                future_sum = sum(max(0.0, float(stages.get(k) or 0.0)) for k in order[idx + 1:])
+                if cur_key == "dubbing" and step_elapsed > 0 and 0.02 <= step_progress <= 1.0:
+                    cur_rem = 0.0 if step_progress >= 0.999 else step_elapsed * (1.0 - step_progress) / step_progress
+                    return max(0.0, cur_rem + future_sum)
+                if cur_key == "translate":
+                    tr_est = max(0.0, float(stages.get("translate") or 0.0))
+                    if "分组" in label:
+                        frac_rem = 0.90
+                    elif "术语" in label:
+                        frac_rem = 0.75
+                    elif "断句" in label:
+                        frac_rem = 0.80
+                    elif "翻译" in label:
+                        frac_rem = 0.50
+                    else:
+                        frac_rem = 0.15
+                    return max(0.0, tr_est * frac_rem + future_sum)
+                cur_est = max(0.0, float(stages.get(cur_key) or 0.0))
+                if cur_key == "asr":
+                    cur_est += max(0.0, float(stages.get("demucs") or 0.0))
+                if cur_est > 0:
+                    if step_elapsed <= cur_est:
+                        cur_rem = cur_est - step_elapsed
+                    else:
+                        over = step_elapsed - cur_est
+                        cur_rem = min(max(over * 0.5, cur_est * 0.15), max(cur_est, 180.0))
+                    return max(0.0, cur_rem + future_sum)
+
+        # 分支 3：无 stages / 无 subprogress_meta 的兼容回退
         if (is_last_step and step_elapsed > 0
                 and 0.02 <= step_progress <= 1.0):
             if step_progress >= 0.999:
@@ -1496,18 +1673,44 @@ class MainWindow(QMainWindow):
                         current_progress = max(0.0, min(1.0, bar.value() / 100.0))
                 break
         current_estimate = float(current_item.estimate or 0) if current_item else 0.0
+        current_stages = dict(getattr(current_item, "estimate_stages", None) or {}) if current_item else {}
         is_last_step = (self._step_index >= 0 and self._total_steps > 0
                         and self._step_index == self._total_steps - 1)
         current_remaining = (self._current_remaining(
             current_estimate, live, current_progress,
             step_elapsed=self._step_elapsed,
             step_progress=self._subprogress,
-            is_last_step=is_last_step) if current_item else 0.0)
-        # 当前项实际比原预估慢时，后续未完成项也按同一速度系数放大（限幅）。
-        slowdown = 1.0
-        if current_item is not None and current_estimate > 0:
+            is_last_step=is_last_step,
+            step_label=self._step_label,
+            stages=current_stages,
+            subprogress_meta=self._subprogress_meta) if current_item else 0.0)
+
+        # 双向稳态速度校正：只用已进入稳态的数据校正后续项的稳态部分（不把冷启动放大）。
+        pace_factor = 1.0
+        meta = self._subprogress_meta or {}
+        in_steady_dub = (meta.get("phase") == "synthesizing" and int(meta.get("pending_done") or 0) >= 6)
+        in_steady_general = (current_progress >= 0.25 and meta.get("phase") != "booting")
+        if current_item is not None and current_estimate > 0 and (in_steady_dub or in_steady_general):
             projected = live + current_remaining
-            slowdown = min(2.5, max(1.0, projected / current_estimate))
+            raw_pace = projected / current_estimate
+            if abs(raw_pace - 1.0) >= 0.10:
+                pace_factor = min(2.2, max(0.45, raw_pace))
+
+        # 队列级 Colab 热复用判定：若 Colab 已开启但当前池中无足够热实例，
+        # 仅第一个未完成任务计入冷启动，后续排队任务自动按热复用计算。
+        from app import duration_estimate
+
+        try:
+            cur_profile = duration_estimate.current_profile()
+            warm_slots = duration_estimate.live_colab_warm_slots(cur_profile)
+        except Exception:
+            cur_profile = {}
+            warm_slots = 0
+        colab_active = bool(cur_profile.get("dubbing")) and str(
+            cur_profile.get("dubbing_execution_mode") or "local"
+        ).lower() in ("hybrid", "colab_only")
+        colab_needed = int(cur_profile.get("colab_instance_count") or 1)
+        cold_slot_consumed = (not colab_active) or (warm_slots >= colab_needed) or (current_item is not None)
 
         progress_values = []
         total_amount = 0.0
@@ -1533,7 +1736,16 @@ class MainWindow(QMainWindow):
                 if estimate <= 0:
                     unknown += 1
                 else:
-                    adjusted = estimate * slowdown
+                    stages = dict(getattr(item, "estimate_stages", None) or {})
+                    if stages and colab_active:
+                        if not cold_slot_consumed:
+                            base_est = float(stages.get("seconds_cold") or estimate)
+                            cold_slot_consumed = True
+                        else:
+                            base_est = float(stages.get("seconds_warm") or estimate)
+                    else:
+                        base_est = estimate
+                    adjusted = base_est * pace_factor
                     estimated_total += adjusted
                     remaining += adjusted
             if item.status in (queue_mod.DONE, queue_mod.SKIPPED):
@@ -1622,15 +1834,26 @@ class MainWindow(QMainWindow):
         if current_item is not None:
             tips.append(
                 f"当前任务进度 {current_progress * 100:.0f}%，已用 {format_duration(live)}，"
-                f"按实际进度外推剩余 {format_duration(current_remaining)}")
-            if (is_last_step and self._subprogress >= 0
+                f"预计剩余 {format_duration(current_remaining)}")
+            if meta.get("phase") == "synthesizing" and float(meta.get("recent_chars_per_sec") or 0) > 0:
+                tips.append(
+                    f"配音实时吞吐 {float(meta['recent_chars_per_sec']):.2f} 字/秒，"
+                    f"剩余 {int(meta.get('remaining_chars') or 0):,} 字"
+                    f"（活跃算力 {int(meta.get('active_workers') or 0)}/{int(meta.get('expected_workers') or 1)}）"
+                )
+            elif (is_last_step and self._subprogress >= 0
                     and self._step_elapsed > 0):
                 tips.append(
                     f"最后一步细进度 {self._subprogress * 100:.0f}%，"
-                    f"步骤已用 {format_duration(self._step_elapsed)}，"
-                    f"按已完成组数外推剩余")
-        if slowdown > 1.01:
-            tips.append(f"后续任务按当前实际速度系数 ×{slowdown:.2f} 校正")
+                    f"步骤已用 {format_duration(self._step_elapsed)}")
+        if abs(pace_factor - 1.0) >= 0.05:
+            tips.append(f"后续任务按当前稳态速度系数 ×{pace_factor:.2f} 校正")
+        if colab_active:
+            tips.append(
+                f"Colab 并行已启用（{cur_profile.get('dubbing_execution_mode')}，"
+                f"{colab_needed}×{cur_profile.get('colab_accelerator', 'L4')}，"
+                f"当前热实例 {warm_slots} 个；排队后续任务按热复用计算）"
+            )
         if paused:
             tips.append("队列已暂停；恢复后按剩余工作量继续")
         if unknown:
@@ -1735,6 +1958,7 @@ class MainWindow(QMainWindow):
 
         update_key("whisper.language", code, add_missing=True)
         self.append_log(f"源语言已设为：{self.source_language.itemText(index)}（{code}）")
+        self._reestimate_pending()
 
     def open_models(self) -> None:
         from app.models_dialog import ModelsDialog
@@ -1778,6 +2002,7 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             self.append_log("Colab 算力设置已保存（config.yaml）。")
             self._refresh_colab_status_bar()
+            self._reestimate_pending()
 
     def _mark_colab_busy_if_enabled(self) -> None:
         try:

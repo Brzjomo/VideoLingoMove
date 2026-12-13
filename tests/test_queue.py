@@ -36,18 +36,22 @@ class TestQueuePersistence(unittest.TestCase):
     def test_duration_estimate_fields_roundtrip(self):
         item = task_queue.QueueItem(
             path="/videos/a.mp4", duration=523.2, chars=7533, chars_source="subtitle",
+            trans_chars=3010,
             estimate=1450.0, estimate_low=1200.0, estimate_high=1700.0,
-            estimate_note="按 13 条历史", estimate_ready=True)
+            estimate_note="按 13 条历史", estimate_ready=True,
+            estimate_stages={"asr": 200.0, "dubbing": 1200.0})
         task_queue.save_queue([item], self.path)
         loaded = task_queue.load_queue(self.path)[0]
         self.assertEqual(loaded.duration, 523.2)
         self.assertEqual(loaded.chars, 7533)
         self.assertEqual(loaded.chars_source, "subtitle")
+        self.assertEqual(loaded.trans_chars, 3010)
         self.assertEqual(loaded.estimate, 1450.0)
         self.assertEqual(loaded.estimate_low, 1200.0)
         self.assertEqual(loaded.estimate_high, 1700.0)
         self.assertEqual(loaded.estimate_note, "按 13 条历史")
         self.assertTrue(loaded.estimate_ready)
+        self.assertEqual(loaded.estimate_stages, {"asr": 200.0, "dubbing": 1200.0})
 
     def test_old_queue_entries_default_estimate_fields(self):
         self.path.parent.mkdir(parents=True)

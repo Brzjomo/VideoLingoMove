@@ -48,6 +48,7 @@ class TaskRunner:
     skip_reason: str = ""
     #: 当前步骤内部的进度（0~1）；长步骤（配音）会按 TTS 组数上报，None 表示未知
     subprogress: Optional[float] = None
+    subprogress_meta: dict = field(default_factory=dict)
     step_started_at: float = 0.0
     step_paused_total: float = 0.0
     _step_pause_started: float = 0.0
@@ -110,7 +111,7 @@ class TaskRunner:
         return True
 
     @classmethod
-    def report_subprogress(cls, fraction: float) -> None:
+    def report_subprogress(cls, fraction: float, meta: Optional[dict] = None) -> None:
         """当前步骤内部进度（如配音 291/715）；没有活跃 runner 时静默忽略。"""
         runner = cls._current
         if runner is None or runner.state != "running":
@@ -120,6 +121,8 @@ class TaskRunner:
         except (TypeError, ValueError):
             return
         runner.subprogress = max(0.0, min(1.0, value))
+        if isinstance(meta, dict):
+            runner.subprogress_meta = dict(meta)
 
     # ------ 控制接口 ------
 
@@ -146,6 +149,7 @@ class TaskRunner:
         self.error_msg = ""
         self.skip_reason = ""
         self.subprogress = None
+        self.subprogress_meta = {}
         self.step_started_at = 0.0
         self.step_paused_total = 0.0
         self._step_pause_started = 0.0
@@ -211,6 +215,7 @@ class TaskRunner:
             self.error_msg = ""
             self.skip_reason = ""
             self.subprogress = None
+            self.subprogress_meta = {}
             self.step_started_at = 0.0
             self.step_paused_total = 0.0
             self._step_pause_started = 0.0
@@ -276,6 +281,7 @@ class TaskRunner:
                 self.current_step = i
                 self.current_label = label
                 self.subprogress = None
+                self.subprogress_meta = {}
                 self.step_started_at = time.time()
                 self.step_paused_total = 0.0
                 self._step_pause_started = 0.0

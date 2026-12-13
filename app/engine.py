@@ -42,11 +42,14 @@ class TaskResult:
     # 时长估算用（v4.3.25）：媒体时长、原文字幕字数、配音步骤实际耗时、各步骤耗时
     duration: float = 0.0
     chars: int = 0
+    trans_chars: int = 0
     dubbing_seconds: float = 0.0
     step_seconds: dict = field(default_factory=dict)
+    asr_cache_hit: bool = False
+    dubbing_telemetry: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
-        return {
+        payload = {
             "source": self.source,
             "ok": self.ok,
             "error": self.error,
@@ -58,10 +61,16 @@ class TaskResult:
             "skipped": bool(self.skipped),
             "duration": round(float(self.duration or 0), 3),
             "chars": int(self.chars or 0),
+            "trans_chars": int(self.trans_chars or 0),
             "dubbing_seconds": round(float(self.dubbing_seconds or 0), 3),
             "step_seconds": {str(key): round(float(value), 3)
                              for key, value in (self.step_seconds or {}).items()},
         }
+        if self.asr_cache_hit:
+            payload["asr_cache_hit"] = True
+        if self.dubbing_telemetry:
+            payload["dubbing_telemetry"] = dict(self.dubbing_telemetry)
+        return payload
 
 
 def results_root() -> Path:
@@ -563,6 +572,7 @@ def run_task(
     *,
     progress: Optional[Callable[[float, str], None]] = None,
     on_text: Optional[Callable[[float, int], None]] = None,
+    on_trans_text: Optional[Callable[[float, int, int], None]] = None,
     log: Callable[[str], None] = print,
     on_runner=None,
     workspace: str = "output",
@@ -571,6 +581,7 @@ def run_task(
     """跑完一个视频（阻塞，直到完成/停止/失败）。GUI 在后台线程里调用它。
 
     ``on_text(duration, chars)`` 在原文出现后回调一次（ASR/字幕落盘后），
+    ``on_trans_text(duration, chars, trans_chars)`` 在译文出现后回调一次（进入配音前），
     让界面能用真实文本量刷新估算；回调失败不影响任务。
     """
     from core import pricing
@@ -617,28 +628,38 @@ def run_task(
     except Exception:  # noqa: BLE001
         run_profile = {}
 
-    text_reported = {"done": False}
+    text_reported = {"src": False, "trans": False}
 
     def maybe_report_text() -> None:
-        """原文 SRT 一旦出现，就用真实字数回调界面一次（只回调一次）。"""
-        if text_reported["done"]:
-            return
+        """原文/译文 SRT 一旦出现，就用真实字数回调界面（各自只回调一次）。"""
         try:
             from app import duration_estimate
 
-            subtitle = Path(workspace) / "src.srt"
-            if not subtitle.is_file():
-                return
-            chars = duration_estimate.srt_text_chars(subtitle)
-            if chars <= 0:
-                return
-            result.chars = chars
-            text_reported["done"] = True
-            if on_text is not None:
-                try:
-                    on_text(result.duration, chars)
-                except Exception:  # noqa: BLE001 - 界面回调失败不能影响任务
-                    pass
+            if not text_reported["src"]:
+                subtitle = Path(workspace) / "src.srt"
+                if subtitle.is_file():
+                    chars = duration_estimate.srt_text_chars(subtitle)
+                    if chars > 0:
+                        result.chars = chars
+                        text_reported["src"] = True
+                        if on_text is not None:
+                            try:
+                                on_text(result.duration, chars)
+                            except Exception:  # noqa: BLE001 - 界面回调失败不能影响任务
+                                pass
+
+            if not text_reported["trans"]:
+                trans_sub = Path(workspace) / "trans.srt"
+                if trans_sub.is_file():
+                    trans_chars = duration_estimate.srt_text_chars(trans_sub)
+                    if trans_chars > 0:
+                        result.trans_chars = trans_chars
+                        text_reported["trans"] = True
+                        if on_trans_text is not None:
+                            try:
+                                on_trans_text(result.duration, result.chars, trans_chars)
+                            except Exception:  # noqa: BLE001
+                                pass
         except Exception:  # noqa: BLE001
             return
 
@@ -711,6 +732,40 @@ def run_task(
             pass
 
     result.seconds = time.time() - started
+
+    # 在 archive_results() 之前先汇总配音耗时、ASR 缓存命中与算力遥测，保证 task.json 落盘完整。
+    if not result.dubbing_seconds:
+        for label, seconds in (result.step_seconds or {}).items():
+            if "配音" in str(label):
+                result.dubbing_seconds += max(0.0, float(seconds or 0))
+    asr_step_seconds = sum(
+        max(0.0, float(seconds or 0))
+        for label, seconds in (result.step_seconds or {}).items()
+        if "转录" in str(label)
+    )
+    if 0 < asr_step_seconds < 3.0 and result.duration > 30.0:
+        result.asr_cache_hit = True
+
+    dub_groups = 0
+    dub_cache_hits = 0
+    dub_json_path = Path(workspace) / "dubbing" / "dubbing.json"
+    if dub_json_path.is_file():
+        try:
+            dub_meta = json.loads(dub_json_path.read_text(encoding="utf-8"))
+            if isinstance(dub_meta, dict):
+                dub_groups = int(dub_meta.get("groups") or 0)
+                tts_cache = dub_meta.get("tts_cache") if isinstance(dub_meta.get("tts_cache"), dict) else {}
+                dub_cache_hits = int(tts_cache.get("hits") or 0)
+                if dub_meta.get("execution_mode"):
+                    run_profile["dubbing_execution_mode"] = str(dub_meta["execution_mode"]).lower()
+                if dub_meta.get("colab_model"):
+                    run_profile["dubbing_colab_variant"] = str(dub_meta["colab_model"]).lower()
+                telem = dub_meta.get("telemetry")
+                if isinstance(telem, dict) and telem:
+                    result.dubbing_telemetry = dict(telem)
+        except (OSError, ValueError, TypeError):
+            pass
+
     try:
         pricing.write_report(video=result.video, duration=f"{int(result.seconds)}s")
     except Exception:
@@ -732,11 +787,6 @@ def run_task(
         except Exception as error:  # noqa: BLE001
             log(f"归档失败：{type(error).__name__}: {error}")
 
-    # 配音步骤的真实耗时：有步骤计时就用计时；旧路径/无计时时退回 clips 时间跨度。
-    if not result.dubbing_seconds:
-        for label, seconds in (result.step_seconds or {}).items():
-            if "配音" in str(label):
-                result.dubbing_seconds += max(0.0, float(seconds or 0))
     if (not result.dubbing_seconds and result.ok and run_profile.get("dubbing")
             and result.result_dir):
         try:
@@ -760,6 +810,12 @@ def run_task(
                 dubbing_seconds=result.dubbing_seconds,
                 profile=run_profile,
                 result_dir=result.result_dir,
+                trans_chars=result.trans_chars,
+                groups=dub_groups,
+                tts_cache_hits=dub_cache_hits,
+                step_seconds=result.step_seconds,
+                asr_cache_hit=result.asr_cache_hit,
+                dubbing_telemetry=result.dubbing_telemetry,
             )
         except Exception as error:  # noqa: BLE001
             log(f"[warn] 记录时长估算样本失败：{type(error).__name__}: {error}")
