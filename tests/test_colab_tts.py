@@ -100,6 +100,36 @@ class TestColabAuth(unittest.TestCase):
             self.assertFalse(mgr.status()["signed_in"])
             self.assertFalse(cred_path.exists())
 
+    def test_refresh_creds_retries_transient_ssl_and_does_not_retry_refresh_error(self):
+        import requests
+        from google.auth.exceptions import RefreshError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_auth.ColabAuthManager(
+                auth_mode="oauth2",
+                credentials_path=Path(tmp) / "creds.json",
+                use_keyring=False,
+            )
+            creds = mock.MagicMock()
+            creds.refresh.side_effect = [
+                requests.exceptions.SSLError("TLS/SSL connection has been closed (EOF)"),
+                requests.exceptions.ConnectionError("reset"),
+                None,
+            ]
+            with mock.patch.object(colab_auth.time, "sleep") as sleep_mock:
+                out = mgr._refresh_creds(creds)  # noqa: SLF001
+            self.assertIs(out, creds)
+            self.assertEqual(creds.refresh.call_count, 3)
+            self.assertEqual(sleep_mock.call_count, 2)
+
+            bad_creds = mock.MagicMock()
+            bad_creds.refresh.side_effect = RefreshError("invalid_grant")
+            with mock.patch.object(colab_auth.time, "sleep") as sleep_mock:
+                with self.assertRaises(colab_auth.ColabAuthError):
+                    mgr._refresh_creds(bad_creds)  # noqa: SLF001
+            self.assertEqual(bad_creds.refresh.call_count, 1)
+            self.assertEqual(sleep_mock.call_count, 0)
+
 
 class TestColabApi(unittest.TestCase):
     def test_strip_xssi_and_default_gpu_selection(self):
@@ -979,6 +1009,50 @@ class TestColabWorkerAndPool(unittest.TestCase):
             self.assertIn("cleanup_rel_wavs", second_code)
             self.assertIn("videolingo_colab/out/job_flac.flac", second_code)
 
+    def test_pool_cleans_up_failed_slots_and_reacquires(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = colab_pool.ColabRuntimePool(account_cache_path=Path(tmp) / "cache.json")
+            attempts = {"n": 0}
+
+            def fake_start(self_slot, cancel_check=None):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("network error")
+                self_slot.runtime = colab_api.ColabRuntime(
+                    runtime_id=self_slot.slot_id,
+                    endpoint=f"ep-{self_slot.slot_id}",
+                    nbh=self_slot.slot_id,
+                    accelerator=self_slot.accelerator,
+                    shape=self_slot.shape,
+                    variant="GPU",
+                    proxy_url="https://example",
+                    proxy_token="tok",
+                    token_expires_at=time.time() + 3600,
+                    kernel_id="k1",
+                )
+                self_slot.status = "ready"
+                self_slot._script_loaded = True  # noqa: SLF001
+
+            def fake_release(self_slot):
+                self_slot.runtime = None
+                self_slot.status = "released"
+
+            with (
+                mock.patch.object(colab_pool, "load_key_or", return_value=""),
+                mock.patch.object(colab_worker.ColabWorkerSlot, "start", fake_start),
+                mock.patch.object(colab_worker.ColabWorkerSlot, "release", fake_release),
+            ):
+                pool.mark_busy()
+                with self.assertRaises(RuntimeError):
+                    pool.acquire_workers(count=1, model_variant="0.5b", accelerator="L4")
+                self.assertEqual(pool.snapshot(), [])
+
+                slots = pool.acquire_workers(count=1, model_variant="0.5b", accelerator="L4")
+                self.assertEqual(len(slots), 1)
+                self.assertEqual(len(pool.snapshot()), 1)
+                self.assertEqual(pool.snapshot()[0]["status"], "ready")
+                pool.mark_idle(idle_minutes=0.0)
+
 
 class TestTTSScheduler(unittest.TestCase):
     def test_needs_remote_text_norm(self):
@@ -1466,6 +1540,428 @@ class TestHybridDubbingIntegration(unittest.TestCase):
             self.assertTrue(
                 any(m.startswith("[colab-1] 完成第 3 组配音") and "剩余 0 句" in m for m in logs)
             )
+
+    def test_resume_reacquires_colab_after_initial_startup_failure(self):
+        from core.task_runner import TaskRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = [
+                scheduler.TTSJob(0, "普通句零。", 2.0, "k0", root / "0.wav", prefer_remote=False, group_number=1),
+                scheduler.TTSJob(1, "普通句一。", 2.0, "k1", root / "1.wav", prefer_remote=False, group_number=2),
+                scheduler.TTSJob(2, "普通句二。", 2.0, "k2", root / "2.wav", prefer_remote=False, group_number=3),
+                scheduler.TTSJob(3, "增长 25%。", 2.0, "k3", root / "3.wav", prefer_remote=True, group_number=4),
+                scheduler.TTSJob(4, "价格 ￥99。", 2.0, "k4", root / "4.wav", prefer_remote=True, group_number=5),
+            ]
+            first_local_done = threading.Event()
+            resume_triggered = threading.Event()
+            acquire_calls = {"n": 0}
+
+            class LocalSlowProvider:
+                sample_rate = 24000
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    if not first_local_done.is_set():
+                        Path(output_path).write_bytes(b"RIFF-local")
+                        first_local_done.set()
+                        return 1.0
+                    resume_triggered.wait(5.0)
+                    time.sleep(0.03)
+                    Path(output_path).write_bytes(b"RIFF-local")
+                    return 1.0
+
+                def close(self):
+                    return None
+
+            class ReadyColabSlot:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    Path(output_path).write_bytes(b"RIFF-colab")
+                    return 1.0
+
+            class RecoveringPool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    acquire_calls["n"] += 1
+                    if acquire_calls["n"] == 1:
+                        raise colab_auth.ColabAuthError("刷新 Google 授权 Token 失败")
+                    slot = ReadyColabSlot()
+                    on_ready = kwargs.get("on_worker_ready")
+                    if on_ready is not None:
+                        on_ready(slot)
+                    return [slot]
+
+            logs = []
+            result_box = {}
+
+            def step():
+                result_box["res"] = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=LocalSlowProvider(),
+                    colab_count=1,
+                    colab_variant="0.5b",
+                    colab_accelerator="L4",
+                    colab_shape="highmem",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _job: None,
+                    log=logs.append,
+                )
+
+            runner = TaskRunner()
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=RecoveringPool()):
+                runner.start([("配音", step)])
+                try:
+                    self.assertTrue(first_local_done.wait(5.0))
+                    # Wait until initial acquire failed and was logged
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and not any("Colab 启动失败" in m for m in logs):
+                        time.sleep(0.02)
+                    runner.pause()
+                    time.sleep(0.15)
+                    resume_triggered.set()
+                    runner.resume()
+                    self.assertTrue(runner.wait(8.0))
+                finally:
+                    resume_triggered.set()
+                    runner.stop()
+                    runner.wait(2.0)
+
+            self.assertEqual(runner.state, "completed", runner.error_msg)
+            self.assertEqual(acquire_calls["n"], 2)
+            _sr, stats = result_box["res"]
+            self.assertGreaterEqual(stats.get("colab-1", 0), 2)
+            self.assertTrue(any("正在按设置重新拉起" in m for m in logs))
+
+    def test_resume_replaces_colab_that_died_mid_run_and_clears_failures(self):
+        from core.task_runner import TaskRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = [
+                scheduler.TTSJob(0, "普通句零。", 2.0, "k0", root / "0.wav", prefer_remote=False, group_number=1),
+                scheduler.TTSJob(1, "普通句一。", 2.0, "k1", root / "1.wav", prefer_remote=False, group_number=2),
+                scheduler.TTSJob(2, "数值 88%。", 2.0, "k2", root / "2.wav", prefer_remote=True, group_number=3),
+            ]
+            colab_died = threading.Event()
+            allow_local_finish = threading.Event()
+            acquire_calls = {"n": 0}
+
+            class LocalHeldProvider:
+                sample_rate = 24000
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    allow_local_finish.wait(5.0)
+                    Path(output_path).write_bytes(b"RIFF-local")
+                    return 1.0
+
+                def close(self):
+                    return None
+
+            class FailingSlot:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    self.status = "error"
+                    colab_died.set()
+                    raise colab_worker.TTSError("session lost")
+
+            class HealthySlot:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    Path(output_path).write_bytes(b"RIFF-colab")
+                    return 1.0
+
+            class MidRunRecoverPool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    acquire_calls["n"] += 1
+                    slot = FailingSlot() if acquire_calls["n"] == 1 else HealthySlot()
+                    on_ready = kwargs.get("on_worker_ready")
+                    if on_ready is not None:
+                        on_ready(slot)
+                    return [slot]
+
+            logs = []
+            result_box = {}
+
+            def step():
+                result_box["res"] = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=LocalHeldProvider(),
+                    colab_count=1,
+                    colab_variant="0.5b",
+                    colab_accelerator="L4",
+                    colab_shape="highmem",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _job: None,
+                    log=logs.append,
+                )
+
+            runner = TaskRunner()
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=MidRunRecoverPool()):
+                runner.start([("配音", step)])
+                try:
+                    self.assertTrue(colab_died.wait(5.0))
+                    # Wait for job 2 to be returned to PENDING with failed_workers={"colab-1"}
+                    time.sleep(0.1)
+                    runner.pause()
+                    time.sleep(0.15)
+                    allow_local_finish.set()
+                    runner.resume()
+                    self.assertTrue(runner.wait(8.0))
+                finally:
+                    allow_local_finish.set()
+                    runner.stop()
+                    runner.wait(2.0)
+
+            self.assertEqual(runner.state, "completed", runner.error_msg)
+            self.assertEqual(acquire_calls["n"], 2)
+            _sr, stats = result_box["res"]
+            self.assertEqual(stats.get("colab-1"), 1)
+            self.assertEqual(jobs[2].worker_label, "colab-1")
+
+    def test_resume_fills_partial_colab_count_without_duplicating_live_slot(self):
+        from core.task_runner import TaskRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = [
+                scheduler.TTSJob(i, f"数值 {i}%。", 2.0, f"k{i}", root / f"{i}.wav", prefer_remote=True, group_number=i + 1)
+                for i in range(4)
+            ]
+            slot1_first_done = threading.Event()
+            allow_slot1_continue = threading.Event()
+            acquire_calls = {"n": 0}
+            slot1_active_threads = {"cur": 0, "max": 0}
+            slot1_lock = threading.Lock()
+
+            class LiveSlot1:
+                slot_id = "colab-1"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    with slot1_lock:
+                        slot1_active_threads["cur"] += 1
+                        slot1_active_threads["max"] = max(
+                            slot1_active_threads["max"], slot1_active_threads["cur"]
+                        )
+                    try:
+                        if not slot1_first_done.is_set():
+                            Path(output_path).write_bytes(b"RIFF-c1")
+                            slot1_first_done.set()
+                            return 1.0
+                        allow_slot1_continue.wait(5.0)
+                        time.sleep(0.05)
+                        Path(output_path).write_bytes(b"RIFF-c1")
+                        return 1.0
+                    finally:
+                        with slot1_lock:
+                            slot1_active_threads["cur"] -= 1
+
+            class NewSlot2:
+                slot_id = "colab-2"
+                sample_rate = 24000
+                status = "ready"
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    time.sleep(0.02)
+                    Path(output_path).write_bytes(b"RIFF-c2")
+                    return 1.0
+
+            slot1 = LiveSlot1()
+            slot2 = NewSlot2()
+
+            class PartialPool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    acquire_calls["n"] += 1
+                    on_ready = kwargs.get("on_worker_ready")
+                    on_failed = kwargs.get("on_worker_failed")
+                    if acquire_calls["n"] == 1:
+                        if on_ready is not None:
+                            on_ready(slot1)
+                        if on_failed is not None:
+                            on_failed("colab-2", RuntimeError("503"))
+                        return [slot1]
+                    if on_ready is not None:
+                        on_ready(slot1)
+                        on_ready(slot2)
+                    return [slot1, slot2]
+
+            logs = []
+            result_box = {}
+
+            def step():
+                result_box["res"] = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=False,
+                    local_provider=None,
+                    colab_count=2,
+                    colab_variant="0.5b",
+                    colab_accelerator="L4",
+                    colab_shape="highmem",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _job: None,
+                    log=logs.append,
+                )
+
+            runner = TaskRunner()
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=PartialPool()):
+                runner.start([("配音", step)])
+                try:
+                    self.assertTrue(slot1_first_done.wait(5.0))
+                    runner.pause()
+                    time.sleep(0.15)
+                    allow_slot1_continue.set()
+                    runner.resume()
+                    self.assertTrue(runner.wait(8.0))
+                finally:
+                    allow_slot1_continue.set()
+                    runner.stop()
+                    runner.wait(2.0)
+
+            self.assertEqual(runner.state, "completed", runner.error_msg)
+            self.assertEqual(acquire_calls["n"], 2)
+            self.assertEqual(slot1_active_threads["max"], 1)
+            _sr, stats = result_box["res"]
+            self.assertGreaterEqual(stats.get("colab-2", 0), 1)
+            self.assertTrue(any("补齐缺失实例" in m for m in logs))
+
+    def test_resume_respects_colab_config_loader_switched_to_local(self):
+        from core.task_runner import TaskRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = [
+                scheduler.TTSJob(0, "普通句。", 2.0, "k0", root / "0.wav", prefer_remote=False, group_number=1),
+                scheduler.TTSJob(1, "数值 10%。", 2.0, "k1", root / "1.wav", prefer_remote=True, group_number=2),
+            ]
+            first_local_done = threading.Event()
+            allow_rest = threading.Event()
+            acquire_calls = {"n": 0}
+
+            class LocalProvider:
+                sample_rate = 24000
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    if not first_local_done.is_set():
+                        Path(output_path).write_bytes(b"RIFF-local")
+                        first_local_done.set()
+                        return 1.0
+                    allow_rest.wait(5.0)
+                    Path(output_path).write_bytes(b"RIFF-local")
+                    return 1.0
+
+                def close(self):
+                    return None
+
+            class FailingPool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    acquire_calls["n"] += 1
+                    raise RuntimeError("offline")
+
+            def step():
+                timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=LocalProvider(),
+                    colab_count=1,
+                    colab_variant="0.5b",
+                    colab_accelerator="L4",
+                    colab_shape="highmem",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _job: None,
+                    log=lambda _m: None,
+                    colab_config_loader=lambda: {"enabled": False},
+                )
+
+            runner = TaskRunner()
+            with mock.patch.object(colab_pool, "get_colab_pool", return_value=FailingPool()):
+                runner.start([("配音", step)])
+                try:
+                    self.assertTrue(first_local_done.wait(5.0))
+                    time.sleep(0.1)
+                    runner.pause()
+                    time.sleep(0.15)
+                    allow_rest.set()
+                    runner.resume()
+                    self.assertTrue(runner.wait(8.0))
+                finally:
+                    allow_rest.set()
+                    runner.stop()
+                    runner.wait(2.0)
+
+            self.assertEqual(runner.state, "completed", runner.error_msg)
+            self.assertEqual(acquire_calls["n"], 1)
 
 
 if __name__ == "__main__":

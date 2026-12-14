@@ -980,6 +980,7 @@ def _synthesize_distributed(
     on_job_done: Callable[[TTSJob], None],
     log: Callable[[str], None],
     telemetry_out: Optional[Dict[str, Any]] = None,
+    colab_config_loader: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> tuple[int, Dict[str, int]]:
     """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
     from .colab_pool import get_colab_pool
@@ -990,21 +991,34 @@ def _synthesize_distributed(
         with log_lock:
             log(msg)
 
+    cur_colab_enabled = True
+    cur_colab_count = max(0, int(colab_count))
+    cur_colab_variant = colab_variant
+    cur_colab_accelerator = colab_accelerator
+    cur_colab_shape = colab_shape
+    cur_colab_git_url = colab_git_url
+    cur_colab_startup_timeout = colab_startup_timeout
+    cur_colab_request_timeout = colab_request_timeout
+    cur_prefer_numeric_remote = bool(prefer_numeric_remote)
+    active_colab_sig = (
+        cur_colab_variant,
+        cur_colab_accelerator,
+        cur_colab_shape,
+        cur_colab_git_url,
+    )
+
     scheduler = TTSScheduler(
         jobs,
-        prefer_numeric_remote=prefer_numeric_remote,
+        prefer_numeric_remote=cur_prefer_numeric_remote,
         log=emit_log,
     )
     if use_local and local_provider is not None:
         scheduler.register_worker("local", "local", "STARTING")
 
-    remote_ids = [f"colab-{i}" for i in range(1, colab_count + 1)]
-    for rid in remote_ids:
-        scheduler.register_worker(rid, "remote", "STARTING")
-
     job_chars_list = [_clean_char_count(job.text) for job in jobs]
     total_pending_chars = sum(job_chars_list)
-    expected_workers = (1 if (use_local and local_provider is not None) else 0) + max(0, int(colab_count))
+    local_worker_count = 1 if (use_local and local_provider is not None) else 0
+    expected_workers = local_worker_count + (cur_colab_count if cur_colab_enabled else 0)
     tracker = _RecentThroughputTracker(total_pending_chars, len(jobs))
     telem_lock = threading.Lock()
     telem: Dict[str, Any] = {
@@ -1153,12 +1167,9 @@ def _synthesize_distributed(
         except Exception as exc:  # noqa: BLE001
             emit_log(f"[local] 本地配音引擎异常：{exc}")
             scheduler.set_worker_state("local", "DEAD")
-            if not any(
-                w["state"] != "DEAD"
-                for wid, w in scheduler._workers.items()  # noqa: SLF001
-                if wid != "local"
-            ):
-                scheduler.abort(exc)
+            with scheduler._cond:  # noqa: SLF001
+                if not scheduler._any_remote_alive_locked():  # noqa: SLF001
+                    scheduler.abort(RuntimeError(f"本地配音引擎失败：{exc}"))
         finally:
             try:
                 local_provider.close()
@@ -1166,40 +1177,73 @@ def _synthesize_distributed(
                 pass
 
     pool = get_colab_pool()
-    pre_warm_ids: set[str] = set()
-    try:
-        for snap in getattr(pool, "snapshot", lambda: [])() or ():
-            if isinstance(snap, dict) and snap.get("status") in ("ready", "busy") and snap.get("slot_id"):
-                pre_warm_ids.add(str(snap["slot_id"]))
-    except Exception:
-        pre_warm_ids = set()
-    acquire_t0 = time.monotonic()
+    active_remote_slots: Dict[str, tuple[Any, threading.Thread]] = {}
+    colab_acquire_thread: Optional[threading.Thread] = None
 
-    def spawn_remote_worker(slot) -> None:
+    def prune_and_alive_remote_ids() -> set[str]:
+        with threads_lock:
+            dead_ids = [
+                wid
+                for wid, (slot_obj, thread_obj) in active_remote_slots.items()
+                if not thread_obj.is_alive()
+                or getattr(slot_obj, "status", "ready") in ("error", "released")
+            ]
+            for wid in dead_ids:
+                active_remote_slots.pop(wid, None)
+            return set(active_remote_slots.keys())
+
+    def spawn_remote_worker(
+        slot,
+        *,
+        pre_warm_ids: Optional[set[str]] = None,
+        acquire_t0: Optional[float] = None,
+    ) -> None:
         wid = slot.slot_id
-        gpu_key = str(getattr(slot, "gpu_name", "") or getattr(slot, "accelerator", "") or colab_accelerator or "GPU").upper()
-        if wid not in pre_warm_ids:
+        with threads_lock:
+            existing = active_remote_slots.get(wid)
+            if existing is not None and existing[0] is slot and existing[1].is_alive():
+                return
+
+        gpu_key = str(getattr(slot, "gpu_name", "") or getattr(slot, "accelerator", "") or cur_colab_accelerator or "GPU").upper()
+        if wid not in (pre_warm_ids or set()):
             slot_boot = float(getattr(slot, "last_boot_seconds", 0.0) or 0.0)
-            if slot_boot <= 0.0:
+            if slot_boot <= 0.0 and acquire_t0 is not None:
                 slot_boot = max(0.0, time.monotonic() - acquire_t0)
             with telem_lock:
                 telem["colab_cold_slots"] += 1
                 telem["colab_boot_seconds"] = round(max(telem["colab_boot_seconds"], slot_boot), 3)
         with sr_lock:
             sample_rates.append(slot.sample_rate or 44100)
+        scheduler.clear_worker_failures(wid)
         scheduler.register_worker(wid, "remote", "READY")
 
         def run_remote() -> None:
+            my_slot = slot
             consecutive_failures = 0
+
+            def is_current_slot() -> bool:
+                with threads_lock:
+                    entry = active_remote_slots.get(wid)
+                    return entry is not None and entry[0] is my_slot
+
             try:
                 while True:
+                    if getattr(my_slot, "status", "ready") in ("error", "released"):
+                        if is_current_slot():
+                            scheduler.set_worker_state(wid, "DEAD")
+                        break
                     job = scheduler.claim_next(wid, "remote", cancel_check=eu.check_cancel)
                     if job is None:
+                        break
+                    if getattr(my_slot, "status", "ready") in ("error", "released"):
+                        scheduler.release_job(wid, job.index)
+                        if is_current_slot():
+                            scheduler.set_worker_state(wid, "DEAD")
                         break
                     scheduler.set_worker_state(wid, "BUSY")
                     try:
                         t0 = time.monotonic()
-                        duration = slot.synthesize(
+                        duration = my_slot.synthesize(
                             job.text,
                             voice,
                             job.output_path,
@@ -1207,7 +1251,7 @@ def _synthesize_distributed(
                         )
                         if duration > max(10.0, job.window * 3.0):
                             emit_log(f"[{wid}] 配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
-                            duration = slot.synthesize(
+                            duration = my_slot.synthesize(
                                 job.text,
                                 voice,
                                 job.output_path,
@@ -1231,7 +1275,7 @@ def _synthesize_distributed(
                             job,
                             duration,
                             elapsed=dt,
-                            infer_seconds=getattr(slot, "last_infer_seconds", None),
+                            infer_seconds=getattr(my_slot, "last_infer_seconds", None),
                         )
                         consecutive_failures = 0
                         jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
@@ -1254,36 +1298,187 @@ def _synthesize_distributed(
                         consecutive_failures += 1
                         emit_log(f"[{wid}] 第 {job.index + 1} 组失败：{exc}")
                         scheduler.report_failure(wid, job.index, str(exc), retryable=True)
-                        if slot.status == "error" or consecutive_failures >= 3:
-                            if slot.status != "error":
+                        if getattr(my_slot, "status", "ready") in ("error", "released") or consecutive_failures >= 3:
+                            if getattr(my_slot, "status", "ready") not in ("error", "released"):
                                 emit_log(
                                     f"[{wid}] 连续 {consecutive_failures} 句合成失败，"
                                     "停用该远程实例并交由其余算力处理"
                                 )
-                                slot.status = "error"
-                            scheduler.set_worker_state(wid, "DEAD")
+                                my_slot.status = "error"
+                            if is_current_slot():
+                                scheduler.set_worker_state(wid, "DEAD")
                             break
                     finally:
-                        if slot.status != "error":
+                        if getattr(my_slot, "status", "ready") not in ("error", "released") and is_current_slot():
                             scheduler.set_worker_state(wid, "READY")
             except StopTask as exc:
                 scheduler.abort(exc)
             except Exception as exc:  # noqa: BLE001
                 emit_log(f"[{wid}] 远端 worker 异常：{exc}")
-                scheduler.set_worker_state(wid, "DEAD")
+                if is_current_slot():
+                    scheduler.set_worker_state(wid, "DEAD")
+            finally:
+                with threads_lock:
+                    entry = active_remote_slots.get(wid)
+                    if entry is not None and entry[0] is my_slot:
+                        active_remote_slots.pop(wid, None)
 
         thread = threading.Thread(target=run_remote, name=f"tts-{wid}", daemon=True)
         with threads_lock:
+            active_remote_slots[wid] = (slot, thread)
             threads.append(thread)
         thread.start()
+        report_progress_meta("synthesizing")
 
     def on_remote_failed(slot_id: str, exc: Exception) -> None:
-        scheduler.set_worker_state(slot_id, "DEAD")
+        if slot_id not in prune_and_alive_remote_ids():
+            scheduler.set_worker_state(slot_id, "DEAD")
         if not use_local:
             # In colab_only mode, if all remote slots died, abort with the first error.
             with scheduler._cond:  # noqa: SLF001
                 if not scheduler._any_remote_alive_locked():  # noqa: SLF001
                     scheduler.abort(RuntimeError(f"Colab 实例启动失败：{exc}"))
+
+    def launch_colab_acquire(*, is_recovery: bool = False) -> threading.Thread:
+        nonlocal active_colab_sig, colab_acquire_thread
+        count = cur_colab_count
+        variant = cur_colab_variant
+        accelerator = cur_colab_accelerator
+        shape = cur_colab_shape
+        git_url = cur_colab_git_url
+        startup_timeout = cur_colab_startup_timeout
+        request_timeout = cur_colab_request_timeout
+        active_colab_sig = (variant, accelerator, shape, git_url)
+
+        target_ids = [f"colab-{i}" for i in range(1, count + 1)]
+        alive_now = prune_and_alive_remote_ids()
+        for rid in target_ids:
+            if rid not in alive_now:
+                scheduler.register_worker(rid, "remote", "STARTING")
+
+        pre_warm_ids: set[str] = set()
+        try:
+            for snap in getattr(pool, "snapshot", lambda: [])() or ():
+                if isinstance(snap, dict) and snap.get("status") in ("ready", "busy") and snap.get("slot_id"):
+                    pre_warm_ids.add(str(snap["slot_id"]))
+        except Exception:
+            pre_warm_ids = set()
+        acquire_t0 = time.monotonic()
+
+        def run_acquire() -> None:
+            try:
+                pool.acquire_workers(
+                    count=count,
+                    model_variant=variant,
+                    accelerator=accelerator,
+                    shape=shape,
+                    git_url=git_url,
+                    startup_timeout=startup_timeout,
+                    request_timeout=request_timeout,
+                    log=emit_log,
+                    cancel_check=eu.check_cancel,
+                    on_worker_ready=lambda slot, _pw=pre_warm_ids, _t0=acquire_t0: spawn_remote_worker(
+                        slot, pre_warm_ids=_pw, acquire_t0=_t0
+                    ),
+                    on_worker_failed=on_remote_failed,
+                )
+                # Mark any pre-registered remote IDs still in STARTING (e.g. reused slot with
+                # a different ID) as DEAD so local workers don't wait forever on a phantom slot.
+                with scheduler._cond:  # noqa: SLF001
+                    for rid in target_ids:
+                        if scheduler._workers.get(rid, {}).get("state") == "STARTING":  # noqa: SLF001
+                            scheduler._workers[rid]["state"] = "DEAD"  # noqa: SLF001
+                    scheduler._cond.notify_all()  # noqa: SLF001
+            except StopTask as exc:
+                scheduler.abort(exc)
+            except Exception as exc:  # noqa: BLE001
+                if not use_local:
+                    scheduler.abort(exc)
+                else:
+                    if is_recovery:
+                        emit_log(f"⚠ 重新拉起 Colab 实例失败（{exc}），继续由当前可用算力处理")
+                    else:
+                        emit_log(f"⚠ Colab 启动失败（{exc}），全部任务转由本地处理")
+                    alive_after = prune_and_alive_remote_ids()
+                    for rid in target_ids:
+                        if rid not in alive_after:
+                            scheduler.set_worker_state(rid, "DEAD")
+                    with scheduler._cond:  # noqa: SLF001
+                        if (
+                            scheduler._workers.get("local", {}).get("state") == "DEAD"  # noqa: SLF001
+                            and not scheduler._any_remote_alive_locked()  # noqa: SLF001
+                        ):
+                            scheduler.abort(RuntimeError(f"本地与 Colab 算力均启动失败：{exc}"))
+
+        t = threading.Thread(target=run_acquire, name="colab-acquire", daemon=True)
+        colab_acquire_thread = t
+        t.start()
+        return t
+
+    def maybe_recover_colab_on_resume() -> None:
+        nonlocal cur_colab_enabled, cur_colab_count, cur_colab_variant
+        nonlocal cur_colab_accelerator, cur_colab_shape, cur_colab_git_url
+        nonlocal cur_colab_startup_timeout, cur_colab_request_timeout
+        nonlocal cur_prefer_numeric_remote, expected_workers
+
+        if not scheduler.has_unfinished_jobs():
+            return
+        if colab_acquire_thread is not None and colab_acquire_thread.is_alive():
+            return
+
+        if colab_config_loader is not None:
+            try:
+                live = colab_config_loader() or {}
+            except Exception:  # noqa: BLE001
+                live = {}
+            if "enabled" in live:
+                cur_colab_enabled = bool(live["enabled"])
+            if "colab_count" in live:
+                cur_colab_count = max(1, min(4, int(live["colab_count"] or 1)))
+            if "colab_variant" in live and live["colab_variant"]:
+                cur_colab_variant = str(live["colab_variant"])
+            if "colab_accelerator" in live and live["colab_accelerator"]:
+                cur_colab_accelerator = str(live["colab_accelerator"])
+            if "colab_shape" in live and live["colab_shape"]:
+                cur_colab_shape = str(live["colab_shape"])
+            if "colab_git_url" in live and live["colab_git_url"]:
+                cur_colab_git_url = str(live["colab_git_url"])
+            if "colab_startup_timeout" in live and live["colab_startup_timeout"] is not None:
+                cur_colab_startup_timeout = float(live["colab_startup_timeout"])
+            if "colab_request_timeout" in live and live["colab_request_timeout"] is not None:
+                cur_colab_request_timeout = float(live["colab_request_timeout"])
+            if "prefer_numeric_remote" in live:
+                cur_prefer_numeric_remote = bool(live["prefer_numeric_remote"])
+                scheduler.set_prefer_numeric_remote(cur_prefer_numeric_remote)
+
+        expected_workers = local_worker_count + (cur_colab_count if cur_colab_enabled else 0)
+        if not cur_colab_enabled or cur_colab_count <= 0:
+            return
+
+        alive_remotes = prune_and_alive_remote_ids()
+        new_sig = (
+            cur_colab_variant,
+            cur_colab_accelerator,
+            cur_colab_shape,
+            cur_colab_git_url,
+        )
+        if len(alive_remotes) < cur_colab_count or new_sig != active_colab_sig:
+            if len(alive_remotes) == 0:
+                emit_log(
+                    f"任务已继续：检测到当前无可用 Colab 实例，正在按设置重新拉起 "
+                    f"{cur_colab_count} 个实例（{cur_colab_accelerator} / {cur_colab_variant}）…"
+                )
+            elif len(alive_remotes) < cur_colab_count:
+                emit_log(
+                    f"任务已继续：当前仅 {len(alive_remotes)}/{cur_colab_count} 个 Colab 实例在线，"
+                    f"正在补齐缺失实例（{cur_colab_accelerator} / {cur_colab_variant}）…"
+                )
+            else:
+                emit_log(
+                    f"任务已继续：检测到 Colab 配置已变更，正在按新设置重建 "
+                    f"{cur_colab_count} 个实例（{cur_colab_accelerator} / {cur_colab_variant}）…"
+                )
+            launch_colab_acquire(is_recovery=True)
 
     if use_local and local_provider is not None:
         local_thread = threading.Thread(target=run_local_worker, name="tts-local", daemon=True)
@@ -1293,53 +1488,28 @@ def _synthesize_distributed(
 
     pool.mark_busy()
     try:
-        try:
-            pool.acquire_workers(
-                count=colab_count,
-                model_variant=colab_variant,
-                accelerator=colab_accelerator,
-                shape=colab_shape,
-                git_url=colab_git_url,
-                startup_timeout=colab_startup_timeout,
-                request_timeout=colab_request_timeout,
-                log=emit_log,
-                cancel_check=eu.check_cancel,
-                on_worker_ready=spawn_remote_worker,
-                on_worker_failed=on_remote_failed,
-            )
-            # Mark any pre-registered remote IDs still in STARTING (e.g. reused slot with
-            # a different ID) as DEAD so local workers don't wait forever on a phantom slot.
-            with scheduler._cond:  # noqa: SLF001
-                for rid in remote_ids:
-                    if scheduler._workers.get(rid, {}).get("state") == "STARTING":  # noqa: SLF001
-                        scheduler._workers[rid]["state"] = "DEAD"  # noqa: SLF001
-                scheduler._cond.notify_all()  # noqa: SLF001
-        except StopTask as exc:
-            scheduler.abort(exc)
-        except Exception as exc:
-            if not use_local:
-                scheduler.abort(exc)
-            else:
-                emit_log(f"⚠ Colab 启动失败（{exc}），全部任务转由本地处理")
-                for rid in remote_ids:
-                    scheduler.set_worker_state(rid, "DEAD")
-                with scheduler._cond:  # noqa: SLF001
-                    if scheduler._workers.get("local", {}).get("state") == "DEAD":  # noqa: SLF001
-                        scheduler.abort(RuntimeError(f"本地与 Colab 算力均启动失败：{exc}"))
+        last_resume_count = TaskRunner.current_resume_count()
+        if cur_colab_enabled and cur_colab_count > 0:
+            launch_colab_acquire(is_recovery=False)
 
-        # Wait for all spawned worker threads (local + ready remotes) to finish.
+        # Wait for all spawned worker threads (local + remotes + acquire) to finish.
         while True:
+            try:
+                eu.check_cancel()
+            except StopTask as exc:
+                scheduler.abort(exc)
+                raise
+            cur_resume = TaskRunner.current_resume_count()
+            if cur_resume > last_resume_count:
+                last_resume_count = cur_resume
+                maybe_recover_colab_on_resume()
             with threads_lock:
                 pending = [t for t in threads if t.is_alive()]
+            if colab_acquire_thread is not None and colab_acquire_thread.is_alive():
+                pending.append(colab_acquire_thread)
             if not pending:
                 break
-            for t in pending:
-                t.join(timeout=0.5)
-                try:
-                    eu.check_cancel()
-                except StopTask as exc:
-                    scheduler.abort(exc)
-                    raise
+            pending[0].join(timeout=0.2)
     finally:
         pool.mark_idle(log=emit_log)
 
@@ -1728,6 +1898,37 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     if done_now % 10 == 0 or done_now == len(pending_jobs):
                         flush_cache()
 
+                def load_live_colab_config() -> Dict[str, Any]:
+                    live_mode = str(load_key_or("dubbing.execution_mode", "local") or "local").strip().lower()
+                    if live_mode not in ("local", "hybrid", "colab_only"):
+                        live_mode = "local"
+                    return {
+                        "enabled": live_mode in ("hybrid", "colab_only"),
+                        "colab_count": max(1, min(4, int(load_key_or("dubbing.colab.instance_count", 1) or 1))),
+                        "colab_variant": resolve_colab_model_variant(
+                            model,
+                            str(load_key_or("dubbing.colab.model_variant", "follow_local") or "follow_local"),
+                        ),
+                        "colab_accelerator": str(load_key_or("dubbing.colab.accelerator", "auto") or "auto"),
+                        "colab_shape": str(load_key_or("dubbing.colab.shape", "standard") or "standard"),
+                        "colab_git_url": str(
+                            load_key_or(
+                                "dubbing.colab.ming_git_url",
+                                "https://github.com/inclusionAI/Ming-3.0-tts.git",
+                            )
+                            or "https://github.com/inclusionAI/Ming-3.0-tts.git"
+                        ),
+                        "colab_startup_timeout": float(
+                            load_key_or("dubbing.colab.startup_timeout_seconds", 900) or 900
+                        ),
+                        "colab_request_timeout": float(
+                            load_key_or("dubbing.colab.request_timeout_seconds", 180) or 180
+                        ),
+                        "prefer_numeric_remote": bool(
+                            load_key_or("dubbing.colab.prefer_numeric_remote", True)
+                        ),
+                    }
+
                 detected_sample_rate, worker_stats = _synthesize_distributed(
                     jobs=pending_jobs,
                     voice=voice,
@@ -1747,6 +1948,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     on_job_done=on_job_done,
                     log=log,
                     telemetry_out=telemetry,
+                    colab_config_loader=load_live_colab_config,
                 )
                 if worker_stats:
                     summary = "，".join(f"{k}: {v} 句" for k, v in sorted(worker_stats.items()))

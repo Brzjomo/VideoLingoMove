@@ -377,6 +377,9 @@ class ColabRuntimePool:
                         slot.release()
                     except Exception:
                         pass
+                    with self._lock:
+                        if slot in self._slots:
+                            self._slots.remove(slot)
                     return
                 if not isinstance(exc, Exception):
                     raise
@@ -387,6 +390,9 @@ class ColabRuntimePool:
                     slot.release()
                 except Exception:
                     pass
+                with self._lock:
+                    if slot in self._slots:
+                        self._slots.remove(slot)
                 if on_worker_failed is not None:
                     on_worker_failed(slot.slot_id, exc)
 

@@ -1,5 +1,22 @@
 # 更新日志
 
+## v4.3.39 — 2026-12-14
+
+支持配音任务暂停后继续时自动按设置重新拉起或补齐缺失的 Colab 实例，并增强 OAuth Token 刷新在代理波动下的瞬时 TLS/网络重试能力。
+
+- **暂停后继续自动恢复 Colab 实例**：
+  - `TaskRunner` 新增 `_resume_count` 与 `current_resume_count()`，`resume()` 解除暂停阻塞前递增计数并在 `start()` / `reset()` 清零。
+  - `TTSScheduler` 新增 `has_unfinished_jobs()`、`clear_worker_failures()`、`release_job()` 与 `set_prefer_numeric_remote()`，远程 worker 重新进入 `STARTING`/`READY` 时复位数字符号回退标记，允许同编号替换实例接手先前失败任务。
+  - `core/dubbing/timeline.py` 将 Colab 启动封装为 `launch_colab_acquire()`，在 `_synthesize_distributed()` 监控循环中感知恢复后通过 `colab_config_loader` 读取最新配置，在无可用实例、在线数少于设置或配置变更时自动重新拉起/补齐实例；通过 `active_remote_slots` 防止对已存活热复用实例重复起线程或被旧线程覆盖状态。
+- **OAuth 刷新网络重试与槽位清理**：
+  - `ColabAuthManager._refresh_creds()` 对 `TransportError` / `SSLError`（如 `SSLZeroReturnError`）/ `ConnectionError` / `Timeout` 增加最多 3 次退避重试（`1.0s`、`2.5s`），每次重建并关闭 HTTP 会话；对 `RefreshError` 等凭证失效错误仍立即报错。
+  - `ColabRuntimePool.acquire_workers()` 在启动失败或取消释放后立即从 `_slots` 移除失效槽位，避免状态快照残留。
+- **工程协作规范与忽略规则**：
+  - 新增根目录 [AGENTS.md](AGENTS.md) 固化版本迭代与提交规范，同步清理 `.gitignore`（放行 `!AGENTS.md`、显式忽略 `/参考文档/`、去除重复条目并统一 LF 换行）。
+- **测试与文档**：在 `tests/test_colab_tts.py`、`tests/test_task_runner_pause.py`、`tests/test_pack_release.py` 补充恢复计数、OAuth 重试、失败槽位清理与暂停继续重拉起 Colab 集成测试，并更新 `devdocs/05-guides/14-colab-tts-guide.md`。
+
+---
+
 ## v4.3.38 — 2026-12-14
 
 修复视频末尾无解说时中文配音副音轨短于视频，导致播放器在尾段点击或拖动进度条跳回开头重播的问题。

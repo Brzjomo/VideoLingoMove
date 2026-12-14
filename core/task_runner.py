@@ -60,6 +60,7 @@ class TaskRunner:
     _thread: Optional[threading.Thread] = None
     _steps: List[Tuple[str, Callable]] = field(default_factory=list)
     _started: bool = False
+    _resume_count: int = 0
 
     # 类级指针，让 core 里的长循环无需持有 runner 引用即可调用
     # TaskRunner.check_cancel()。只在 start() 起的后台线程内有意义。
@@ -124,6 +125,14 @@ class TaskRunner:
         if isinstance(meta, dict):
             runner.subprogress_meta = dict(meta)
 
+    @classmethod
+    def current_resume_count(cls) -> int:
+        """返回当前活跃 runner 的暂停→继续计数；无活跃 runner 时返回 0。"""
+        runner = cls._current
+        if runner is None:
+            return 0
+        return int(runner._resume_count)
+
     # ------ 控制接口 ------
 
     def start(self, steps: List[Tuple[str, Callable]]):
@@ -154,6 +163,7 @@ class TaskRunner:
         self.step_paused_total = 0.0
         self._step_pause_started = 0.0
         self.paused_for_review = False
+        self._resume_count = 0
         self._stop_event.clear()
         if start_paused:
             self._pause_event.clear()
@@ -181,6 +191,7 @@ class TaskRunner:
                 self.step_paused_total += max(
                     0.0, time.time() - self._step_pause_started)
                 self._step_pause_started = 0.0
+            self._resume_count += 1
             self._pause_event.set()
             self.paused_for_review = False
             self.state = "running"
@@ -223,6 +234,7 @@ class TaskRunner:
             self._steps = []
             self._thread = None
             self._started = False
+            self._resume_count = 0
             self._stop_event.clear()
             self._pause_event.set()
 

@@ -59,13 +59,52 @@ class TTSScheduler:
     def register_worker(self, worker_id: str, kind: str, state: str = "READY") -> None:
         with self._cond:
             self._workers[worker_id] = {"kind": kind, "state": state}
+            if kind == "remote" and state in ("STARTING", "READY"):
+                self._fallback_logged = False
+                self._waiting_remote_logged = False
             self._cond.notify_all()
 
     def set_worker_state(self, worker_id: str, state: str) -> None:
         with self._cond:
             if worker_id in self._workers:
                 self._workers[worker_id]["state"] = state
+                if self._workers[worker_id].get("kind") == "remote" and state in ("STARTING", "READY"):
+                    self._fallback_logged = False
+                    self._waiting_remote_logged = False
                 self._cond.notify_all()
+
+    def has_unfinished_jobs(self) -> bool:
+        """Return True when the scheduler is still active and has pending/in-flight jobs."""
+        with self._cond:
+            return (
+                not self._aborted
+                and not self._all_done_locked()
+                and not any(job.status == "FAILED" for job in self.jobs)
+            )
+
+    def clear_worker_failures(self, worker_id: str) -> None:
+        """Clear prior per-worker failure marks on PENDING jobs for a freshly booted replacement."""
+        with self._cond:
+            for job in self.jobs:
+                if job.status == "PENDING":
+                    job.failed_workers.discard(worker_id)
+            self._cond.notify_all()
+
+    def release_job(self, worker_id: str, job_index: int) -> None:
+        """Return an IN_FLIGHT job to PENDING without penalizing attempts when a worker steps down."""
+        with self._cond:
+            job = self.jobs[job_index]
+            if job.assigned_worker == worker_id and job.status == "IN_FLIGHT":
+                job.status = "PENDING"
+                job.assigned_worker = ""
+                job.attempts = max(0, job.attempts - 1)
+                self._cond.notify_all()
+
+    def set_prefer_numeric_remote(self, enabled: bool) -> None:
+        """Update numeric-remote scheduling preference dynamically."""
+        with self._cond:
+            self.prefer_numeric_remote = bool(enabled)
+            self._cond.notify_all()
 
     def abort(self, error: Optional[BaseException] = None) -> None:
         with self._cond:

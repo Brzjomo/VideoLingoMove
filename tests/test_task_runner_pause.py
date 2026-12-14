@@ -198,6 +198,54 @@ class TestCancelCheckpoints(unittest.TestCase):
             runner.stop()
             runner.wait(2)
 
+    def test_resume_count_increments_on_resume_and_resets(self):
+        import easy_util as eu
+
+        self.assertEqual(TaskRunner.current_resume_count(), 0)
+        counts = []
+        step_entered = threading.Event()
+        allow_tick = threading.Event()
+
+        def step():
+            counts.append(TaskRunner.current_resume_count())
+            step_entered.set()
+            while len(counts) < 3:
+                allow_tick.wait(2)
+                eu.check_cancel()
+                counts.append(TaskRunner.current_resume_count())
+                allow_tick.clear()
+
+        runner = TaskRunner()
+        runner.start([("配音（副音轨）", step)])
+        try:
+            self.assertTrue(step_entered.wait(2))
+            self.assertEqual(counts[0], 0)
+
+            runner.pause()
+            allow_tick.set()
+            time.sleep(0.1)
+            runner.resume()
+            time.sleep(0.1)
+            self.assertEqual(counts[-1], 1)
+
+            runner.pause()
+            allow_tick.set()
+            time.sleep(0.1)
+            runner.resume()
+            self.assertTrue(runner.wait(3))
+            self.assertEqual(counts, [0, 1, 2])
+        finally:
+            allow_tick.set()
+            runner.stop()
+            runner.wait(2)
+
+        runner.reset()
+        self.assertEqual(runner._resume_count, 0)  # noqa: SLF001
+        seen_after_reset = []
+        runner.start([("step", lambda: seen_after_reset.append(TaskRunner.current_resume_count()))])
+        self.assertTrue(runner.wait(2))
+        self.assertEqual(seen_after_reset, [0])
+
 
 if __name__ == "__main__":
     unittest.main()

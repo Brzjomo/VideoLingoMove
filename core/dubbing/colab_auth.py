@@ -12,6 +12,7 @@ import json
 import os
 import ssl
 import threading
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -425,13 +426,36 @@ class ColabAuthManager:
         return creds
 
     def _refresh_creds(self, creds: Any) -> Any:
+        from google.auth.exceptions import TransportError
         from google.auth.transport.requests import Request
 
-        session = build_requests_session(self.proxy)
-        try:
-            creds.refresh(Request(session=session))
-        except Exception as exc:
-            raise ColabAuthError(f"刷新 Google 授权 Token 失败（请尝试重新登录或检查代理）：{exc}") from exc
+        delays = (1.0, 2.5)
+        transient_types = (
+            TransportError,
+            requests.exceptions.SSLError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        )
+        for attempt in range(3):
+            session = build_requests_session(self.proxy)
+            try:
+                creds.refresh(Request(session=session))
+                return creds
+            except transient_types as exc:
+                if attempt >= len(delays):
+                    raise ColabAuthError(
+                        f"刷新 Google 授权 Token 失败（请尝试重新登录或检查代理）：{exc}"
+                    ) from exc
+                time.sleep(delays[attempt])
+            except Exception as exc:
+                raise ColabAuthError(
+                    f"刷新 Google 授权 Token 失败（请尝试重新登录或检查代理）：{exc}"
+                ) from exc
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
         return creds
 
     def get_access_token(self, *, force_refresh: bool = False) -> str:
