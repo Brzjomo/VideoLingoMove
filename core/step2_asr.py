@@ -81,6 +81,7 @@ from core.all_whisper_methods.whisperX_utils import process_transcription, conve
 from core.step1_input import find_media_file
 from core.asr_router import resolve_backend, normalize_language, configured_backend
 from core.subprocess_utils import run_hidden
+from core.vram_utils import detect_and_reclaim_main_process_vram, reclaim_torch_cuda_vram
 
 
 #: 本次运行选定的后端（transcribe() 里设置，分段调用时复用，避免每段重复探测）
@@ -237,6 +238,9 @@ def transcribe_audio_with_whisper(audio_file: str, start: float, end: float) -> 
         rprint(f"[cyan]📦 Batch size:[/cyan] {batch_size}, [cyan]⚙️ Compute type:[/cyan] {compute_type}")
     rprint(f"[green]▶️ Starting WhisperX for segment {start:.2f}s to {end:.2f}s...[/green]")
     
+    model = None
+    model_a = None
+    audio_tensor = None
     try:
         model_name = load_whisper_model_name(WHISPER_LANGUAGE)
         model_name = resolve_whisper_model(model_name, MODEL_DIR)
@@ -320,9 +324,8 @@ def transcribe_audio_with_whisper(audio_file: str, start: float, end: float) -> 
         result = model.transcribe(audio_numpy, batch_size=batch_size, print_progress=True)
 
         # Free GPU resources
-        gc.collect()
-        torch.cuda.empty_cache()
-        del model
+        model = None
+        reclaim_torch_cuda_vram(clear_cublas=True)
 
         # Save language
         save_language(result['language'])
@@ -351,9 +354,9 @@ def transcribe_audio_with_whisper(audio_file: str, start: float, end: float) -> 
         result = whisperx.align(result["segments"], model_a, metadata, audio_tensor, device, return_char_alignments=False)
 
         # Free GPU resources again
-        gc.collect()
-        torch.cuda.empty_cache()
-        del model_a
+        model_a = None
+        audio_tensor = None
+        reclaim_torch_cuda_vram(clear_cublas=True)
 
         # Adjust timestamps
         for segment in result['segments']:
@@ -368,6 +371,11 @@ def transcribe_audio_with_whisper(audio_file: str, start: float, end: float) -> 
     except Exception as e:
         rprint(f"[red]WhisperX processing error:[/red] {e}")
         raise
+    finally:
+        model = None
+        model_a = None
+        audio_tensor = None
+        reclaim_torch_cuda_vram(clear_cublas=True)
 
 
 def transcribe_audio(audio_file: str, start: float, end: float) -> Dict:
@@ -512,8 +520,16 @@ def transcribe():
     try:
         from core.dubbing.local_pool import get_local_pool
 
+        low_reserve = bool(load_key_or("dubbing.low_vram_reserve", False))
+        backend_cfg = configured_backend()
+        qwen_size = str(load_key_or("asr.qwen_model", "1.7b") or "1.7b").strip().lower()
+        if backend_cfg != "whisper" and qwen_size == "0.6b":
+            needed_mb = 3500.0 if low_reserve else 4200.0
+        else:
+            needed_mb = 5200.0 if low_reserve else 6500.0
+
         get_local_pool().ensure_vram_headroom(
-            needed_mb=6500.0,
+            needed_mb=needed_mb,
             device=str(load_key_or("dubbing.device", "cuda:0") or "cuda:0"),
             log=rprint,
         )
@@ -522,76 +538,81 @@ def transcribe():
 
     convert_video_to_audio(video_file)
 
-    # step1 Demucs vocal separation:
-    if load_key("demucs"):
-        demucs_main()
-    
-    import contextlib
+    try:
+        # step1 Demucs vocal separation:
+        if load_key("demucs"):
+            demucs_main()
 
-    qwen_mod = None
-    if configured_backend() != "whisper":
-        try:
-            from core import qwen_asr as qwen_mod
-        except Exception:
-            qwen_mod = None
-    qwen_scope = qwen_mod.keep_models_loaded() if qwen_mod is not None else contextlib.nullcontext()
+        import contextlib
 
-    with qwen_scope:
-        # step2 选择 ASR 后端：默认 auto（ja/ko → whisper，其余 → qwen），也可强制
-        # 配置 `asr.backend: qwen|whisper`。语言为 auto 时先用 Qwen 探一次语言再分流。
-        backend_language = load_key_or("whisper.language", "")
-        if normalize_language(backend_language) is None and configured_backend() == "auto":
+        qwen_mod = None
+        if configured_backend() != "whisper":
             try:
-                if qwen_mod is None:
-                    from core import qwen_asr as qwen_mod
+                from core import qwen_asr as qwen_mod
+            except Exception:
+                qwen_mod = None
+        qwen_scope = qwen_mod.keep_models_loaded() if qwen_mod is not None else contextlib.nullcontext()
 
-                probed = qwen_mod.detect_language(RAW_AUDIO_FILE, seconds=30)
-                if probed:
-                    backend_language = probed
-                    rprint(f"[cyan]🌐 语言探测（Qwen, 前 30s）：{probed}[/cyan]")
-            except Exception as error:
-                rprint(f"[yellow]⚠️ 语言探测失败，按默认后端继续：{error}[/yellow]")
-        asr_engine = resolve_backend(backend_language)
-        if asr_engine != "qwen" and qwen_mod is not None:
-            # 切到 Whisper 时立刻释放语言探测缓存的 Qwen 模型，避免占显存
-            qwen_mod.release_cached_models()
+        with qwen_scope:
+            # step2 选择 ASR 后端：默认 auto（ja/ko → whisper，其余 → qwen），也可强制
+            # 配置 `asr.backend: qwen|whisper`。语言为 auto 时先用 Qwen 探一次语言再分流。
+            backend_language = load_key_or("whisper.language", "")
+            if normalize_language(backend_language) is None and configured_backend() == "auto":
+                try:
+                    if qwen_mod is None:
+                        from core import qwen_asr as qwen_mod
 
-        global _ACTIVE_BACKEND
-        _ACTIVE_BACKEND = asr_engine
-        rprint(f"[cyan]🔧 ASR backend: {asr_engine}（语言 {backend_language!r}）[/cyan]")
+                    probed = qwen_mod.detect_language(RAW_AUDIO_FILE, seconds=30)
+                    if probed:
+                        backend_language = probed
+                        rprint(f"[cyan]🌐 语言探测（Qwen, 前 30s）：{probed}[/cyan]")
+                except Exception as error:
+                    rprint(f"[yellow]⚠️ 语言探测失败，按默认后端继续：{error}[/yellow]")
+            asr_engine = resolve_backend(backend_language)
+            if asr_engine != "qwen" and qwen_mod is not None:
+                # 切到 Whisper 时立刻释放语言探测缓存的 Qwen 模型，避免占显存
+                qwen_mod.release_cached_models()
 
-        # whisper 与 qwen 共用同一条音频准备链路（qwen 内部再按需解码）
-        choose_audio = enhance_vocals(asr_engine=asr_engine) if load_key("demucs") else RAW_AUDIO_FILE
-        whisper_audio = compress_audio(choose_audio, WHISPER_FILE)
-        audio_for_split = whisper_audio
+            global _ACTIVE_BACKEND
+            _ACTIVE_BACKEND = asr_engine
+            rprint(f"[cyan]🔧 ASR backend: {asr_engine}（语言 {backend_language!r}）[/cyan]")
 
-        # step3 Extract audio
-        segments = split_audio(audio_for_split)
+            # whisper 与 qwen 共用同一条音频准备链路（qwen 内部再按需解码）
+            choose_audio = enhance_vocals(asr_engine=asr_engine) if load_key("demucs") else RAW_AUDIO_FILE
+            whisper_audio = compress_audio(choose_audio, WHISPER_FILE)
+            audio_for_split = whisper_audio
 
-        # step4 Transcribe audio
-        all_results = []
-        for start, end in segments:
-            # 暂停时在此阻塞，停止时抛 StopTask 退出（分段结果已写入缓存，
-            # 重新开始时只需补缺失的段）
-            eu.check_cancel()
+            # step3 Extract audio
+            segments = split_audio(audio_for_split)
 
-            audio_file_for_transcription = whisper_audio
+            # step4 Transcribe audio
+            all_results = []
+            for start, end in segments:
+                # 暂停时在此阻塞，停止时抛 StopTask 退出（分段结果已写入缓存，
+                # 重新开始时只需补缺失的段）
+                eu.check_cancel()
 
-            # 分段级缓存：长视频中途失败/被中断时，重跑只需补缺失的段
-            part = f"{start:.2f}_{end:.2f}"
-            if cache_key:
-                cached_part = transcription_cache.read_result(cache_key, part)
-                if cached_part:
-                    rprint(f"[cyan]♻️ 复用缓存分段 {part}[/cyan]")
-                    all_results.append(cached_part['result'])
-                    continue
+                audio_file_for_transcription = whisper_audio
 
-            result = transcribe_audio(audio_file_for_transcription, start, end)
-            if cache_key:
-                transcription_cache.write_result(
-                    cache_key, part, result, result.get('language')
-                )
-            all_results.append(result)
+                # 分段级缓存：长视频中途失败/被中断时，重跑只需补缺失的段
+                part = f"{start:.2f}_{end:.2f}"
+                if cache_key:
+                    cached_part = transcription_cache.read_result(cache_key, part)
+                    if cached_part:
+                        rprint(f"[cyan]♻️ 复用缓存分段 {part}[/cyan]")
+                        all_results.append(cached_part['result'])
+                        continue
+
+                result = transcribe_audio(audio_file_for_transcription, start, end)
+                if cache_key:
+                    transcription_cache.write_result(
+                        cache_key, part, result, result.get('language')
+                    )
+                all_results.append(result)
+    finally:
+        detect_and_reclaim_main_process_vram(
+            threshold_mb=128.0, log=rprint, reason="ASR 转录结束"
+        )
     
     # step5 Combine results
     combined_result = {'segments': []}

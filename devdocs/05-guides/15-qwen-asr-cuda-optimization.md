@@ -5,6 +5,7 @@ source_files:
  - core/qwen_asr.py
  - core/speech_edges.py
  - core/step2_asr.py
+ - core/vram_utils.py
  - app/settings.py
  - config.example.yaml
 status: verified
@@ -27,7 +28,8 @@ last_verified: 2026-12-15
 | --- | --- |
 | `core/qwen_asr.py` | `_QwenCudaGraphDecoder`（`StaticCache` + `CUDA Graph` + 尾 token `lm_head`）、45 秒子窗口并行转录与批量 `ForcedAligner`、逻辑段回并、整批语言探测、模型会话复用与显存回收 |
 | `core/speech_edges.py` | `_load_vad_model()` 缓存模型加载（优先 `onnxruntime`），`trim_speech_windows()` 左右边界向内块扫描 |
-| `core/step2_asr.py` | `transcribe()` 用 `keep_models_loaded()` 包裹语言探测与分段循环；分流至 Whisper 时立刻释放 Qwen 缓存 |
+| `core/step2_asr.py` | `transcribe()` 用 `keep_models_loaded()` 包裹语言探测与分段循环；分流至 Whisper 时立刻释放 Qwen 缓存；退出与 WhisperX/Demucs 结束后调用 `core/vram_utils.py` 回收显存 |
+| `core/vram_utils.py` | 惰性检测主进程 PyTorch CUDA 保留显存与残留 Qwen 缓存，安全清理 cuBLAS workspace 并执行 `empty_cache()` / `ipc_collect()`（v4.3.43） |
 | `app/settings.py` | 设置窗「语音识别（ASR）」页新增「Qwen GPU 加速（CUDA）」分组（并发、CUDA Graph、切分子窗口及后端联动） |
 | `config.example.yaml` | 新增 `asr.qwen_batch_size`、`asr.qwen_cuda_graph`、`asr.qwen_window_seconds` 模板说明 |
 | `tests/test_qwen_asr_perf.py` | 批处理、动态 batch 估算、OOM 回退、子窗口合并、首窗口快败、模型缓存与 VAD 边缘扫描单测 |
@@ -58,6 +60,7 @@ last_verified: 2026-12-15
 
 - `keep_models_loaded()` 与 `release_cached_models()` 在 `step2_asr.transcribe()` 期间缓存 ASR 与 Aligner 实例，避免 `detect_language()` 后重复加载 1.7B；若 `resolve_backend()` 选定 `whisper`，立刻释放 Qwen 缓存。
 - `asr_session()` 通过可变 `state` 字典与 `finally:` 清理消除 `run` 闭包对模型/解码器的残留引用，并在退出 `asr_session` 时主动调用 `decoder.clear_graphs()`，确保在加载 `ForcedAligner-0.6B` 前释放图缓存与静态 KV 池（若剩余可用显存 `< 2800 MB` 会先释放 ASR 权重以防止 8 GB 显卡 OOM）。
+- **v4.3.43 显存彻底回收修复**：修复 `release_cached_models()` / `asr_session()` / `_align()` 在调用 `_free()` 前残留解包局部变量强引用的问题，并通过 `core/vram_utils.py::reclaim_torch_cuda_vram(clear_cublas=True)` 在全部模型与 CUDA Graph 释放后调用 `torch._C._cuda_clearCublasWorkspaces()` + `empty_cache()` + `ipc_collect()`，解除 Windows 下 PyTorch C++ cuBLAS workspace 钉住 multi-GB caching allocator segment 的问题；`step2_asr.transcribe()` 退出 `finally:` 块同步调用 `detect_and_reclaim_main_process_vram()` 兜底回收。
 
 ### 4. Silero VAD 边缘快速扫描（`core/speech_edges.py`）
 
@@ -85,7 +88,7 @@ last_verified: 2026-12-15
   .\.venv\Scripts\python.exe -m unittest tests/test_qwen_fallback.py tests/test_qwen_asr_perf.py tests/test_asr_router.py tests/test_asr_models.py tests/test_transcription_cache.py tests/test_no_speech.py tests/test_pack_release.py tests/test_engine.py tests/test_utterance_mode.py tests/test_qt_ui.py -v
   ```
 - **RTX 3080 (20 GB) 实测**（`output/audio/raw.mp3`，`1693.12s` / 28.22 分钟，`1.7b` + `language: auto`）：
-  - 全片端到端（含首次加载 1.7B、`detect_language`、11 逻辑窗口 / 33 次探测 / 44 子窗口转录、`ForcedAligner-0.6B` 对齐）：总耗时 **`56.64s`**（`RTF = 0.0335`，**`29.9x` 实时**；`time transcribe: 31.19s`、`time align: 5.75s`），峰值显存 **`7.33 GB`**，退出 `keep_models_loaded()` 后已分配显存 **`42.60 MB`**。
+  - 全片端到端（含首次加载 1.7B、`detect_language`、11 逻辑窗口 / 33 次探测 / 44 子窗口转录、`ForcedAligner-0.6B` 对齐）：总耗时 **`56.64s`**（`RTF = 0.0335`，**`29.9x` 实时**；`time transcribe: 31.19s`、`time align: 5.75s`），峰值显存 **`7.33 GB`**，退出 `keep_models_loaded()` 后已分配显存 **`42.60 MB`**（v4.3.43 修复局部引用与 cuBLAS workspace 清理后，连续两轮退出 `keep_models_loaded()` 均降至 **`alloc=0.0 MB, reserved=0.0 MB`**）。
   - 180s 热态对比：`graph_on = 5.42s`（`time transcribe: 4.67s`）vs `graph_off = 11.53s`（`time transcribe: 10.82s`），输出逐字完全一致（`600` 词）。
   - 切分子窗口质量对比（180s 音频，以 180s 整段为基准）：`45s` 词相似度 `97.61%`、`60s` `97.37%`、`30s` `96.73%`。
 

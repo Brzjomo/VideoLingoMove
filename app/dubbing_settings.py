@@ -98,6 +98,18 @@ class DubbingSettingsPanel(QWidget):
         local_perf_row.addWidget(self.cuda_graph)
         base_form.addRow("本地并发", local_perf_row)
 
+        self.low_vram_reserve = QCheckBox(
+            "极低显存预留（仅留约 0.25 GB，不跑其他 GPU 程序时可多开 worker）"
+        )
+        self.low_vram_reserve.setChecked(bool(load_key_or("dubbing.low_vram_reserve", False)))
+        self.low_vram_reserve.setToolTip(
+            "默认会预留 1.5–2.0 GB 显存给系统桌面和其他 GPU 程序；\n"
+            "开启后仅保留约 0.25 GB 显存作为底线，并将自动缩容阈值同步放宽至 0.25 GB / 0.125 GB，"
+            "可在不运行其他高显存应用时尽量多开本地并发 worker（如发生显存不足仍会自动降并发重试）。"
+        )
+        self.low_vram_reserve.toggled.connect(self._sync_local_worker_controls)
+        base_form.addRow("", self.low_vram_reserve)
+
         self.local_workers_hint = QLabel()
         self.local_workers_hint.setStyleSheet("color: gray")
         self.local_workers_hint.setWordWrap(True)
@@ -300,15 +312,18 @@ class DubbingSettingsPanel(QWidget):
         exec_mode = str(self.execution_mode.currentData() or "local")
         local_active = exec_mode != "colab_only"
         is_auto = self.local_workers.currentData() == "auto"
+        low_reserve = self.low_vram_reserve.isChecked()
         self.local_workers.setEnabled(local_active)
         self.cuda_graph.setEnabled(local_active)
         self.local_dynamic_scale.setEnabled(local_active and is_auto)
+        self.low_vram_reserve.setEnabled(local_active)
         if not local_active:
             self.local_workers_hint.setText("当前为「仅 Colab」模式，本地 GPU 不参与配音合成。")
         elif is_auto:
+            reserve_desc = "当前为极低预留模式（仅预留约 0.25 GB）" if low_reserve else "默认预留 1.5–2.0 GB 给桌面与其它程序"
             self.local_workers_hint.setText(
                 "启动时按空闲显存、内存与待配音句数自动决定并发数；开启「动态扩缩容」后会在合成期间"
-                "按 GPU 功耗/显存/温度余量自动增减本地 worker。"
+                f"按 GPU 功耗/显存/温度余量自动增减本地 worker（{reserve_desc}）。"
             )
         else:
             count = int(self.local_workers.currentData() or 1)
@@ -420,6 +435,7 @@ class DubbingSettingsPanel(QWidget):
             "dubbing.execution_mode": self.execution_mode.currentData(),
             "dubbing.local_workers": self.local_workers.currentData(),
             "dubbing.local_dynamic_scale": self.local_dynamic_scale.isChecked(),
+            "dubbing.low_vram_reserve": self.low_vram_reserve.isChecked(),
             "dubbing.cuda_graph": self.cuda_graph.isChecked(),
             "dubbing.ming_repo": self.repo.text().strip(),
             "dubbing.ming_python": self.python.text().strip(),
@@ -458,7 +474,7 @@ class DubbingSettingsDialog(QDialog):
         # 代理常用控件属性，保持与历史单测/调用方的完全兼容
         for name in (
             "enabled", "backend", "execution_mode", "btn_colab_config",
-            "local_workers", "local_dynamic_scale", "cuda_graph", "local_workers_hint",
+            "local_workers", "local_dynamic_scale", "low_vram_reserve", "cuda_graph", "local_workers_hint",
             "repo", "python", "model", "device",
             "voice_mode", "preset", "preset_refresh", "preset_hint",
             "max_speedup", "merge_gap", "loudness_mode", "loudness_target",

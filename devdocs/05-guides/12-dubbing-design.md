@@ -550,3 +550,14 @@ TTS 会一路合成到整段结束；点停止则引擎线程继续跑，最后�
    - `LocalRuntimePool` 在批量队列期间跨视频复用已加载模型与 CUDA Graph 的本地 worker，并通过 `record_measured_vram()` / `get_measured_vram()` 在会话内记住实测单实例显存占用；即使下一视频在 ASR 缓存未命中前调用 `ensure_vram_headroom(needed_mb=6500)` 让出了 1 个 worker，再次进入配音时也能按实测显存与统一预留立即补齐并发。
    - 队列全部完成后触发 `mark_idle()`，按空闲超时自动释放显存；窗口关闭时 `release_all()` 兜底清理。
 4. **相关配置键**：`dubbing.local_workers`（`auto` 或 `1..6`）、`dubbing.local_dynamic_scale`（默认 `true`）、`dubbing.cuda_graph`（默认 `true`）、`dubbing.local_idle_release_minutes`（默认 `3`）。
+
+## 二十一、主进程显存自动回收与极低显存预留模式（v4.3.43）
+
+针对 ASR 完成后主进程残留 PyTorch/cuBLAS 显存导致后续本地 TTS 少开 worker，以及独占 GPU 场景下默认 1.5–2.0 GB 显存预留偏保守的问题，v4.3.43 补充以下机制：
+
+1. **主进程显存自动检测与回收（`core/vram_utils.py` / `local_pool.py` / `timeline.py`）**：
+   - `core/vram_utils.py` 提供 `reclaim_torch_cuda_vram()` 与 `detect_and_reclaim_main_process_vram()`（惰性检查 `sys.modules.get("torch")`，避免 GUI 启动提前导入 PyTorch），在主进程无活动模型时释放遗留 Qwen 缓存并清理 cuBLAS workspace 与 CUDA allocator segment；若回收后仍保留 `>= 512 MB` 则打印检测告警。
+   - `LocalRuntimePool.ensure_vram_headroom()` 在卸载空闲配音 worker 前先调用 `detect_and_reclaim_main_process_vram()` 回收主进程显存；`timeline.py` 在 `run_dubbing()` 进入配音前、`run_local_scaler()` 启动前以及动态扩缩容探测到空闲显存不足时自动执行检测回收并刷新快照。
+2. **极低显存预留模式（`dubbing.low_vram_reserve`，默认 `false`）**：
+   - 配置入口位于「配音（TTS）→ 基础与运行环境 → 本地并发」下的「极低显存预留」复选框（`app/dubbing_settings.py`）与 `config.example.yaml`。
+   - 开启后，`compute_vram_reserve_mb(..., low_reserve=True)` 将预留由默认的 `1.5–2.0 GB` 降至 `256 MB`（约 `0.25 GB`）；`LocalAutoscaler(low_vram_reserve=True)` 将持续降容门槛从 `1536 MB` 降至 `256 MB`、紧急降容门槛从 `1024 MB` 降至 `128 MB`（防止刚扩容出的 worker 立刻被降容回收，若仍触发 OOM 则由既有 OOM 降上限重派兜底）；同步放宽 Qwen ASR 批处理预留（`384 MB`）与 `step2_asr` 转录前 `ensure_vram_headroom` 门槛。

@@ -72,6 +72,7 @@ dubbing:
   execution_mode: local
   local_workers: auto       # auto=按显存/算力自动择优；1~6=固定本地并发 worker 数
   local_dynamic_scale: true # auto 模式下根据实时 GPU/显存/队列动态扩缩容
+  low_vram_reserve: false   # true=极低显存预留（仅留约 0.25 GB，不跑其他 GPU 程序时可多开本地 worker；默认 false 预留 1.5–2.0 GB）
   cuda_graph: true          # 0.5B 模型开启 CUDA Graph + TF32 单卡推理加速（自动兼容回退）
   # Google Colab 远端算力与负载均衡配置
   colab:

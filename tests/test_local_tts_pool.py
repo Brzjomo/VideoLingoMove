@@ -83,6 +83,8 @@ class TestLocalPoolHelpers(unittest.TestCase):
         self.assertAlmostEqual(local_pool.compute_vram_reserve_mb(16384.0), 1638.4)
         self.assertEqual(local_pool.compute_vram_reserve_mb(20480.0), 2048.0)
         self.assertEqual(local_pool.compute_vram_reserve_mb(24576.0), 2048.0)
+        self.assertEqual(local_pool.compute_vram_reserve_mb(20480.0, low_reserve=True), 256.0)
+        self.assertEqual(local_pool.compute_vram_reserve_mb(8192.0, low_reserve=True), 256.0)
         self.assertTrue(local_pool.is_cuda_oom_error("CUDA out of memory. Tried to allocate 200 MiB"))
         self.assertTrue(local_pool.is_cuda_oom_error("cudaErrorMemoryAllocation"))
         self.assertTrue(local_pool.is_cuda_oom_error("CUBLAS_STATUS_ALLOC_FAILED"))
@@ -171,6 +173,18 @@ class TestLocalPoolHelpers(unittest.TestCase):
             snap_20g, pending_jobs=2, per_worker_vram_mb=4500.0
         )
         self.assertEqual(count_small_q, 1)
+
+        # Low VRAM reserve allows starting an extra worker when saved ~1.75 GB crosses threshold
+        snap_edge = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=15500.0)
+        count_normal, _ = local_pool.recommend_local_workers(
+            snap_edge, pending_jobs=40, per_worker_vram_mb=3695.0, low_vram_reserve=False
+        )
+        count_low, reason_low = local_pool.recommend_local_workers(
+            snap_edge, pending_jobs=40, per_worker_vram_mb=3695.0, low_vram_reserve=True
+        )
+        self.assertEqual(count_normal, 3)  # (15500 - 2048) // 3695 = 3
+        self.assertEqual(count_low, 4)     # (15500 - 256) // 3695 = 4
+        self.assertIn("0.25 GB", reason_low)
 
 
 class TestLocalAutoscaler(unittest.TestCase):
@@ -268,6 +282,44 @@ class TestLocalAutoscaler(unittest.TestCase):
         new_cap = scaler.record_oom(active_workers=3, now=50.0)
         self.assertEqual(new_cap, 2)
         self.assertEqual(scaler.effective_max_workers, 2)
+
+    def test_low_vram_reserve_autoscaler_scales_up_and_avoids_premature_scale_down(self):
+        scaler = local_pool.LocalAutoscaler(
+            per_worker_vram_mb=3600.0,
+            min_workers=1,
+            max_workers=4,
+            scale_up_cooldown_s=10.0,
+            scale_down_cooldown_s=10.0,
+            critical_down_cooldown_s=5.0,
+            hysteresis=2,
+            low_vram_reserve=True,
+        )
+        # 4000 MB free: (4000 - 256) >= 3600 -> can scale up
+        up_snap = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=4000.0, power_draw_w=90.0, power_limit_w=320.0)
+        self.assertEqual(
+            scaler.evaluate(up_snap, active_workers=2, booting_workers=0, pending_local_jobs=20, now=100.0).action,
+            "none",
+        )
+        self.assertEqual(
+            scaler.evaluate(up_snap, active_workers=2, booting_workers=0, pending_local_jobs=20, now=110.0).action,
+            "scale_up",
+        )
+        # 600 MB free would scale down under normal 1536/1024 thresholds, but stays running in low_vram_reserve
+        tight_snap = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=600.0)
+        self.assertEqual(
+            scaler.evaluate(tight_snap, active_workers=3, booting_workers=0, pending_local_jobs=15, now=125.0).action,
+            "none",
+        )
+        self.assertEqual(
+            scaler.evaluate(tight_snap, active_workers=3, booting_workers=0, pending_local_jobs=15, now=140.0).action,
+            "none",
+        )
+        # < 128 MB triggers critical immediate scale-down
+        crit_snap = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=100.0)
+        self.assertEqual(
+            scaler.evaluate(crit_snap, active_workers=3, booting_workers=0, pending_local_jobs=15, now=155.0).action,
+            "scale_down",
+        )
 
 
 class TestDistributedLocalPool(unittest.TestCase):
@@ -821,6 +873,43 @@ class TestLocalRuntimePool(unittest.TestCase):
         self.assertEqual(closed, ["local-4"])
         self.assertEqual(pool.warm_count(), 3)
         self.assertTrue(any("释放 1 个空闲 worker" in msg for msg in logs))
+        pool.release_all()
+
+    def test_ensure_vram_headroom_reclaims_main_process_vram_before_evicting_workers(self):
+        from core import vram_utils
+
+        pool = local_pool.LocalRuntimePool()
+        sig = ("repo", "python", "model", "cuda:0", True)
+        closed = []
+
+        class StubWorker:
+            def __init__(self, wid: str):
+                self.wid = wid
+                self.alive = True
+
+            def is_alive(self) -> bool:
+                return self.alive
+
+            def close(self) -> None:
+                self.alive = False
+                closed.append(self.wid)
+
+        pool.checkin(sig, [StubWorker("local-1"), StubWorker("local-2")])
+        reclaim_calls = []
+
+        def fake_reclaim(*, threshold_mb=256.0, log=None, reason=""):
+            reclaim_calls.append((threshold_mb, reason))
+            return 3200.0
+
+        with mock.patch.object(vram_utils, "detect_and_reclaim_main_process_vram", side_effect=fake_reclaim):
+            released = pool.ensure_vram_headroom(
+                needed_mb=6500.0,
+                probe_fn=lambda: _make_snapshot(vram_free_mb=9000.0),
+                log=lambda _m: None,
+            )
+        self.assertEqual(len(reclaim_calls), 1)
+        self.assertEqual(released, 0)
+        self.assertEqual(closed, [])
         pool.release_all()
 
     def test_signature_change_releases_stale_warm_workers(self):

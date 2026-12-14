@@ -84,17 +84,18 @@ class TestBatchSizeEstimation(unittest.TestCase):
         self.assertEqual(qwen_asr._resolve_align_batch_size("cuda:0", 45.0, configured="4"), 4)
 
     def test_auto_scales_with_free_vram_tier(self):
-        bs_6g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=2200.0)
-        bs_8g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=3800.0)
-        bs_12g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=7500.0)
-        bs_20g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=15500.0)
-        self.assertLessEqual(bs_6g, bs_8g)
-        self.assertLess(bs_8g, bs_12g)
-        self.assertEqual(bs_20g, 16)
-        probe_20g = qwen_asr._resolve_asr_batch_size("cuda:0", 20.0, configured="auto", free_mb=15500.0)
-        self.assertEqual(probe_20g, 24)
-        align_20g = qwen_asr._resolve_align_batch_size("cuda:0", 45.0, configured="auto", free_mb=15500.0)
-        self.assertEqual(align_20g, 8)
+        with mock.patch.object(qwen_asr, "load_key_or", return_value=False):
+            bs_6g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=2200.0)
+            bs_8g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=3800.0)
+            bs_12g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=7500.0)
+            bs_20g = qwen_asr._resolve_asr_batch_size("cuda:0", 45.0, configured="auto", free_mb=15500.0)
+            self.assertLessEqual(bs_6g, bs_8g)
+            self.assertLess(bs_8g, bs_12g)
+            self.assertEqual(bs_20g, 16)
+            probe_20g = qwen_asr._resolve_asr_batch_size("cuda:0", 20.0, configured="auto", free_mb=15500.0)
+            self.assertEqual(probe_20g, 24)
+            align_20g = qwen_asr._resolve_align_batch_size("cuda:0", 45.0, configured="auto", free_mb=15500.0)
+            self.assertEqual(align_20g, 8)
 
 
 class TestOomBackoff(unittest.TestCase):
@@ -357,6 +358,116 @@ class TestDetectLanguageAndModelCache(unittest.TestCase):
                 self.assertGreaterEqual(fake_decoder.clear_graphs.call_count, 1)
                 self.assertIsNotNone(qwen_asr._CACHED_ASR)
         qwen_asr.release_cached_models("all")
+
+    def test_release_cached_models_drops_all_refs_before_free_and_align_clears_asr_entry(self):
+        import gc
+        import weakref
+
+        class FakeModel:
+            pass
+
+        class FakeAligner:
+            def align(self, audio, text, language):
+                return [[] for _ in audio]
+
+        asr_obj = FakeModel()
+        aligner_obj = FakeAligner()
+        asr_ref = weakref.ref(asr_obj)
+        aligner_ref = weakref.ref(aligner_obj)
+        decoder = mock.MagicMock()
+
+        qwen_asr.release_cached_models("all")
+        with qwen_asr._CACHE_LOCK:
+            qwen_asr._CACHED_ASR = ("transformers", "local/1.7B", asr_obj, decoder)
+            qwen_asr._CACHED_ALIGNER = ("transformers", "local/aligner", aligner_obj)
+        del asr_obj, aligner_obj
+
+        observed_inside_free = []
+
+        def check_refs_during_free(engine, *, clear_cublas=False):
+            gc.collect()
+            observed_inside_free.append((engine, clear_cublas, asr_ref(), aligner_ref()))
+
+        with mock.patch.object(qwen_asr, "_free", side_effect=check_refs_during_free):
+            qwen_asr.release_cached_models("all")
+
+        self.assertEqual(observed_inside_free, [("transformers", True, None, None)])
+        decoder.clear_graphs.assert_called_once()
+
+        # Verify _align clears local `asr_entry` before calling release_cached_models("asr")
+        asr_obj2 = FakeModel()
+        asr_ref2 = weakref.ref(asr_obj2)
+        decoder2 = mock.MagicMock()
+        with qwen_asr._CACHE_LOCK:
+            qwen_asr._CACHED_ASR = ("transformers", "local/1.7B", asr_obj2, decoder2)
+        del asr_obj2
+
+        fake_aligner_cls = mock.MagicMock()
+        fake_aligner_cls.from_pretrained.return_value = FakeAligner()
+        fake_pkg = SimpleNamespace(Qwen3ForcedAligner=fake_aligner_cls)
+        seen_asr_alive_on_release = []
+        orig_release = qwen_asr.release_cached_models
+
+        def spy_release(kind="all"):
+            orig_release(kind)
+            if kind == "asr":
+                gc.collect()
+                seen_asr_alive_on_release.append(asr_ref2())
+
+        with mock.patch.dict(sys.modules, {"qwen_asr": fake_pkg}), \
+             mock.patch.object(qwen_asr, "_model_source", return_value="local/aligner"), \
+             mock.patch.object(qwen_asr, "_torch_device", return_value=("cuda:0", "bf16")), \
+             mock.patch.object(qwen_asr, "_enable_cuda_fast_math"), \
+             mock.patch.object(qwen_asr, "_cuda_free_mb", return_value=2000.0), \
+             mock.patch.object(qwen_asr, "release_cached_models", side_effect=spy_release), \
+             mock.patch.object(qwen_asr, "_free"):
+            qwen_asr._align("transformers", "Qwen/Qwen3-ForcedAligner-0.6B", [(np.zeros(1600), "hi", "English")])
+
+        self.assertEqual(seen_asr_alive_on_release, [None])
+        qwen_asr.release_cached_models("all")
+
+    def test_vram_utils_reclaim_and_detect_main_process_vram(self):
+        from core import vram_utils
+
+        mib = 1024 * 1024
+        # Uninitialized CUDA is a clean no-op
+        uninit_torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, is_initialized=lambda: False)
+        )
+        with mock.patch.dict(sys.modules, {"torch": uninit_torch}):
+            stats = vram_utils.reclaim_torch_cuda_vram()
+            self.assertEqual(stats["reclaimed_mb"], 0.0)
+            self.assertEqual(vram_utils.detect_and_reclaim_main_process_vram(), 0.0)
+
+        # Initialized CUDA with reserved segments -> clears cuBLAS workspaces, empties cache, and logs
+        calls = []
+        reserved_values = iter([3200 * mib, 3200 * mib, 0])
+        alloc_values = iter([24 * mib, 0])
+        fake_cuda = SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            memory_allocated=lambda: next(alloc_values, 0),
+            memory_reserved=lambda: next(reserved_values, 0),
+            synchronize=lambda: calls.append("sync"),
+            empty_cache=lambda: calls.append("empty_cache"),
+            ipc_collect=lambda: calls.append("ipc_collect"),
+        )
+        fake_c = SimpleNamespace(_cuda_clearCublasWorkspaces=lambda: calls.append("clear_cublas"))
+        fake_torch = SimpleNamespace(cuda=fake_cuda, _C=fake_c)
+        fake_qwen = SimpleNamespace(
+            _KEEP_MODELS_DEPTH=0,
+            _CACHED_ASR=("transformers", "src", object(), None),
+            _CACHED_ALIGNER=None,
+            release_cached_models=lambda kind="all": calls.append(f"release:{kind}"),
+        )
+        logs = []
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "core.qwen_asr": fake_qwen}):
+            reclaimed = vram_utils.detect_and_reclaim_main_process_vram(
+                threshold_mb=256.0, log=logs.append, reason="单元测试"
+            )
+        self.assertAlmostEqual(reclaimed, 3200.0)
+        self.assertEqual(calls, ["release:all", "sync", "clear_cublas", "empty_cache", "ipc_collect"])
+        self.assertTrue(any("已回收主进程缓存显存" in m and "单元测试" in m for m in logs))
 
 
 class TestSpeechEdgesOptimization(unittest.TestCase):

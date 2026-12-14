@@ -23,6 +23,7 @@ from core.config_utils import get_source_language, load_key_or
 from core.subtitle_limits import measure
 from core.subprocess_utils import run_hidden
 from core.task_runner import StopTask, TaskRunner
+from core.vram_utils import detect_and_reclaim_main_process_vram
 
 from .local_pool import (
     DEFAULT_MAX_AUTO_LOCAL_WORKERS,
@@ -1031,6 +1032,7 @@ def _synthesize_distributed(
     autoscale_interval: float = 12.0,
     local_pool: Optional[LocalRuntimePool] = None,
     local_pool_signature: Optional[tuple] = None,
+    low_vram_reserve: bool = False,
 ) -> tuple[int, Dict[str, int]]:
     """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
     log_lock = threading.Lock()
@@ -1172,6 +1174,7 @@ def _synthesize_distributed(
         per_worker_vram_mb=per_worker_vram,
         min_workers=1,
         max_workers=max_cap,
+        low_vram_reserve=low_vram_reserve,
     )
     local_workers_lock = threading.Lock()
     local_boot_cond = threading.Condition(local_workers_lock)
@@ -1452,6 +1455,14 @@ def _synthesize_distributed(
     def run_local_scaler() -> None:
         nonlocal expected_workers
         try:
+            try:
+                detect_and_reclaim_main_process_vram(
+                    threshold_mb=128.0,
+                    log=emit_log,
+                    reason="配音启动前显存检测",
+                )
+            except Exception:  # noqa: BLE001
+                pass
             if local_workers_mode == "auto":
                 snap = probe_fn()
                 _, local_pending = scheduler.pending_stats()
@@ -1461,11 +1472,14 @@ def _synthesize_distributed(
                         pending_jobs=local_pending,
                         per_worker_vram_mb=per_worker_vram,
                         max_workers=max_cap,
+                        low_vram_reserve=low_vram_reserve,
                     )
                     emit_log(f"[本地调度] {rec_reason}")
                 else:
                     if snap is not None:
-                        vram_reserve = compute_vram_reserve_mb(snap.vram_total_mb)
+                        vram_reserve = compute_vram_reserve_mb(
+                            snap.vram_total_mb, low_reserve=low_vram_reserve
+                        )
                         usable_extra = max(0.0, snap.vram_free_mb - vram_reserve)
                         extra_vram = int(usable_extra // max(1500.0, autoscaler.per_worker_vram_mb))
                         extra_ram = (
@@ -1528,7 +1542,9 @@ def _synthesize_distributed(
                         break
                     snap2 = probe_fn()
                     if snap2 is not None:
-                        vram_reserve = compute_vram_reserve_mb(snap2.vram_total_mb)
+                        vram_reserve = compute_vram_reserve_mb(
+                            snap2.vram_total_mb, low_reserve=low_vram_reserve
+                        )
                         if snap2.vram_free_mb < (autoscaler.per_worker_vram_mb + vram_reserve) or snap2.temp_c >= 80.0:
                             emit_log(
                                 f"[本地调度] 当前空闲显存 {snap2.vram_free_mb / 1024.0:.1f} GB / "
@@ -1564,6 +1580,17 @@ def _synthesize_distributed(
                 _, local_pending = scheduler.pending_stats()
                 _, _, _, local_rate = local_tracker.snapshot()
                 snap = probe_fn()
+                if snap is not None and snap.vram_free_mb < (autoscaler.per_worker_vram_mb + autoscaler.vram_reserve_mb):
+                    try:
+                        reclaimed = detect_and_reclaim_main_process_vram(
+                            threshold_mb=256.0,
+                            log=emit_log,
+                            reason="配音动态扩容显存回收",
+                        )
+                    except Exception:  # noqa: BLE001
+                        reclaimed = 0.0
+                    if reclaimed > 0.0:
+                        snap = probe_fn()
                 decision = autoscaler.evaluate(
                     snap,
                     active_workers=active_cnt,
@@ -2012,6 +2039,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         load_key_or("dubbing.local_workers", "auto")
     )
     local_dynamic_scale = bool(load_key_or("dubbing.local_dynamic_scale", True))
+    low_vram_reserve = bool(load_key_or("dubbing.low_vram_reserve", False))
     cuda_graph = bool(load_key_or("dubbing.cuda_graph", True))
     use_distributed_path = use_colab or (
         use_local and (local_workers_mode == "auto" or local_workers_fixed > 1)
@@ -2050,11 +2078,12 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         f"（{reference_text[:20]}…）")
     if use_local:
         cg_label = "CUDA Graph 开" if cuda_graph else "CUDA Graph 关"
+        reserve_note = "，极低显存预留" if low_vram_reserve else ""
         if local_workers_mode == "auto":
             dyn_label = "动态扩缩容" if local_dynamic_scale else "仅启动择优"
-            log(f"本地算力：自动并发（{dyn_label}，{cg_label}）")
+            log(f"本地算力：自动并发（{dyn_label}，{cg_label}{reserve_note}）")
         else:
-            log(f"本地算力：固定 {local_workers_fixed} 并发（{cg_label}）")
+            log(f"本地算力：固定 {local_workers_fixed} 并发（{cg_label}{reserve_note}）")
     if use_colab:
         mode_label = "仅 Colab" if colab_only else "本地 + Colab 负载均衡"
         log(f"配音算力：{mode_label}（权重 {colab_variant}，实例数 {colab_count}，规格 {colab_accelerator}）")
@@ -2192,6 +2221,15 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     try:
         # 暂停：在启动引擎前也能停住；停止：直接抛 StopTask（还没开始合成，无损失）
         eu.check_cancel()
+        if use_local and need_tts:
+            try:
+                detect_and_reclaim_main_process_vram(
+                    threshold_mb=128.0,
+                    log=log,
+                    reason="进入配音前显存检测",
+                )
+            except Exception:  # noqa: BLE001
+                pass
         durations: List[float] = []
         trimmed_paths: List[Path] = []
         clip_gains: List[float] = []
@@ -2464,6 +2502,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     local_variant=local_variant,
                     local_pool=local_pool_obj,
                     local_pool_signature=(local_pool_sig if local_pool_obj is not None else None),
+                    low_vram_reserve=low_vram_reserve,
                 )
                 if worker_stats:
                     summary = "，".join(f"{k}: {v} 句" for k, v in sorted(worker_stats.items()))

@@ -17,6 +17,12 @@ from core.subprocess_utils import run_hidden
 MAX_FIXED_LOCAL_WORKERS = 6
 DEFAULT_MAX_AUTO_LOCAL_WORKERS = 6
 
+LOW_VRAM_RESERVE_MB = 256.0
+LOW_VRAM_PRESSURE_MB = 256.0
+LOW_VRAM_CRITICAL_MB = 128.0
+DEFAULT_VRAM_PRESSURE_MB = 1536.0
+DEFAULT_VRAM_CRITICAL_MB = 1024.0
+
 _OOM_MARKERS = (
     "out of memory",
     "cudaerrormemoryallocation",
@@ -64,8 +70,10 @@ def parse_cuda_device_index(device: str) -> Optional[int]:
     return None
 
 
-def compute_vram_reserve_mb(vram_total_mb: float) -> float:
-    """Compute safe VRAM headroom reserve in MiB (1.5 GB on 8-12 GB, capped at 2.0 GB on 20 GB+)."""
+def compute_vram_reserve_mb(vram_total_mb: float, *, low_reserve: bool = False) -> float:
+    """Compute safe VRAM headroom reserve in MiB (or minimal 256 MiB in low-reserve mode)."""
+    if low_reserve:
+        return LOW_VRAM_RESERVE_MB
     total = float(vram_total_mb or 0.0)
     if total <= 0.0:
         return 2048.0
@@ -213,12 +221,13 @@ def recommend_local_workers(
     pending_jobs: int,
     per_worker_vram_mb: float = 3800.0,
     max_workers: int = DEFAULT_MAX_AUTO_LOCAL_WORKERS,
+    low_vram_reserve: bool = False,
 ) -> Tuple[int, str]:
     """Recommend initial local worker concurrency from GPU/RAM/temp/queue state."""
     if snapshot is None:
         return 1, "未检测到可用 NVIDIA GPU（或使用 CPU），采用单进程模式"
     cap = max(1, int(max_workers))
-    vram_reserve = compute_vram_reserve_mb(snapshot.vram_total_mb)
+    vram_reserve = compute_vram_reserve_mb(snapshot.vram_total_mb, low_reserve=low_vram_reserve)
     usable_vram = max(0.0, snapshot.vram_free_mb - vram_reserve)
     worker_cost = max(1500.0, float(per_worker_vram_mb))
     by_vram = max(1, int(usable_vram // worker_cost))
@@ -239,9 +248,14 @@ def recommend_local_workers(
     free_gb = snapshot.vram_free_mb / 1024.0
     total_gb = snapshot.vram_total_mb / 1024.0
     cost_gb = worker_cost / 1024.0
+    reserve_text = (
+        f"预留 {vram_reserve / 1024.0:.2f} GB"
+        if low_vram_reserve
+        else f"预留 {vram_reserve / 1024.0:.1f} GB"
+    )
     reason = (
         f"{snapshot.gpu_name}（空闲显存 {free_gb:.1f}/{total_gb:.1f} GB，"
-        f"单实例估算 {cost_gb:.1f} GB，温度 {snapshot.temp_c:.0f}°C，"
+        f"单实例估算 {cost_gb:.1f} GB，{reserve_text}，温度 {snapshot.temp_c:.0f}°C，"
         f"待处理 {jobs} 句）→ 建议启动 {target} 个本地并发 worker"
     )
     return target, reason
@@ -271,12 +285,16 @@ class LocalAutoscaler:
         oom_cooldown_s: float = 120.0,
         hysteresis: int = 2,
         allow_tail_drain: bool = False,
+        low_vram_reserve: bool = False,
     ) -> None:
         self.per_worker_vram_mb = max(1500.0, float(per_worker_vram_mb))
         self.min_workers = max(1, int(min_workers))
         self.max_workers = max(self.min_workers, int(max_workers))
         self.effective_max_workers = self.max_workers
-        self.vram_reserve_mb = 2048.0
+        self.low_vram_reserve = bool(low_vram_reserve)
+        self.vram_reserve_mb = LOW_VRAM_RESERVE_MB if self.low_vram_reserve else 2048.0
+        self.vram_pressure_mb = LOW_VRAM_PRESSURE_MB if self.low_vram_reserve else DEFAULT_VRAM_PRESSURE_MB
+        self.vram_critical_mb = LOW_VRAM_CRITICAL_MB if self.low_vram_reserve else DEFAULT_VRAM_CRITICAL_MB
         self.scale_up_cooldown_s = max(0.0, float(scale_up_cooldown_s))
         self.scale_down_cooldown_s = max(0.0, float(scale_down_cooldown_s))
         self.critical_down_cooldown_s = max(0.0, float(critical_down_cooldown_s))
@@ -323,7 +341,9 @@ class LocalAutoscaler:
         """Evaluate GPU/RAM/queue pressure and emit a scale-up/scale-down/none decision."""
         cur_now = time.monotonic() if now is None else float(now)
         if snapshot is not None and snapshot.vram_total_mb > 0:
-            self.vram_reserve_mb = compute_vram_reserve_mb(snapshot.vram_total_mb)
+            self.vram_reserve_mb = compute_vram_reserve_mb(
+                snapshot.vram_total_mb, low_reserve=self.low_vram_reserve
+            )
 
         # 1. Critical immediate scale-down (short cooldown to let a retiring worker exit)
         if (
@@ -331,7 +351,7 @@ class LocalAutoscaler:
             and active_workers > self.min_workers
             and (cur_now - self._last_scale_at) >= self.critical_down_cooldown_s
         ):
-            if snapshot.vram_free_mb < 1024.0:
+            if snapshot.vram_free_mb < self.vram_critical_mb:
                 self._down_streak = 0
                 self._up_streak = 0
                 self._last_scale_at = cur_now
@@ -355,7 +375,7 @@ class LocalAutoscaler:
         if snapshot is not None:
             if snapshot.temp_c >= 83.0:
                 pressure_reason = f"GPU 持续高温（{snapshot.temp_c:.0f}°C），降并发降温"
-            elif snapshot.vram_free_mb < 1536.0:
+            elif snapshot.vram_free_mb < self.vram_pressure_mb:
                 pressure_reason = f"显存持续偏紧（仅剩 {snapshot.vram_free_mb:.0f} MB），释放多余 worker"
             elif 0.0 < snapshot.ram_avail_mb < 2048.0:
                 pressure_reason = f"系统内存偏紧（可用 {snapshot.ram_avail_mb:.0f} MB），释放多余 worker"
@@ -703,6 +723,16 @@ class LocalRuntimePool:
         probe_fn: Optional[Callable[[], Optional[ResourceSnapshot]]] = None,
         log: Callable[[str], None] = print,
     ) -> int:
+        try:
+            from core.vram_utils import detect_and_reclaim_main_process_vram
+
+            detect_and_reclaim_main_process_vram(
+                threshold_mb=128.0,
+                log=log,
+                reason="ASR 显存预检",
+            )
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             if not self._idle_providers:
                 return 0

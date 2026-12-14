@@ -245,6 +245,8 @@ def main() -> int:
             dialog = DubbingSettingsDialog()
             assert dialog.local_workers.currentData() == "auto"
             assert dialog.local_dynamic_scale.isChecked()
+            assert hasattr(dialog, "low_vram_reserve")
+            assert not dialog.low_vram_reserve.isChecked()
             assert dialog.cuda_graph.isChecked()
             assert dialog.loudness_mode.currentData() == "standard"
             assert abs(dialog.loudness_target.value() + 16.0) < 1e-6
@@ -256,9 +258,11 @@ def main() -> int:
             dialog.loudness_mode.setCurrentIndex(dialog.loudness_mode.findData("standard"))
             assert dialog.loudness_target.isEnabled()
             dialog.loudness_target.setValue(-18.5)
+            dialog.low_vram_reserve.setChecked(True)
             dialog._save()
             assert saved.get("dubbing.local_workers") == "auto", saved
             assert saved.get("dubbing.local_dynamic_scale") is True, saved
+            assert saved.get("dubbing.low_vram_reserve") is True, saved
             assert saved.get("dubbing.cuda_graph") is True, saved
             assert saved.get("dubbing.loudness_mode") == "standard", saved
             assert abs(float(saved.get("dubbing.loudness_target", 0)) + 18.5) < 1e-6, saved

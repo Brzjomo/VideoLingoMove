@@ -1,5 +1,21 @@
 # 更新日志
 
+## v4.3.43 — 2026-12-15
+
+修复 VideoLingo 主进程在 ASR 阶段结束后残留约 6–7 GB 显存未释放导致本地配音少开 worker 的问题，并新增主进程显存自动检测回收与「极低显存预留」设置。
+
+- **主进程 ASR / cuBLAS 显存泄漏根因修复与自动回收**：
+  - 新增 `core/vram_utils.py`（惰性检测 `sys.modules.get("torch")`，不影响 GUI 启动）：`reclaim_torch_cuda_vram()` 在模型释放且无活动 CUDA Graph 后依次执行 `gc.collect()` → `cuda.synchronize()` → `_cuda_clearCublasWorkspaces()` → `empty_cache()` → `ipc_collect()`，解除 Windows 下 PyTorch C++ cuBLAS workspace（`3 × 8.1 MB`）钉住 multi-GB caching allocator segment 的问题；`detect_and_reclaim_main_process_vram()` 自动检测并清理残留 Qwen 缓存与 PyTorch 保留显存。
+  - 修复 `core/qwen_asr.py` 中 `release_cached_models()`、`asr_session()` 与 `_align()` 在 `_free()` 前保留局部变量强引用的问题，确保 `Qwen3-ASR-1.7B` 与 `Qwen3-ForcedAligner-0.6B` 权重立刻被回收；同步修复 `core/step2_asr.py`（WhisperX `transcribe_audio_with_whisper()` 清理顺序与 `finally:` 兜底、`transcribe()` 退出自动回收）及 `core/all_whisper_methods/demucs_vl.py`（`demucs_main()` `finally:` 显存回收）。
+  - 在 `LocalRuntimePool.ensure_vram_headroom()` 卸载空闲配音 worker 前、以及 `core/dubbing/timeline.py` 进入配音前/调度启动前/动态扩缩容显存不足时自动触发主进程显存检测与回收；RTX 3080 实测连续两轮 `keep_models_loaded()` 退出后即降至 `alloc=0.0 MB, reserved=0.0 MB`。
+- **新增「极低显存预留」设置（`dubbing.low_vram_reserve`）**：
+  - `app/dubbing_settings.py`（「配音（TTS）→ 本地并发」下）与 `config.example.yaml` 新增 `dubbing.low_vram_reserve`（默认 `false`，`仅 Colab` 模式下禁用）。
+  - 开启后将配音初始并发估算与动态扩容的显存预留从 `1.5–2.0 GB` 降至约 `0.25 GB`（`256 MB`），联动将 `LocalAutoscaler` 持续/紧急缩容门槛同步放宽至 `256 MB` / `128 MB`，并相应收紧 Qwen ASR 批处理预留（`384 MB`）与 `ensure_vram_headroom` 门槛，可在不运行其他高显存程序时多开本地并发 worker。
+- **回归测试**：
+  - 扩展 `tests/test_qwen_asr_perf.py`、`tests/test_local_tts_pool.py` 与 `tests/qt_smoke_cases.py`，覆盖强引用释放时机、`vram_utils` 自动检测回收、`ensure_vram_headroom` 预检、极低预留估算与扩缩容边界及设置页保存校验。
+
+---
+
 ## v4.3.42 — 2026-12-15
 
 大幅提升本地 Qwen3-ASR（1.7B / CUDA）转录与对齐吞吐（RTX 3080 实测 28.22 分钟音频端到端 `56.64s` / `29.9x` 实时，180s 热态较单条基线提速 ~10.6×），并集成到设置界面。

@@ -729,7 +729,7 @@ _CACHED_ASR = None      # (engine, source, model, decoder)
 _CACHED_ALIGNER = None  # (engine, source, aligner)
 
 
-def _free(engine):
+def _free(engine, *, clear_cublas: bool = False):
     if engine == "audiocpp":
         return  # the audio.cpp server owns its models
     gc.collect()
@@ -738,9 +738,9 @@ def _free(engine):
             import mlx.core as mx
             mx.clear_cache()
         else:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            from core.vram_utils import reclaim_torch_cuda_vram
+
+            reclaim_torch_cuda_vram(clear_cublas=clear_cublas)
     except ImportError:
         pass  # the engine never loaded; keep the original error visible
 
@@ -810,6 +810,10 @@ def _estimate_cuda_batch_size(free_mb, clip_seconds, *, per_sec_mb, min_item_mb,
     return max(1, min(int(max_cap), int(usable_mb // per_item_mb) or 1))
 
 
+def _qwen_vram_reserve_mb():
+    return 384.0 if bool(load_key_or("dubbing.low_vram_reserve", False)) else 1536.0
+
+
 def _resolve_asr_batch_size(device, clip_seconds, configured=None, free_mb=None):
     if not str(device).startswith("cuda"):
         return 1
@@ -822,7 +826,8 @@ def _resolve_asr_batch_size(device, clip_seconds, configured=None, free_mb=None)
         free_mb = _cuda_free_mb(device)
     cap = 16 if float(clip_seconds) >= 30.0 else 24
     return _estimate_cuda_batch_size(
-        free_mb, clip_seconds, per_sec_mb=4.5, min_item_mb=90.0, reserve_mb=1536.0, max_cap=cap
+        free_mb, clip_seconds, per_sec_mb=4.5, min_item_mb=90.0,
+        reserve_mb=_qwen_vram_reserve_mb(), max_cap=cap,
     )
 
 
@@ -837,7 +842,8 @@ def _resolve_align_batch_size(device, clip_seconds, configured=None, free_mb=Non
     if free_mb is None:
         free_mb = _cuda_free_mb(device)
     return _estimate_cuda_batch_size(
-        free_mb, clip_seconds, per_sec_mb=3.0, min_item_mb=80.0, reserve_mb=1536.0, max_cap=8
+        free_mb, clip_seconds, per_sec_mb=3.0, min_item_mb=80.0,
+        reserve_mb=_qwen_vram_reserve_mb(), max_cap=8,
     )
 
 
@@ -1146,24 +1152,29 @@ def release_cached_models(kind="all"):
     global _CACHED_ASR, _CACHED_ALIGNER
     engines = set()
     to_drop = []
+    all_cleared = False
     with _CACHE_LOCK:
         if kind in ("all", "asr") and _CACHED_ASR is not None:
-            engine, _, model, decoder = _CACHED_ASR
+            entry = _CACHED_ASR
             _CACHED_ASR = None
-            engines.add(engine)
-            to_drop.append((decoder, model))
+            engines.add(entry[0])
+            to_drop.append((entry[3], entry[2]))
+            del entry
         if kind in ("all", "aligner") and _CACHED_ALIGNER is not None:
-            engine, _, aligner = _CACHED_ALIGNER
+            entry = _CACHED_ALIGNER
             _CACHED_ALIGNER = None
-            engines.add(engine)
-            to_drop.append((None, aligner))
-    for decoder, _ in to_drop:
+            engines.add(entry[0])
+            to_drop.append((None, entry[2]))
+            del entry
+        all_cleared = (_CACHED_ASR is None and _CACHED_ALIGNER is None)
+    while to_drop:
+        decoder, _model = to_drop.pop()
         if decoder is not None:
             decoder.clear_graphs()
-    to_drop.clear()
+        del decoder, _model
     del to_drop
     for engine in engines:
-        _free(engine)
+        _free(engine, clear_cublas=all_cleared)
 
 
 @contextmanager
@@ -1285,21 +1296,18 @@ def asr_session(engine, repo_id):
                     if free_mb is not None and free_mb < 5000.0:
                         release_cached_models("aligner")
                 rprint(f"[cyan]🎮 Qwen3-ASR device:[/cyan] {device}, [cyan]dtype:[/cyan] {dtype}")
-                loaded_model = Qwen3ASRModel.from_pretrained(
+                state["model"] = Qwen3ASRModel.from_pretrained(
                     source, dtype=dtype, device_map=device,
                     max_inference_batch_size=16, max_new_tokens=MAX_NEW_TOKENS,
                 )
-                loaded_decoder = (
-                    _QwenCudaGraphDecoder(loaded_model, graph_enabled=_cuda_graph_enabled())
+                state["decoder"] = (
+                    _QwenCudaGraphDecoder(state["model"], graph_enabled=_cuda_graph_enabled())
                     if str(device).startswith("cuda")
                     else None
                 )
-                state["model"] = loaded_model
-                state["decoder"] = loaded_decoder
                 if keep_loaded:
                     with _CACHE_LOCK:
-                        _CACHED_ASR = (engine, source, loaded_model, loaded_decoder)
-                del loaded_model, loaded_decoder
+                        _CACHED_ASR = (engine, source, state["model"], state["decoder"])
 
             def run_batch(clips, languages, max_tokens=None):
                 if not clips:
@@ -1333,11 +1341,12 @@ def asr_session(engine, repo_id):
         with _CACHE_LOCK:
             still_kept = (_KEEP_MODELS_DEPTH > 0 and _CACHED_ASR is not None
                           and _CACHED_ASR[:2] == (engine, source))
+            no_cached = (_CACHED_ASR is None and _CACHED_ALIGNER is None)
         if active_decoder is not None:
             active_decoder.clear_graphs()
         active_decoder = None
         if not still_kept:
-            _free(engine)
+            _free(engine, clear_cublas=no_cached)
 
 
 def _transcribe(engine, repo_id, clips, language):
@@ -1435,6 +1444,7 @@ def _align(engine, repo_id, jobs):
                             asr_entry = _CACHED_ASR
                         if asr_entry is not None and asr_entry[3] is not None:
                             asr_entry[3].clear_graphs()
+                        asr_entry = None
                         _free("transformers")
                         free_mb = _cuda_free_mb(device)
                     if free_mb is not None and free_mb < 2800.0:
@@ -1449,9 +1459,10 @@ def _align(engine, repo_id, jobs):
         with _CACHE_LOCK:
             still_kept = (_KEEP_MODELS_DEPTH > 0 and _CACHED_ALIGNER is not None
                           and _CACHED_ALIGNER[:2] == (engine, source))
+            no_other_cached = (_CACHED_ASR is None and _CACHED_ALIGNER is None)
         if not still_kept:
-            del aligner
-            _free(engine)
+            aligner = None
+            _free(engine, clear_cublas=no_other_cached)
     return results
 
 
