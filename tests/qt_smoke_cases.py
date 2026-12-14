@@ -122,6 +122,8 @@ def main() -> int:
         dialog.close()
 
     def settings_case():
+        from unittest import mock
+        from PySide6.QtWidgets import QCheckBox
         from app.settings import SettingsDialog
 
         dialog = SettingsDialog()
@@ -135,6 +137,25 @@ def main() -> int:
         assert hasattr(dialog, "api_workers")
         assert hasattr(dialog, "offline_dir")
         assert dialog.backend.currentData() in ("auto", "qwen", "whisper")
+        # Qwen GPU 加速选项存在且与后端联动
+        assert hasattr(dialog, "qwen_batch_size")
+        assert hasattr(dialog, "qwen_cuda_graph") and isinstance(dialog.qwen_cuda_graph, QCheckBox)
+        assert hasattr(dialog, "qwen_window_seconds")
+        assert hasattr(dialog, "qwen_perf_hint")
+        assert dialog.qwen_batch_size.currentData() == "auto" or (
+            isinstance(dialog.qwen_batch_size.currentData(), int)
+            and 1 <= dialog.qwen_batch_size.currentData() <= 32
+        )
+        assert 15 <= int(dialog.qwen_window_seconds.currentData()) <= 180
+        dialog.backend.setCurrentIndex(dialog.backend.findData("whisper"))
+        assert not dialog.qwen_batch_size.isEnabled()
+        assert not dialog.qwen_cuda_graph.isEnabled()
+        assert not dialog.qwen_window_seconds.isEnabled()
+        dialog.backend.setCurrentIndex(dialog.backend.findData("qwen"))
+        assert dialog.qwen_batch_size.isEnabled()
+        assert dialog.qwen_cuda_graph.isEnabled()
+        assert dialog.qwen_window_seconds.isEnabled()
+
         assert hasattr(dialog, "copy_subtitle") and hasattr(dialog, "copy_which")
         assert hasattr(dialog, "skip_with_subtitle")
         dialog.skip_with_subtitle.setChecked(True)
@@ -160,6 +181,22 @@ def main() -> int:
         assert not dialog.copy_which.isEnabled()
         dialog.copy_subtitle.setChecked(True)
         assert dialog.copy_which.isEnabled()
+
+        # 保存路径校验（mock update_key 避免改写工作区 config.yaml）
+        saved = {}
+        dialog.qwen_batch_size.setCurrentIndex(dialog.qwen_batch_size.findData(8))
+        dialog.qwen_cuda_graph.setChecked(False)
+        dialog.qwen_window_seconds.setCurrentIndex(dialog.qwen_window_seconds.findData(30))
+        with mock.patch("app.settings.update_key",
+                        side_effect=lambda k, v, **_kw: saved.update({k: v})), \
+             mock.patch("app.dubbing_settings.update_key"), \
+             mock.patch("app.colab_settings.update_key"), \
+             mock.patch.object(dialog, "_save_prices", return_value=True), \
+             mock.patch.object(dialog.dubbing_panel, "validate", return_value=True):
+            dialog._save()
+        assert saved["asr.qwen_batch_size"] == 8, saved
+        assert saved["asr.qwen_cuda_graph"] is False, saved
+        assert saved["asr.qwen_window_seconds"] == 30, saved
         dialog.close()
 
     def colab_settings_case():

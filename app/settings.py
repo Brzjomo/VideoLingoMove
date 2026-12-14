@@ -94,7 +94,7 @@ class SettingsDialog(QDialog):
             self._build_llm_page(),
         ))
         self.pages.addWidget(self._wrap_page(
-            "语音识别（ASR）", "选择本地语音识别引擎与离线模型路径",
+            "语音识别（ASR）", "选择本地语音识别引擎、离线模型路径与 Qwen GPU 加速选项",
             self._build_asr_page(),
         ))
         self.pages.addWidget(self._wrap_page(
@@ -448,6 +448,7 @@ class SettingsDialog(QDialog):
         current = str(load_key_or("asr.backend", "auto"))
         index = max(0, self.backend.findData(current if current in ("auto", "qwen", "whisper") else "auto"))
         self.backend.setCurrentIndex(index)
+        self.backend.currentIndexChanged.connect(self._sync_asr_controls)
         asr_form.addRow("后端", self.backend)
 
         self.qwen_size = QComboBox()
@@ -475,7 +476,108 @@ class SettingsDialog(QDialog):
         asr_form.addRow("离线模型目录", offline_row)
 
         layout.addWidget(asr_box)
+
+        perf_box = QGroupBox("Qwen GPU 加速（CUDA）")
+        perf_form = QFormLayout(perf_box)
+        perf_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.qwen_batch_size = QComboBox()
+        self.qwen_batch_size.addItem("自动（按空闲显存择优）", "auto")
+        self.qwen_batch_size.addItem("1（串行，最省显存）", 1)
+        for n in (2, 4, 8, 12):
+            self.qwen_batch_size.addItem(str(n), n)
+        self.qwen_batch_size.addItem("16（高吞吐）", 16)
+        self.qwen_batch_size.addItem("24（大显存）", 24)
+        bs_val = self._parse_qwen_batch_size(load_key_or("asr.qwen_batch_size", "auto"))
+        bs_idx = self.qwen_batch_size.findData(bs_val)
+        if bs_idx < 0 and isinstance(bs_val, int):
+            self.qwen_batch_size.addItem(f"{bs_val}（自定义）", bs_val)
+            bs_idx = self.qwen_batch_size.count() - 1
+        self.qwen_batch_size.setCurrentIndex(max(0, bs_idx))
+        self.qwen_batch_size.currentIndexChanged.connect(self._sync_asr_controls)
+
+        self.qwen_cuda_graph = QCheckBox("CUDA Graph 加速")
+        raw_cg = load_key_or("asr.qwen_cuda_graph", True)
+        if isinstance(raw_cg, str):
+            cg_enabled = raw_cg.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            cg_enabled = True if raw_cg is None else bool(raw_cg)
+        self.qwen_cuda_graph.setChecked(cg_enabled)
+        self.qwen_cuda_graph.setToolTip(
+            "开启后使用 StaticCache + CUDA Graph + TF32 加速 Qwen3-ASR 解码（捕获失败自动回退常规解码）"
+        )
+
+        perf_row = QHBoxLayout()
+        perf_row.addWidget(self.qwen_batch_size, 2)
+        perf_row.addSpacing(8)
+        perf_row.addWidget(self.qwen_cuda_graph)
+        perf_form.addRow("批处理并发", perf_row)
+
+        self.qwen_window_seconds = QComboBox()
+        self.qwen_window_seconds.addItem("45 秒（推荐，并行度高且断句完整）", 45)
+        self.qwen_window_seconds.addItem("30 秒（更快，适合短视频）", 30)
+        self.qwen_window_seconds.addItem("60 秒（更长上下文）", 60)
+        self.qwen_window_seconds.addItem("90 秒", 90)
+        self.qwen_window_seconds.addItem("180 秒（旧行为，不拆分）", 180)
+        win_val = self._parse_qwen_window_seconds(load_key_or("asr.qwen_window_seconds", 45))
+        win_idx = self.qwen_window_seconds.findData(win_val)
+        if win_idx < 0:
+            self.qwen_window_seconds.addItem(f"{win_val} 秒（自定义）", win_val)
+            win_idx = self.qwen_window_seconds.count() - 1
+        self.qwen_window_seconds.setCurrentIndex(max(0, win_idx))
+        self.qwen_window_seconds.setToolTip(
+            "CUDA 下将 180 秒逻辑段拆成较短子窗口并行识别与对齐，完成后仍按 180 秒逻辑段合并，不影响下游翻译与字幕切分"
+        )
+        perf_form.addRow("切分子窗口", self.qwen_window_seconds)
+
+        self.qwen_perf_hint = QLabel()
+        self.qwen_perf_hint.setStyleSheet("color: gray")
+        self.qwen_perf_hint.setWordWrap(True)
+        perf_form.addRow("", self.qwen_perf_hint)
+
+        layout.addWidget(perf_box)
+        self._sync_asr_controls()
         return page
+
+    @staticmethod
+    def _parse_qwen_batch_size(raw):
+        if raw is None or isinstance(raw, bool):
+            return "auto"
+        text = str(raw).strip().lower()
+        if not text or text in ("auto", "none", "null"):
+            return "auto"
+        try:
+            val = int(float(text))
+        except (TypeError, ValueError):
+            return "auto"
+        return max(1, min(32, val)) if val > 0 else "auto"
+
+    @staticmethod
+    def _parse_qwen_window_seconds(raw) -> int:
+        try:
+            val = int(float(str(raw).strip()))
+        except (TypeError, ValueError):
+            return 45
+        return max(15, min(180, val))
+
+    def _sync_asr_controls(self) -> None:
+        qwen_active = str(self.backend.currentData() or "auto") != "whisper"
+        self.qwen_batch_size.setEnabled(qwen_active)
+        self.qwen_cuda_graph.setEnabled(qwen_active)
+        self.qwen_window_seconds.setEnabled(qwen_active)
+        if not qwen_active:
+            self.qwen_perf_hint.setText("当前后端为 Whisper，以上 Qwen GPU 加速选项不生效。")
+            return
+        bs_data = self.qwen_batch_size.currentData()
+        if bs_data == "auto":
+            self.qwen_perf_hint.setText(
+                "自动按当前空闲显存决定批大小（最高 16 并发，显存不足自动降批重试），仅在 CUDA 下生效；退出 ASR 后自动释放显存。"
+            )
+        else:
+            count = int(bs_data or 1)
+            self.qwen_perf_hint.setText(
+                f"固定使用 batch={count} 并行推理（显存不足仍会自动减半重试），仅在 CUDA 下生效；设为 1 可最小化显存占用。"
+            )
 
     def _build_dubbing_page(self) -> QWidget:
         self.dubbing_panel = DubbingSettingsPanel(self)
@@ -751,6 +853,9 @@ class SettingsDialog(QDialog):
             "asr.backend": self.backend.currentData(),
             "asr.qwen_model": self.qwen_size.currentData(),
             "asr.offline_dir": self.offline_dir.text().strip(),
+            "asr.qwen_batch_size": self.qwen_batch_size.currentData(),
+            "asr.qwen_cuda_graph": self.qwen_cuda_graph.isChecked(),
+            "asr.qwen_window_seconds": int(self.qwen_window_seconds.currentData() or 45),
             "target_language": self.target_language.text().strip() or "简体中文",
             "whisper.language": self.source_language.currentData(),
             "transcription_only": self.transcription_only.isChecked(),

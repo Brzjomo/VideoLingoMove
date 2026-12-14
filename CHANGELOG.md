@@ -1,5 +1,23 @@
 # 更新日志
 
+## v4.3.42 — 2026-12-15
+
+大幅提升本地 Qwen3-ASR（1.7B / CUDA）转录与对齐吞吐（RTX 3080 实测 28.22 分钟音频端到端 `56.64s` / `29.9x` 实时，180s 热态较单条基线提速 ~10.6×），并集成到设置界面。
+
+- **Qwen3-ASR CUDA Graph + StaticCache 批处理加速**：
+  - `core/qwen_asr.py` 新增 `_QwenCudaGraphDecoder`：开启 TF32、prefill 仅对尾 token 计算 `lm_head` 省去整段 logits 显存、使用 `StaticCache` + 复用 `CUDA Graph`（`MAX_CUDA_GRAPH_ENTRIES = 1`，短于 `MIN_CUDA_GRAPH_TOKENS = 80` 的请求跳过图捕获）并每 8 步轮询 EOS；异常自动回退常规解码，遇到 CUDA OOM 自动减半 batch 重试。
+  - 支持按当前可用显存自动估算并发数（`_resolve_asr_batch_size()`，45s 窗口最高 16 路、语言探测最高 24 路），同时优化 `plan_languages()` 为单批全窗口探测（`_probe_many()`），并为 `detect_language()` 增加 `48` token 上限。
+- **45s 子窗口并行与批量 ForcedAligner（保持下游逻辑段不变）**：
+  - CUDA 下默认将 180s 逻辑窗口拆为 `45s` 子窗口整批并行识别，并使用 `_align_transformers_batched()` 批量运行 `Qwen3ForcedAligner`；最后按原逻辑窗口重新合并 `text` 与 `words`，保证 `utterance_mode` 上下文与字幕切分质量不变。
+- **会话级模型复用与严格显存回收**：
+  - `core/qwen_asr.py` 新增 `keep_models_loaded()` 与 `release_cached_models()`，并在 `core/step2_asr.py` 中包裹语言探测与分段循环避免重复加载 1.7B；切分至 Whisper 或退出 ASR 时立刻清理闭包引用、图缓存并释放全部模型显存（实测峰值 `7.33 GB`、退出后仅余 `42.60 MB` CUDA 上下文）。
+- **Silero VAD 边缘快速扫描**：
+  - `core/speech_edges.py` 缓存 VAD 模型（优先 `onnxruntime`），`trim_speech_windows()` 改为从窗口两端以 5s 块向内扫描命中语音即停，23.5 分钟音频 VAD 耗时从 `22.63s` 降至 `1.42s`。
+- **设置界面与测试**：
+  - `app/settings.py`（`SettingsDialog._build_asr_page`）与 `config.example.yaml` 新增 `asr.qwen_batch_size`、`asr.qwen_cuda_graph`、`asr.qwen_window_seconds` 选项并与 `Whisper` 后端联动禁用；新增 `tests/test_qwen_asr_perf.py` 并扩展 `tests/qt_smoke_cases.py`，全部回归通过。
+
+---
+
 ## v4.3.41 — 2026-12-15
 
 解决点击「开始」「重试失败」以及「关闭主窗口」时界面无响应数 10 秒的问题（34 项真实队列实测：初始化 `16.38s → 0.82s`、`rebuild_table` `15.97s → 0.012s`、`retry_failed` `13.00s → 0.015s`、关闭窗口不再阻塞 UI 线程）。

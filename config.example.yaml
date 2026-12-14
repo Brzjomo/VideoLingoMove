@@ -97,6 +97,12 @@ asr:
   model_dir: './_model_cache/qwen3_asr'
   # 引擎：transformers（Windows/Linux）；macOS Apple Silicon 自动走 mlx
   qwen_engine: 'transformers'
+  # CUDA 批处理并发数：auto 按当前可用显存自动择优（OOM 自动减半重试）；也可填 1–32
+  qwen_batch_size: 'auto'
+  # CUDA Graph 静态缓存解码加速（默认开；遇到驱动兼容问题可设为 false）
+  qwen_cuda_graph: true
+  # CUDA 下切分子窗口长度（秒，默认 45，范围 15–180；对齐后仍按 180s 逻辑段合并）
+  qwen_window_seconds: 45
 
 # 旧键：保留仅为兼容；asr.backend 优先级更高
 demucs: false
