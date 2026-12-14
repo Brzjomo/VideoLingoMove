@@ -167,9 +167,15 @@ def srt_end_seconds(path: str | os.PathLike | None) -> float:
     return last
 
 
-def probe_media_duration(path: str | os.PathLike | None) -> float:
+def probe_media_duration(
+    path: str | os.PathLike | None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> float:
     """用 ffprobe 读时长；失败返回 0（估算据此降级，不抛给界面）。"""
     if path is None:
+        return 0.0
+    if cancel_event is not None and cancel_event.is_set():
         return 0.0
     target = Path(path)
     try:
@@ -182,17 +188,23 @@ def probe_media_duration(path: str | os.PathLike | None) -> float:
     if cached is not None:
         return cached
     value = 0.0
+    cancelled = False
     try:
         from core.step1_input import probe_duration
 
         # 后台估算允许降级：网络盘上 ffprobe 可能卡很久，8 秒读不到就放弃。
-        value = float(probe_duration(str(target), timeout=8))
+        if cancel_event is not None:
+            value = float(probe_duration(str(target), timeout=8, cancel_event=cancel_event))
+        else:
+            value = float(probe_duration(str(target), timeout=8))
     except Exception:
         value = 0.0
+        cancelled = bool(cancel_event is not None and cancel_event.is_set())
     if not math.isfinite(value) or value < 0:
         value = 0.0
-    with _DURATION_LOCK:
-        _DURATION_CACHE[key] = value
+    if not cancelled:
+        with _DURATION_LOCK:
+            _DURATION_CACHE[key] = value
     return value
 
 
@@ -585,7 +597,12 @@ def _read_dubbing_archive_meta(details: Path) -> dict:
         return {}
 
 
-def _archive_record(archive: Path, metadata: dict) -> Optional[HistoryRecord]:
+def _archive_record(
+    archive: Path,
+    metadata: dict,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[HistoryRecord]:
     if not bool(metadata.get("ok", True)):
         return None
     source = str(metadata.get("source", "") or "")
@@ -601,7 +618,10 @@ def _archive_record(archive: Path, metadata: dict) -> Optional[HistoryRecord]:
     if duration <= 0 and subtitle is not None:
         duration = srt_end_seconds(subtitle)
     if duration <= 0:
-        duration = probe_media_duration(source)
+        duration = (
+            probe_media_duration(source, cancel_event=cancel_event)
+            if cancel_event is not None else probe_media_duration(source)
+        )
     chars = int(metadata.get("chars") or metadata.get("subtitle_chars") or 0)
     if chars <= 0 and subtitle is not None:
         chars = srt_text_chars(subtitle)
@@ -723,6 +743,8 @@ def backfill_from_results(
     results_root: str | os.PathLike | None = None,
     history: Optional[List[HistoryRecord]] = None,
     path: str | os.PathLike | None = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
 ) -> int:
     """把 results/ 里已有 task.json 的成功任务补进历史；返回新增条数。"""
     records = list(history) if history is not None else load_history(path)
@@ -752,6 +774,8 @@ def backfill_from_results(
         return 0
     added = 0
     for archive in entries:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if not archive.is_dir() or archive.name.endswith("_failed"):
             continue
         metadata_path = archive / "details" / "task.json"
@@ -770,7 +794,10 @@ def backfill_from_results(
             seconds = 0.0
         if source and (source, seconds) in known_light:
             continue
-        record = _archive_record(archive, metadata)
+        record = (
+            _archive_record(archive, metadata, cancel_event=cancel_event)
+            if cancel_event is not None else _archive_record(archive, metadata)
+        )
         if record is None or not record.usable():
             continue
         key = _record_key(record)
@@ -787,11 +814,16 @@ def backfill_from_results(
 def ensure_history(
     path: str | os.PathLike | None = None,
     results_root: str | os.PathLike | None = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
 ) -> List[HistoryRecord]:
     """读历史；首次/有新归档时补录。幂等，可安全重复调用。"""
     with _HISTORY_LOCK:
         records = load_history(path)
-        backfill_from_results(results_root, records, path=path)
+        if cancel_event is not None:
+            backfill_from_results(results_root, records, path=path, cancel_event=cancel_event)
+        else:
+            backfill_from_results(results_root, records, path=path)
         return load_history(path)
 
 
@@ -1292,7 +1324,12 @@ def _find_archive_text(source: Path) -> Optional[Path]:
     return None
 
 
-def resolve_duration(source: str | os.PathLike, result_dir: str | os.PathLike | None = None) -> float:
+def resolve_duration(
+    source: str | os.PathLike,
+    result_dir: str | os.PathLike | None = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> float:
     """优先读归档时长；没有就 ffprobe，再退回字幕结束时间。
 
     有结果目录时先用归档里的 `src.srt`/顶层字幕估时长：最后一条字幕的结束时间
@@ -1321,7 +1358,10 @@ def resolve_duration(source: str | os.PathLike, result_dir: str | os.PathLike | 
                 value = srt_end_seconds(candidate)
                 if value > 0:
                     return value
-    value = probe_media_duration(source)
+    value = (
+        probe_media_duration(source, cancel_event=cancel_event)
+        if cancel_event is not None else probe_media_duration(source)
+    )
     if value > 0:
         return value
     source_path = Path(source)
@@ -1675,6 +1715,7 @@ def estimate_path(
     warm_colab_slots: Optional[int] = None,
     assume_colab_warm: bool = False,
     result_dir: str | os.PathLike | None = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
     """估算一个视频；返回可直接喂给界面的字典。"""
     source_path = Path(source)
@@ -1685,7 +1726,10 @@ def estimate_path(
     effective_result_dir = result_dir or _find_archive_dir(source_path)
     duration = float(known_duration or 0)
     if duration <= 0:
-        duration = resolve_duration(source_path, effective_result_dir)
+        if cancel_event is not None:
+            duration = resolve_duration(source_path, effective_result_dir, cancel_event=cancel_event)
+        else:
+            duration = resolve_duration(source_path, effective_result_dir)
     chars, chars_source = resolve_chars(
         source_path, duration, model, int(known_chars or 0),
         result_dir=effective_result_dir)

@@ -1187,6 +1187,8 @@ def _synthesize_distributed(
         entry: Optional[Dict[str, Any]] = None,
     ) -> None:
         label = _format_worker_label(wid)
+        if local_pool is not None:
+            local_pool.register_active(provider)
         try:
             eu.check_cancel()
             already_running = bool(
@@ -1367,6 +1369,8 @@ def _synthesize_distributed(
                     provider.close()
                 except Exception:
                     pass
+            if local_pool is not None:
+                local_pool.unregister_active(provider)
             scheduler.notify_all()
 
     def spawn_local_worker(
@@ -2233,7 +2237,10 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     log("[本地] 复用已预热的本地 worker（免重新加载模型与 CUDA Graph）")
                 else:
                     provider = make_local_provider("local")
+                    local_pool_obj.register_active(provider)
                     provider.start()
+                if warm:
+                    local_pool_obj.register_active(provider)
                 telemetry["local_boot_seconds"] = round(max(0.0, time.monotonic() - boot_t0), 3)
                 detected_sample_rate = provider.sample_rate or 44100
             else:
@@ -2522,6 +2529,8 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     provider.close()
             else:
                 provider.close()
+            if local_pool_obj is not None:
+                local_pool_obj.unregister_active(provider)
         if single_pool_busy and local_pool_obj is not None:
             local_pool_obj.mark_idle(log=log)
 

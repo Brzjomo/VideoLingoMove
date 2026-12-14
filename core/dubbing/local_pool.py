@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import os
 import threading
@@ -466,13 +467,32 @@ def _is_provider_alive(provider: Any) -> bool:
     return False
 
 
-def _close_quietly(provider: Any) -> None:
+def _close_quietly(provider: Any, *, fast: bool = False) -> None:
     if provider is None:
         return
     try:
-        provider.close()
+        if fast:
+            try:
+                provider.close(timeout=1.0, force=True)
+            except TypeError:
+                provider.close()
+        else:
+            provider.close()
     except Exception:  # noqa: BLE001
         pass
+
+
+def _close_providers(providers: List[Any], *, fast: bool = False) -> None:
+    if len(providers) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(providers)) as executor:
+            futures = [executor.submit(_close_quietly, p, fast=fast) for p in providers]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+    elif len(providers) == 1:
+        _close_quietly(providers[0], fast=fast)
 
 
 class LocalRuntimePool:
@@ -482,10 +502,27 @@ class LocalRuntimePool:
         self._lock = threading.RLock()
         self._signature: Optional[tuple] = None
         self._idle_providers: List[Any] = []
+        self._active_providers: Dict[int, Any] = {}
         self._busy_count: int = 0
         self._idle_timer: Optional[threading.Timer] = None
         self._idle_deadline: float = 0.0
         self._measured_vram_by_sig: Dict[tuple, float] = {}
+
+    def register_active(self, provider: Any) -> None:
+        if provider is None:
+            return
+        with self._lock:
+            self._active_providers[id(provider)] = provider
+
+    def unregister_active(self, provider: Any) -> None:
+        if provider is None:
+            return
+        with self._lock:
+            self._active_providers.pop(id(provider), None)
+
+    def has_providers(self) -> bool:
+        with self._lock:
+            return bool(self._idle_providers or self._active_providers)
 
     def record_measured_vram(self, signature: tuple, delta_mb: float) -> Optional[float]:
         """Persist observed per-worker boot VRAM (with CUDA Graph cushion) for this runtime signature."""
@@ -523,6 +560,7 @@ class LocalRuntimePool:
         idle_minutes: Optional[float] = None,
         *,
         log: Callable[[str], None] = print,
+        async_release: bool = False,
     ) -> None:
         if idle_minutes is None:
             try:
@@ -532,6 +570,7 @@ class LocalRuntimePool:
         idle_minutes = max(0.0, float(idle_minutes))
 
         stale_to_close: List[Any] = []
+        immediate_providers: List[Any] = []
         should_release_now = False
         kept_count = 0
         with self._lock:
@@ -549,7 +588,12 @@ class LocalRuntimePool:
             if not alive:
                 self._signature = None
             elif idle_minutes <= 0.0:
-                should_release_now = True
+                if async_release:
+                    immediate_providers = list(self._idle_providers)
+                    self._idle_providers = []
+                    self._signature = None
+                else:
+                    should_release_now = True
             else:
                 delay = idle_minutes * 60.0
                 self._idle_deadline = time.time() + delay
@@ -562,7 +606,14 @@ class LocalRuntimePool:
         for p in stale_to_close:
             _close_quietly(p)
 
-        if should_release_now:
+        if immediate_providers:
+            def _bg_release() -> None:
+                _close_providers(immediate_providers)
+                if log:
+                    log(f"已释放 {len(immediate_providers)} 个本地配音 worker（队列完成（设置为立即释放））")
+
+            threading.Thread(target=_bg_release, name="local-idle-release", daemon=True).start()
+        elif should_release_now:
             self.release_all(log=log, reason="队列完成（设置为立即释放）")
         elif kept_count > 0:
             log(f"本地配音：队列已完成，保留 {kept_count} 个热 worker（空闲 {idle_minutes:g} 分钟后自动释放显存）")
@@ -593,6 +644,8 @@ class LocalRuntimePool:
             limit = len(alive) if max_count is None else max(0, int(max_count))
             checked_out = alive[:limit]
             self._idle_providers = alive[limit:]
+            for p in checked_out:
+                self._active_providers[id(p)] = p
         for p in to_close:
             _close_quietly(p)
         return checked_out
@@ -606,9 +659,12 @@ class LocalRuntimePool:
     ) -> int:
         to_close: List[Any] = []
         kept = 0
+        provider_list = list(providers)
         with self._lock:
+            for p in provider_list:
+                self._active_providers.pop(id(p), None)
             if self._signature not in (None, signature):
-                to_close.extend(providers)
+                to_close.extend(provider_list)
             else:
                 self._signature = signature
                 existing_ids = {id(p) for p in self._idle_providers}
@@ -619,7 +675,7 @@ class LocalRuntimePool:
                     else:
                         to_close.append(p)
                 self._idle_providers = alive_existing
-                for p in providers:
+                for p in provider_list:
                     if id(p) in existing_ids:
                         continue
                     if not _is_provider_alive(p):
@@ -683,15 +739,23 @@ class LocalRuntimePool:
         *,
         log: Optional[Callable[[str], None]] = None,
         reason: str = "手动释放",
+        fast: bool = False,
+        include_active: bool = False,
     ) -> int:
         with self._lock:
             self._cancel_idle_timer_locked()
             providers = list(self._idle_providers)
             self._idle_providers = []
             self._signature = None
+            if include_active and self._active_providers:
+                seen = {id(p) for p in providers}
+                for pid, p in list(self._active_providers.items()):
+                    if pid not in seen:
+                        providers.append(p)
+                        seen.add(pid)
+                self._active_providers.clear()
         released = len(providers)
-        for p in providers:
-            _close_quietly(p)
+        _close_providers(providers, fast=fast)
         if log and released:
             log(f"已释放 {released} 个本地配音 worker（{reason}）")
         return released
@@ -699,6 +763,10 @@ class LocalRuntimePool:
 
 _GLOBAL_LOCAL_POOL: Optional[LocalRuntimePool] = None
 _GLOBAL_LOCAL_POOL_LOCK = threading.Lock()
+
+
+def has_local_pool() -> bool:
+    return _GLOBAL_LOCAL_POOL is not None
 
 
 def get_local_pool() -> LocalRuntimePool:

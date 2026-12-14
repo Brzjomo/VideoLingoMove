@@ -112,6 +112,7 @@ class ColabRuntimePool:
         idle_minutes: Optional[float] = None,
         *,
         log: Callable[[str], None] = print,
+        async_release: bool = False,
     ) -> None:
         """Called when a queue/redub run ends; schedules auto-release after idle minutes."""
         if idle_minutes is None:
@@ -121,6 +122,7 @@ class ColabRuntimePool:
                 idle_minutes = 5.0
         idle_minutes = max(0.0, float(idle_minutes))
 
+        immediate_slots: List[ColabWorkerSlot] = []
         with self._lock:
             self._busy_count = max(0, self._busy_count - 1)
             if self._busy_count > 0:
@@ -131,7 +133,11 @@ class ColabRuntimePool:
                 return
             self._cancel_idle_timer_locked()
             if idle_minutes <= 0:
-                pass
+                if async_release:
+                    immediate_slots = list(self._slots)
+                    self._slots = []
+                    self._config_signature = None
+                    self._remote_assignments = []
             else:
                 delay = idle_minutes * 60.0
                 self._idle_deadline = time.time() + delay
@@ -141,6 +147,17 @@ class ColabRuntimePool:
                 timer.start()
                 log(f"Colab：队列已完成，{len(active)} 个实例将在空闲 {idle_minutes:g} 分钟后自动释放")
                 return
+
+        if immediate_slots:
+            t = threading.Thread(
+                target=_release_slots,
+                args=(immediate_slots,),
+                kwargs={"log": log, "reason": "队列完成（设置为立即释放）"},
+                name="colab-idle-release",
+                daemon=True,
+            )
+            t.start()
+            return
 
         # idle_minutes == 0: release immediately outside lock
         self.release_all(log=log, reason="队列完成（设置为立即释放）")
@@ -473,11 +490,17 @@ class ColabRuntimePool:
             raise RuntimeError(f"所有 Colab 实例均启动失败：{errors[0][1]}")
         return ready_slots
 
+    def has_active_slots(self) -> bool:
+        with self._lock:
+            return bool(self._slots)
+
     def release_all(
         self,
         *,
         log: Optional[Callable[[str], None]] = None,
         reason: str = "手动释放",
+        fast: bool = False,
+        timeout: float = 20.0,
     ) -> int:
         with self._lock:
             self._cancel_idle_timer_locked()
@@ -485,17 +508,7 @@ class ColabRuntimePool:
             self._slots = []
             self._config_signature = None
             self._remote_assignments = []
-        released = 0
-        for slot in slots:
-            if slot.runtime is not None:
-                released += 1
-            try:
-                slot.release()
-            except Exception:
-                pass
-        if log and released:
-            log(f"已释放 {released} 个 Colab 实例（{reason}）")
-        return released
+        return _release_slots(slots, log=log, reason=reason, fast=fast, timeout=timeout)
 
     def idle_remaining_seconds(self) -> float:
         with self._lock:
@@ -512,8 +525,52 @@ class ColabRuntimePool:
             ]
 
 
+def _release_one_slot(slot: ColabWorkerSlot, *, fast: bool, timeout: float) -> None:
+    try:
+        if fast or timeout != 20.0:
+            try:
+                slot.release(timeout=timeout, fast=fast)
+            except TypeError:
+                slot.release()
+        else:
+            slot.release()
+    except Exception:
+        pass
+
+
+def _release_slots(
+    slots: List[ColabWorkerSlot],
+    *,
+    log: Optional[Callable[[str], None]] = None,
+    reason: str = "手动释放",
+    fast: bool = False,
+    timeout: float = 20.0,
+) -> int:
+    released = sum(1 for slot in slots if slot.runtime is not None)
+    if len(slots) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(slots)) as executor:
+            futures = [
+                executor.submit(_release_one_slot, slot, fast=fast, timeout=timeout)
+                for slot in slots
+            ]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+    elif len(slots) == 1:
+        _release_one_slot(slots[0], fast=fast, timeout=timeout)
+    if log and released:
+        log(f"已释放 {released} 个 Colab 实例（{reason}）")
+    return released
+
+
 _GLOBAL_POOL: Optional[ColabRuntimePool] = None
 _GLOBAL_POOL_LOCK = threading.Lock()
+
+
+def has_colab_pool() -> bool:
+    return _GLOBAL_POOL is not None
 
 
 def get_colab_pool() -> ColabRuntimePool:

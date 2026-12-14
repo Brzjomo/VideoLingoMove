@@ -822,7 +822,13 @@ class ColabClient:
         # Fallback: touch Jupyter /api/status through runtime proxy
         self._proxy_request(runtime, "GET", "/api/status", timeout=15.0)
 
-    def unassign_runtime(self, runtime_or_endpoint: ColabRuntime | str) -> None:
+    def unassign_runtime(
+        self,
+        runtime_or_endpoint: ColabRuntime | str,
+        *,
+        timeout: float = 20.0,
+        skip_delete_kernel: bool = False,
+    ) -> None:
         """Release a Colab VM immediately so compute units stop burning."""
         endpoint = (
             runtime_or_endpoint.endpoint
@@ -834,15 +840,19 @@ class ColabClient:
         self._files_endpoint_unsupported.discard(endpoint)
         if isinstance(runtime_or_endpoint, ColabRuntime):
             self.close_kernel_channel(runtime_or_endpoint)
-            if runtime_or_endpoint.kernel_id:
+            if not skip_delete_kernel and runtime_or_endpoint.kernel_id:
                 try:
-                    self.delete_kernel(runtime_or_endpoint, runtime_or_endpoint.kernel_id)
+                    self.delete_kernel(
+                        runtime_or_endpoint,
+                        runtime_or_endpoint.kernel_id,
+                        timeout=min(timeout, 5.0),
+                    )
                 except Exception:
                     pass
                 runtime_or_endpoint.kernel_id = ""
         url = f"{COLAB_DOMAIN}{TUN_ENDPOINT}/unassign/{endpoint}"
         try:
-            first = self._request_json(url, method="GET", timeout=20.0)
+            first = self._request_json(url, method="GET", timeout=timeout)
         except ColabApiError as exc:
             if exc.status_code == 404:
                 return
@@ -854,7 +864,7 @@ class ColabClient:
             url,
             method="POST",
             headers={"X-Goog-Colab-Token": token},
-            timeout=20.0,
+            timeout=timeout,
         )
 
     # ------------------------------------------------------------------ Jupyter Proxy HTTP
@@ -1088,11 +1098,11 @@ class ColabClient:
             except Exception:
                 pass
 
-    def delete_kernel(self, runtime: ColabRuntime, kernel_id: str) -> None:
+    def delete_kernel(self, runtime: ColabRuntime, kernel_id: str, *, timeout: float = 20.0) -> None:
         self.close_kernel_channel(runtime)
         if not kernel_id:
             return
-        self._proxy_request(runtime, "DELETE", f"/api/kernels/{quote(kernel_id)}", timeout=20.0)
+        self._proxy_request(runtime, "DELETE", f"/api/kernels/{quote(kernel_id)}", timeout=timeout)
 
     def _open_kernel_ws(
         self,

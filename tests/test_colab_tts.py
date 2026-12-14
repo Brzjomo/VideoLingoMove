@@ -2108,6 +2108,99 @@ class TestColabRuntimeAdoption(unittest.TestCase):
         self.assertEqual(slot.runtime.endpoint, "ep-reused-412")
         self.assertEqual(slot.status, "ready")
 
+    def test_pool_fast_parallel_release_avoids_exec_lock_deadlock_and_async_idle(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = colab_pool.ColabRuntimePool(account_cache_path=Path(tmp) / "cache.json")
+            unassigned = []
+            closed_channels = []
+
+            fake_client = mock.MagicMock()
+
+            def fake_close_channel(rt):
+                closed_channels.append(rt.endpoint)
+
+            def fake_unassign(rt, **_kw):
+                time.sleep(0.25)
+                unassigned.append(rt.endpoint)
+
+            fake_client.close_kernel_channel.side_effect = fake_close_channel
+            fake_client.unassign_runtime.side_effect = fake_unassign
+
+            slots = []
+            for idx in range(3):
+                slot = colab_worker.ColabWorkerSlot(f"colab-{idx + 1}", fake_client, log=lambda _m: None)
+                slot.runtime = colab_api.ColabRuntime(
+                    runtime_id=f"id-{idx}",
+                    endpoint=f"ep-{idx}",
+                    nbh="nbh",
+                    accelerator="L4",
+                    shape="standard",
+                    variant="GPU",
+                    proxy_url="https://example",
+                    proxy_token="tok",
+                    token_expires_at=time.time() + 3600,
+                    kernel_id=f"k-{idx}",
+                )
+                slot.status = "busy"
+                slots.append(slot)
+
+            with pool._lock:  # noqa: SLF001
+                pool._slots = list(slots)  # noqa: SLF001
+
+            # Hold slot 0's _exec_lock indefinitely in a background thread to verify fast release doesn't deadlock
+            held = threading.Event()
+            release_holder = threading.Event()
+
+            def hold_lock():
+                with slots[0]._exec_lock:  # noqa: SLF001
+                    held.set()
+                    release_holder.wait(5.0)
+
+            holder = threading.Thread(target=hold_lock, daemon=True)
+            holder.start()
+            held.wait(1.0)
+            try:
+                t0 = time.perf_counter()
+                released = pool.release_all(fast=True, timeout=2.0)
+                elapsed = time.perf_counter() - t0
+            finally:
+                release_holder.set()
+                holder.join(timeout=1.0)
+
+            self.assertEqual(released, 3)
+            self.assertEqual(len(unassigned), 3)
+            self.assertEqual(len(closed_channels), 6)
+            # 3 slots * 0.25s in parallel + 1.0s lock timeout on slot 0 << serial 3*0.25 + infinite lock
+            self.assertLess(elapsed, 2.0)
+
+            # async_release=True in mark_idle returns immediately
+            for slot in slots:
+                slot.runtime = colab_api.ColabRuntime(
+                    runtime_id=slot.slot_id,
+                    endpoint=f"ep-async-{slot.slot_id}",
+                    nbh="nbh",
+                    accelerator="L4",
+                    shape="standard",
+                    variant="GPU",
+                    proxy_url="https://example",
+                    proxy_token="tok",
+                    token_expires_at=time.time() + 3600,
+                )
+                slot.status = "ready"
+            unassigned.clear()
+            with pool._lock:  # noqa: SLF001
+                pool._slots = list(slots)  # noqa: SLF001
+                pool._busy_count = 1  # noqa: SLF001
+            t0 = time.perf_counter()
+            pool.mark_idle(idle_minutes=0.0, async_release=True)
+            self.assertLess(time.perf_counter() - t0, 0.15)
+            deadline = time.perf_counter() + 2.0
+            while len(unassigned) < 3 and time.perf_counter() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(unassigned), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

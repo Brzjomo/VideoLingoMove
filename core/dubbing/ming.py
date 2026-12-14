@@ -193,7 +193,13 @@ class MingProvider:
             raise TTSError(f"配音引擎无响应（{context}，超过 {timeout:.0f}s）")
         return line
 
-    def _kill_process(self, process: Optional[subprocess.Popen] = None) -> None:
+    def _kill_process(
+        self,
+        process: Optional[subprocess.Popen] = None,
+        *,
+        taskkill_timeout: float = 5.0,
+        wait_timeout: float = 5.0,
+    ) -> None:
         target = process if process is not None else self.process
         if process is None:
             self.process = None
@@ -205,7 +211,7 @@ class MingProvider:
                 # python 子进程；只 terminate 启动器会把持着显存的子进程留成孤儿。
                 try:
                     run_hidden(["taskkill", "/F", "/T", "/PID", str(target.pid)],
-                               capture_output=True, text=True, timeout=5)
+                               capture_output=True, text=True, timeout=taskkill_timeout)
                 except Exception:  # noqa: BLE001 - taskkill 超时或受限时走兜底强杀
                     pass
             if target.poll() is None:
@@ -213,7 +219,7 @@ class MingProvider:
         except Exception:  # noqa: BLE001 - 清理失败不应掩盖真正的错误
             pass
         try:
-            target.wait(timeout=5)
+            target.wait(timeout=wait_timeout)
         except Exception:  # noqa: BLE001
             pass
         self._close_pipes(target)
@@ -364,22 +370,26 @@ class MingProvider:
         assert last_error is not None
         raise last_error
 
-    def close(self) -> None:
+    def close(self, *, timeout: float = 5.0, force: bool = False) -> None:
         process = self.process
         self.process = None
         if process is None:
             self._close_stderr()
             return
         try:
-            if process.stdin and process.poll() is None:
-                process.stdin.write('{"action":"quit"}\n')
-                process.stdin.flush()
-            process.wait(timeout=5)
+            if not force:
+                if process.stdin and process.poll() is None:
+                    process.stdin.write('{"action":"quit"}\n')
+                    process.stdin.flush()
+                process.wait(timeout=timeout)
         except Exception:  # noqa: BLE001 - 已退出/管道已断都属正常
             pass
         finally:
             if process.poll() is None:
-                self._kill_process(process)
+                if force:
+                    self._kill_process(process, taskkill_timeout=3.0, wait_timeout=2.0)
+                else:
+                    self._kill_process(process)
             else:
                 self._close_pipes(process)
             self._close_stderr()

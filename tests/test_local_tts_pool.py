@@ -936,6 +936,49 @@ class TestLocalRuntimePool(unittest.TestCase):
             self.assertEqual(created, ["local-4"])
             self.assertTrue(any("补齐至 4 个本地并发 worker" in msg for msg in logs))
 
+    def test_release_all_fast_parallel_and_async_mark_idle(self):
+        class SlowFakeProvider:
+            def __init__(self, pid: str):
+                self.pid = pid
+                self.closed_args = None
+                self.alive = True
+
+            def is_alive(self) -> bool:
+                return self.alive
+
+            def close(self, *, timeout: float = 5.0, force: bool = False) -> None:
+                time.sleep(0.25)
+                self.alive = False
+                self.closed_args = (timeout, force)
+
+        pool = local_pool.LocalRuntimePool()
+        idle_p = [SlowFakeProvider(f"idle-{i}") for i in range(2)]
+        active_p = SlowFakeProvider("active-0")
+        pool.checkin(("sig",), idle_p)
+        pool.register_active(active_p)
+        self.assertTrue(pool.has_providers())
+
+        t0 = time.perf_counter()
+        released = pool.release_all(fast=True, include_active=True)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(released, 3)
+        self.assertLess(elapsed, 0.5)
+        self.assertFalse(pool.has_providers())
+        for p in [*idle_p, active_p]:
+            self.assertEqual(p.closed_args, (1.0, True))
+
+        # async_release=True returns immediately while closing in background
+        async_p = [SlowFakeProvider(f"async-{i}") for i in range(2)]
+        pool.mark_busy()
+        pool.checkin(("sig",), async_p)
+        t0 = time.perf_counter()
+        pool.mark_idle(idle_minutes=0.0, async_release=True)
+        self.assertLess(time.perf_counter() - t0, 0.15)
+        deadline = time.perf_counter() + 2.0
+        while any(p.alive for p in async_p) and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(all(not p.alive for p in async_p))
+
 
 if __name__ == "__main__":
     unittest.main()

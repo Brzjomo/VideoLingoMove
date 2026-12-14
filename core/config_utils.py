@@ -1,5 +1,6 @@
 from ruamel.yaml import YAML
 from typing import Any
+import copy
 import os, sys, re, shutil
 import tempfile
 import threading
@@ -14,6 +15,16 @@ config_lock = threading.Lock()
 
 yaml = YAML()
 yaml.preserve_quotes = True
+
+_UNSET = object()
+_CONFIG_CACHE: dict[str, Any] = {"path": None, "raw": None, "data": _UNSET}
+
+
+def invalidate_config_cache() -> None:
+    """清空 config.yaml 内存读缓存。"""
+    _CONFIG_CACHE["path"] = None
+    _CONFIG_CACHE["raw"] = None
+    _CONFIG_CACHE["data"] = _UNSET
 
 # 环境变量前缀。`api.key` -> VIDEOLINGO_API_KEY
 ENV_PREFIX = 'VIDEOLINGO_'
@@ -40,6 +51,7 @@ def _write_config(data) -> None:
         if target.exists():
             shutil.copy2(target, target.with_name(target.name + ".bak"))
         os.replace(tmp_name, target)
+        invalidate_config_cache()
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -81,6 +93,33 @@ def _read_config() -> Any:
         return yaml.load(file)
 
 
+def _read_config_cached() -> Any:
+    """按路径与原始字节缓存读取 config.yaml，避免高频重复 YAML 解析。"""
+    if not os.path.exists(CONFIG_PATH):
+        data = _read_config()
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, 'rb') as file:
+                raw = file.read()
+            _CONFIG_CACHE["path"] = os.path.abspath(CONFIG_PATH)
+            _CONFIG_CACHE["raw"] = raw
+            _CONFIG_CACHE["data"] = data
+        return data
+    resolved_path = os.path.abspath(CONFIG_PATH)
+    with open(CONFIG_PATH, 'rb') as file:
+        raw = file.read()
+    if (
+        _CONFIG_CACHE["path"] == resolved_path
+        and _CONFIG_CACHE["raw"] == raw
+        and _CONFIG_CACHE["data"] is not _UNSET
+    ):
+        return _CONFIG_CACHE["data"]
+    data = yaml.load(raw.decode('utf-8'))
+    _CONFIG_CACHE["path"] = resolved_path
+    _CONFIG_CACHE["raw"] = raw
+    _CONFIG_CACHE["data"] = data
+    return data
+
+
 def _coerce_env(raw: str) -> Any:
     """环境变量一律是字符串，这里做最小化类型还原。
 
@@ -116,15 +155,16 @@ def load_key(key: str) -> Any:
         return _coerce_env(os.environ[env_name])
 
     with config_lock:
-        data = _read_config()
-
-    keys = key.split('.')
-    value = data
-    for k in keys:
-        if isinstance(value, dict) and k in value:
-            value = value[k]
-        else:
-            raise KeyError(f"Key '{k}' not found in configuration")
+        data = _read_config_cached()
+        keys = key.split('.')
+        value = data
+        for k in keys:
+            if isinstance(value, dict) and k in value:
+                value = value[k]
+            else:
+                raise KeyError(f"Key '{k}' not found in configuration")
+        if isinstance(value, (dict, list)):
+            value = copy.deepcopy(value)
     return _expand_env(value)
 
 
@@ -170,10 +210,12 @@ def update_key(key: str, new_value: Any, add_missing: bool = False) -> bool:
             if key == "whisper.language" and new_value != "auto" and "detected_language" in current:
                 current["detected_language"] = new_value
             _write_config(data)
+            invalidate_config_cache()
             return True
         if add_missing and isinstance(current, dict):
             current[keys[-1]] = new_value
             _write_config(data)
+            invalidate_config_cache()
             return True
         raise KeyError(f"Key '{keys[-1]}' not found in configuration")
 
@@ -333,6 +375,7 @@ def assign_key(target_key: str, source_key: str) -> bool:
         if isinstance(current, dict) and target_keys[-1] in current:
             current[target_keys[-1]] = source_value
             _write_config(data)
+            invalidate_config_cache()
             return True
         else:
             raise KeyError(f"Key '{target_keys[-1]}' not found in configuration")

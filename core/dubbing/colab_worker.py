@@ -960,20 +960,42 @@ class ColabWorkerSlot:
         except Exception:
             pass
 
-    def release(self) -> None:
-        with self._exec_lock:
+    def release(self, *, timeout: float = 20.0, fast: bool = False) -> None:
+        # 先断开 WebSocket 通道，唤醒正在 execute_code() 中阻塞的线程
+        rt = self.runtime
+        if rt is not None:
+            try:
+                self.client.close_kernel_channel(rt)
+            except Exception:
+                pass
+        lock_timeout = 1.0 if fast else 3.0
+        acquired = self._exec_lock.acquire(timeout=lock_timeout)
+        try:
             runtime, self.runtime = self.runtime, None
             self._script_loaded = False
             self._synced_voices.clear()
             self._pending_cleanup.clear()
             self.status = "released"
+        finally:
+            if acquired:
+                self._exec_lock.release()
         if runtime is not None:
             try:
                 self.client.close_kernel_channel(runtime)
             except Exception:
                 pass
             try:
-                self.client.unassign_runtime(runtime)
+                if fast or timeout != 20.0:
+                    try:
+                        self.client.unassign_runtime(
+                            runtime,
+                            timeout=timeout,
+                            skip_delete_kernel=fast,
+                        )
+                    except TypeError:
+                        self.client.unassign_runtime(runtime)
+                else:
+                    self.client.unassign_runtime(runtime)
             except Exception as exc:
                 self.last_error = f"释放失败：{exc}"
 

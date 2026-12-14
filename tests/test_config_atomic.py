@@ -52,6 +52,31 @@ class TestAtomicConfigWrite(unittest.TestCase):
             config_utils.update_key("asr.backend", "qwen")
         writer.assert_called_once()
 
+    def test_read_cache_hits_and_invalidates_on_external_or_same_len_edit(self):
+        config_utils.invalidate_config_cache()
+        config_utils._write_config({"whisper": {"language": "en"}, "items": [1, 2]})
+        with mock.patch.object(config_utils.yaml, "load", wraps=config_utils.yaml.load) as spy_load:
+            self.assertEqual(config_utils.load_key("whisper.language"), "en")
+            self.assertEqual(config_utils.load_key("whisper.language"), "en")
+            self.assertEqual(config_utils.load_key("items"), [1, 2])
+            self.assertEqual(spy_load.call_count, 1)
+
+            # Deepcopy protection: mutating returned container must not pollute cache
+            items = config_utils.load_key("items")
+            items.append(99)
+            self.assertEqual(config_utils.load_key("items"), [1, 2])
+            self.assertEqual(spy_load.call_count, 1)
+
+            # Same-length external edit must invalidate via raw bytes check
+            updated_text = Path(self.path).read_text(encoding="utf-8").replace("en", "zh")
+            Path(self.path).write_text(updated_text, encoding="utf-8")
+            self.assertEqual(config_utils.load_key("whisper.language"), "zh")
+            self.assertEqual(spy_load.call_count, 2)
+
+            # update_key invalidates cache even when _write_config writes atomically
+            config_utils.update_key("whisper.language", "ja")
+            self.assertEqual(config_utils.load_key("whisper.language"), "ja")
+
 
 if __name__ == "__main__":
     unittest.main()

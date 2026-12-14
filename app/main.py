@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import inspect
 import itertools
 import os
@@ -313,6 +314,7 @@ class DurationWorker(QThread):
         self._generation = 0
         self._loaded_generation = -1
         self._stop_requested = False
+        self._stop_event = threading.Event()
         self.start()
 
     def schedule(self, paths, *, known_duration=None, known_chars=None,
@@ -383,18 +385,25 @@ class DurationWorker(QThread):
                 # reload_model=True，逐条重扫历史/重拟合会白费很多 IO；同时保证
                 # 设置变化后新入队的任务（即使 reload_model=False）也会用新设置。
                 if model is None or self._loaded_generation != generation:
-                    duration_estimate.ensure_history()
+                    duration_estimate.ensure_history(cancel_event=self._stop_event)
+                    if self._stop_requested:
+                        self._finish(path)
+                        break
                     model = duration_estimate.load_model(force=True)
                     # 同一批任务共用一次设置快照，避免每条都重新解析 config.yaml
                     profile = duration_estimate.current_profile()
                     warm_slots = duration_estimate.live_colab_warm_slots(profile)
                     self._loaded_generation = generation
+                if self._stop_requested:
+                    self._finish(path)
+                    break
                 info = duration_estimate.estimate_path(
                     path, model=model, profile=profile,
                     known_duration=known_duration, known_chars=known_chars,
                     known_trans_chars=known_trans_chars,
                     warm_colab_slots=warm_slots,
-                    result_dir=result_dir)
+                    result_dir=result_dir,
+                    cancel_event=self._stop_event)
             except Exception as error:  # noqa: BLE001 - 单个估算失败不能拖垮线程
                 info = {"path": str(path),
                         "error": f"{type(error).__name__}: {error}"}
@@ -406,10 +415,14 @@ class DurationWorker(QThread):
             info["generation"] = generation
             self.estimated.emit(str(path), info)
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop_requested = True
+        self._stop_event.set()
         self._tasks.put((0, -1, None))
-        self.wait(10000)
+
+    def stop(self, timeout_ms: int = 10000) -> bool:
+        self.request_stop()
+        return self.wait(timeout_ms)
 
 
 def format_duration(seconds) -> str:
@@ -423,7 +436,114 @@ def format_duration(seconds) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
+_DETACHED_THREADS: list[QThread] = []
+
+
+def _detach_running_thread(thread) -> None:
+    """把仍在收尾的 QThread 从窗口解绑，避免析构父对象时崩溃。"""
+    if thread is None:
+        return
+    try:
+        running = thread.isRunning()
+    except RuntimeError:
+        return
+    if not running:
+        return
+    for sig_name in ("log", "updated", "done", "estimated"):
+        sig = getattr(thread, sig_name, None)
+        if sig is not None:
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+    try:
+        thread.setParent(None)
+    except RuntimeError:
+        pass
+    _DETACHED_THREADS.append(thread)
+    try:
+        thread.finished.connect(
+            lambda _t=thread: _DETACHED_THREADS.remove(_t)
+            if _t in _DETACHED_THREADS else None
+        )
+    except (RuntimeError, TypeError):
+        pass
+
+
+class _ShutdownWorker(QThread):
+    """后台并发停止任务并释放 Colab / 本地配音资源，不阻塞 UI 线程。"""
+
+    done = Signal()
+
+    def __init__(self, queue_worker, duration_worker, log_emit):
+        super().__init__(None)
+        self._queue_worker = queue_worker
+        self._duration_worker = duration_worker
+        self._log_emit = log_emit
+
+    def run(self):  # noqa: D401 - QThread 入口
+        try:
+            colab_mod = sys.modules.get("core.dubbing.colab_pool")
+            local_mod = sys.modules.get("core.dubbing.local_pool")
+
+            def _release_colab(timeout: float = 6.0) -> None:
+                if colab_mod is not None and colab_mod.has_colab_pool():
+                    pool = colab_mod.get_colab_pool()
+                    if pool.has_active_slots():
+                        pool.release_all(
+                            log=self._log_emit,
+                            reason="应用退出释放",
+                            fast=True,
+                            timeout=timeout,
+                        )
+
+            def _release_local() -> None:
+                if local_mod is not None and local_mod.has_local_pool():
+                    pool = local_mod.get_local_pool()
+                    if pool.has_providers():
+                        pool.release_all(
+                            log=self._log_emit,
+                            reason="应用退出释放",
+                            fast=True,
+                            include_active=True,
+                        )
+
+            def _wait_duration() -> None:
+                if self._duration_worker is not None:
+                    try:
+                        if self._duration_worker.isRunning():
+                            self._duration_worker.wait(1500)
+                    except RuntimeError:
+                        pass
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+                futs = [
+                    executor.submit(_release_colab, 6.0),
+                    executor.submit(_release_local),
+                    executor.submit(_wait_duration),
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        fut.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            if self._queue_worker is not None:
+                try:
+                    if self._queue_worker.isRunning():
+                        self._queue_worker.wait(3000)
+                except RuntimeError:
+                    pass
+
+            _release_colab(3.0)
+            _release_local()
+        finally:
+            self.done.emit()
+
+
 class MainWindow(QMainWindow):
+    log_message = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"VideoLingo {__version__}")
@@ -433,8 +553,13 @@ class MainWindow(QMainWindow):
         self._redub_row = -1
         self._redub_previous_status = ""
         self._cost_dialog = None
+        self._closing = False
+        self._close_ready = False
+        self._shutdown_worker = None
+        self._shutdown_watchdog = None
         self.duration_worker = DurationWorker(self)
         self.duration_worker.estimated.connect(self.on_estimate_ready)
+        self.log_message.connect(self.append_log)
         # 队列总计里「预计完成时间」是墙钟时间：每秒刷新一次，处理中的那一项
         # 用实时 elapsed（扣掉暂停）更新剩余，完成时间才不会每秒往后漂。
         self._run_path = ""
@@ -454,6 +579,10 @@ class MainWindow(QMainWindow):
         self.summary_timer.setInterval(1000)
         self.summary_timer.timeout.connect(self.update_queue_summary)
         self.summary_timer.start()
+        self._persist_timer = QTimer(self)
+        self._persist_timer.setSingleShot(True)
+        self._persist_timer.setInterval(500)
+        self._persist_timer.timeout.connect(self.persist_queue)
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -661,9 +790,19 @@ class MainWindow(QMainWindow):
             # 旧队列没有时长/估算字段：补算缺失项（已有结果的直接读 task.json）
             self._schedule_estimates(self.items, only_missing=True)
 
+    def _schedule_persist_queue(self) -> None:
+        timer = getattr(self, "_persist_timer", None)
+        if timer is not None:
+            timer.start()
+        else:
+            self.persist_queue()
+
     def persist_queue(self) -> None:
         from app import task_queue as queue_mod
 
+        timer = getattr(self, "_persist_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
         try:
             queue_mod.save_queue(
                 self.items,
@@ -711,7 +850,7 @@ class MainWindow(QMainWindow):
                          f"（视频 {format_duration(item.duration)}）")
         return "\n".join(lines) or "正在计算预计处理时长…"
 
-    def _append_row(self, item) -> None:
+    def _append_row(self, item, *, update_summary: bool = True) -> None:
         from app import task_queue as queue_mod
 
         row = self.table.rowCount()
@@ -743,7 +882,8 @@ class MainWindow(QMainWindow):
             f"{item.amount:.3f} 元" if item.amount else "-"))
         if item.result_dir:
             status_item.setToolTip(f"{item.error}\n{item.result_dir}".strip())
-        self.update_queue_summary()
+        if update_summary:
+            self.update_queue_summary()
 
     def _update_duration_cell(self, row: int) -> None:
         if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
@@ -779,10 +919,31 @@ class MainWindow(QMainWindow):
         return -1
 
     def rebuild_table(self) -> None:
-        self.table.setRowCount(0)
-        for item in self.items:
-            self._append_row(item)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            for item in self.items:
+                self._append_row(item, update_summary=False)
+        finally:
+            self.table.setUpdatesEnabled(True)
         self.update_queue_summary()
+
+    def _refresh_row_cells(self, row: int, *, reset_progress: bool = False) -> None:
+        from app import task_queue as queue_mod
+
+        if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
+            return
+        item = self.items[row]
+        self._refresh_status_cell(row)
+        self._update_duration_cell(row)
+        self._update_speed_cell(row)
+        self._update_estimate_cell(row)
+        if reset_progress:
+            bar = self.table.cellWidget(row, 3)
+            if isinstance(bar, QProgressBar):
+                bar.setValue(
+                    100 if item.status in (queue_mod.DONE, queue_mod.SKIPPED) else 0
+                )
 
     def _refresh_status_cell(self, row: int) -> None:
         """按 item.status 重画状态列（保留 tooltip 里的错误/结果目录）。"""
@@ -920,7 +1081,7 @@ class MainWindow(QMainWindow):
     def retry_failed(self) -> None:
         from app import task_queue as queue_mod
 
-        retried = 0
+        retried_rows: list[int] = []
         if any(item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED)
                for item in self.items):
             self._actual_finished_at = 0.0
@@ -929,12 +1090,16 @@ class MainWindow(QMainWindow):
             if item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED):
                 item.status = queue_mod.PENDING
                 item.error = ""
-                self._refresh_status_cell(row)
-                retried += 1
-        if retried:
-            self.rebuild_table()
+                retried_rows.append(row)
+        if retried_rows:
+            if self.table.rowCount() == len(self.items):
+                for row in retried_rows:
+                    self._refresh_row_cells(row, reset_progress=True)
+                self.update_queue_summary()
+            else:
+                self.rebuild_table()
             self.persist_queue()
-            self.statusBar().showMessage(f"已把 {retried} 个任务重新排队")
+            self.statusBar().showMessage(f"已把 {len(retried_rows)} 个任务重新排队")
 
     def move_selected(self, delta: int) -> None:
         row = self._selected_row()
@@ -1139,11 +1304,13 @@ class MainWindow(QMainWindow):
         # 「开始」会从被中断的地方继续：排队中 + 上次暂停/停止留下的项都重新排队，
         # 已完成的不重跑；失败项仍要用户显式「重试失败」。
         runnable = []
+        reset_rows: list[int] = []
         for index, item in enumerate(self.items):
             if item.status in (queue_mod.PENDING, queue_mod.STOPPED, queue_mod.PAUSED):
                 if item.status != queue_mod.PENDING:
                     item.status = queue_mod.PENDING
                     item.error = ""
+                    reset_rows.append(index)
                 runnable.append((index, item.path))
         if not runnable:
             QMessageBox.information(self, "没有待处理任务", "队列里只有已完成/失败任务；可先「重试失败」或拖入新文件。")
@@ -1152,7 +1319,12 @@ class MainWindow(QMainWindow):
         self._predicted_finish_at = 0.0
         self._actual_finished_at = 0.0
         self.log_view.clear()
-        self.rebuild_table()
+        if self.table.rowCount() == len(self.items):
+            for row in reset_rows:
+                self._refresh_row_cells(row, reset_progress=True)
+            self.update_queue_summary()
+        else:
+            self.rebuild_table()
         self._mark_colab_busy_if_enabled()
         self.worker = QueueWorker(runnable, self)
         self.worker.log.connect(self.append_log)
@@ -1293,7 +1465,7 @@ class MainWindow(QMainWindow):
                 item.estimate_ready = True
                 item.estimate_note = f"估算失败：{info['error']}"
                 self._update_estimate_cell(row)
-                self.persist_queue()
+                self._schedule_persist_queue()
                 self.update_queue_summary()
             return
         duration = float(info.get("duration") or 0)
@@ -1308,7 +1480,7 @@ class MainWindow(QMainWindow):
         if priority.get(chars_source, 0) < priority.get(item.chars_source, 0):
             self._update_speed_cell(row)
             self._update_estimate_cell(row)
-            self.persist_queue()
+            self._schedule_persist_queue()
             self.update_queue_summary()
             return
         if chars > 0:
@@ -1332,7 +1504,7 @@ class MainWindow(QMainWindow):
             item.estimate_note = str(info.get("note") or "无法估算该视频")
         self._update_speed_cell(row)
         self._update_estimate_cell(row)
-        self.persist_queue()
+        self._schedule_persist_queue()
         self.update_queue_summary()
 
     def _schedule_estimates(self, items, *, only_missing: bool = True) -> None:
@@ -1890,15 +2062,21 @@ class MainWindow(QMainWindow):
             self._reestimate_pending()
         self.update_queue_summary()
         try:
-            from core.dubbing.colab_pool import get_colab_pool
-
-            get_colab_pool().mark_idle(log=self.append_log)
+            colab_mod = sys.modules.get("core.dubbing.colab_pool")
+            if colab_mod is not None and colab_mod.has_colab_pool():
+                colab_mod.get_colab_pool().mark_idle(
+                    log=self.log_message.emit,
+                    async_release=True,
+                )
         except Exception:  # noqa: BLE001
             pass
         try:
-            from core.dubbing.local_pool import get_local_pool
-
-            get_local_pool().mark_idle(log=self.append_log)
+            local_mod = sys.modules.get("core.dubbing.local_pool")
+            if local_mod is not None and local_mod.has_local_pool():
+                local_mod.get_local_pool().mark_idle(
+                    log=self.log_message.emit,
+                    async_release=True,
+                )
         except Exception:  # noqa: BLE001
             pass
 
@@ -2030,10 +2208,13 @@ class MainWindow(QMainWindow):
 
     def _refresh_colab_status_bar(self) -> None:
         try:
-            from core.dubbing.colab_pool import get_colab_pool
-
-            pool = get_colab_pool()
-            snaps = pool.snapshot()
+            colab_mod = sys.modules.get("core.dubbing.colab_pool")
+            if colab_mod is not None and colab_mod.has_colab_pool():
+                pool = colab_mod.get_colab_pool()
+                snaps = pool.snapshot()
+            else:
+                pool = None
+                snaps = []
             active = [s for s in snaps if s.get("status") not in ("released", "error")]
             if not active:
                 mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
@@ -2043,6 +2224,7 @@ class MainWindow(QMainWindow):
                 else:
                     self.colab_status_label.setText("")
                 return
+            assert pool is not None
             gpus = "+".join(str(s.get("accelerator") or "GPU") for s in active)
             idle_rem = pool.idle_remaining_seconds()
             if idle_rem > 0:
@@ -2072,35 +2254,92 @@ class MainWindow(QMainWindow):
             # 配音/仅转录/压制等设置会改变估算，后台刷新所有未完成项
             self._reestimate_pending()
 
+    def _finish_async_close(self) -> None:
+        if self._close_ready:
+            return
+        watchdog = getattr(self, "_shutdown_watchdog", None)
+        if watchdog is not None:
+            watchdog.stop()
+            self._shutdown_watchdog = None
+        self._close_ready = True
+        self.close()
+
     def closeEvent(self, event):  # noqa: N802
+        if getattr(self, "_close_ready", False):
+            _detach_running_thread(getattr(self, "worker", None))
+            _detach_running_thread(getattr(self, "duration_worker", None))
+            _detach_running_thread(getattr(self, "_shutdown_worker", None))
+            self.persist_queue()
+            super().closeEvent(event)
+            return
         dialog = getattr(self, "_models_dialog", None)
         if dialog is not None and getattr(dialog, "_download_active", lambda: False)():
             self.append_log("模型下载进行中：请先取消下载并关闭模型窗口，再退出主程序。")
             event.ignore()
             return
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.stop()
-            self.worker.wait(5000)
-        worker = getattr(self, "duration_worker", None)
-        if worker is not None:
-            worker.stop()
+        if getattr(self, "_closing", False):
+            event.ignore()
+            self.statusBar().showMessage("正在停止后台任务并释放算力资源，请稍候…")
+            return
+
         timer = getattr(self, "summary_timer", None)
         if timer is not None:
             timer.stop()
-        try:
-            from core.dubbing.colab_pool import get_colab_pool
-
-            get_colab_pool().release_all(log=self.append_log, reason="应用退出释放")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from core.dubbing.local_pool import get_local_pool
-
-            get_local_pool().release_all(log=self.append_log, reason="应用退出释放")
-        except Exception:  # noqa: BLE001
-            pass
+        persist_timer = getattr(self, "_persist_timer", None)
+        if persist_timer is not None:
+            persist_timer.stop()
         self.persist_queue()
-        super().closeEvent(event)
+
+        duration_worker = getattr(self, "duration_worker", None)
+        if duration_worker is not None:
+            duration_worker.request_stop()
+
+        worker_running = bool(self.worker is not None and self.worker.isRunning())
+        if worker_running:
+            self.worker.stop()
+
+        colab_mod = sys.modules.get("core.dubbing.colab_pool")
+        colab_busy = bool(
+            colab_mod is not None
+            and colab_mod.has_colab_pool()
+            and colab_mod.get_colab_pool().has_active_slots()
+        )
+        local_mod = sys.modules.get("core.dubbing.local_pool")
+        local_busy = bool(
+            local_mod is not None
+            and local_mod.has_local_pool()
+            and local_mod.get_local_pool().has_providers()
+        )
+
+        if not worker_running and not colab_busy and not local_busy:
+            if duration_worker is not None and duration_worker.isRunning():
+                duration_worker.wait(150)
+            if duration_worker is None or not duration_worker.isRunning():
+                self._close_ready = True
+                super().closeEvent(event)
+                return
+
+        event.ignore()
+        self._closing = True
+        self.setWindowTitle(f"VideoLingo {__version__}（正在关闭…）")
+        self.statusBar().showMessage("正在停止任务并释放算力资源，清理完成后将自动关闭…")
+        if self.centralWidget() is not None:
+            self.centralWidget().setEnabled(False)
+
+        shutdown_worker = _ShutdownWorker(
+            self.worker if worker_running else None,
+            duration_worker,
+            self.log_message.emit,
+        )
+        self._shutdown_worker = shutdown_worker
+        shutdown_worker.done.connect(self._finish_async_close)
+        watchdog = QTimer(self)
+        watchdog.setSingleShot(True)
+        watchdog.setInterval(10000)
+        watchdog.timeout.connect(self._finish_async_close)
+        self._shutdown_watchdog = watchdog
+        watchdog.start()
+        shutdown_worker.start()
 
 
 def main(argv=None) -> int:

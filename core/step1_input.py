@@ -3,8 +3,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import glob
 import json
 import re
+import subprocess
+import threading
+import time
+from typing import Optional
 from core.config_utils import load_key, load_key_or
-from core.subprocess_utils import run_hidden
+from core.subprocess_utils import popen_hidden, run_hidden
 
 def sanitize_filename(filename):
     # Remove or replace illegal characters
@@ -26,7 +30,12 @@ def is_audio_placeholder(video_file: str) -> bool:
     """
     return os.path.basename(video_file).lower() == AUDIO_PLACEHOLDER_NAME
 
-def probe_duration(media_file: str, timeout: float | None = None) -> float:
+def probe_duration(
+    media_file: str,
+    timeout: float | None = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> float:
     """用 ffprobe 读取媒体时长（秒）。
 
     不依赖 librosa：`librosa.get_duration(filename=...)` 在 librosa 1.x 已被
@@ -35,19 +44,70 @@ def probe_duration(media_file: str, timeout: float | None = None) -> float:
     ``timeout`` 只在后台估算等可降级的场景传：外置盘/网络盘上的 ffprobe 可能
     卡很久，超时应由调用方当成“读不到时长”而不是拖住线程。
     """
-    # Windows 中文环境默认用 GBK 解码；ffprobe 的 stderr 里可能带 UTF-8 文件名
-    # （例如带“–”/重音字符的课程目录），不显式指定会在线程里抛 UnicodeDecodeError。
-    result = run_hidden(
-        ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-         '-of', 'default=nw=1:nk=1', media_file],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=timeout,
-    )
+    cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+           '-of', 'default=nw=1:nk=1', media_file]
+    if cancel_event is None:
+        # Windows 中文环境默认用 GBK 解码；ffprobe 的 stderr 里可能带 UTF-8 文件名
+        # （例如带“–”/重音字符的课程目录），不显式指定会在线程里抛 UnicodeDecodeError。
+        result = run_hidden(
+            cmd,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
+        )
+        stdout = result.stdout
+        stderr = result.stderr
+    else:
+        if cancel_event.is_set():
+            raise RuntimeError("已取消")
+        proc = popen_hidden(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+        stdout = ""
+        stderr = ""
+        try:
+            while True:
+                if cancel_event.is_set():
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:
+                        pass
+                    raise RuntimeError("已取消")
+                step_timeout = 0.1
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        proc.kill()
+                        try:
+                            proc.communicate(timeout=1.0)
+                        except Exception:
+                            pass
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    step_timeout = min(0.1, rem)
+                try:
+                    stdout, stderr = proc.communicate(timeout=step_timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+            raise
     try:
-        return float((result.stdout or '').strip())
+        return float((stdout or '').strip())
     except ValueError:
         raise RuntimeError(
-            f"无法用 ffprobe 读取时长：{media_file}（{result.stderr.strip()[:200]}）"
+            f"无法用 ffprobe 读取时长：{media_file}（{(stderr or '').strip()[:200]}）"
         )
 
 

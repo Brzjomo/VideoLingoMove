@@ -649,6 +649,96 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def ui_responsiveness_case():
+        """大量队列项下 rebuild_table/retry_failed/start_queue 不卡顿，且慢释放时 closeEvent 非阻塞。"""
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app import engine
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                window = MainWindow()
+                for i in range(35):
+                    status = queue_mod.FAILED if i % 3 == 0 else (
+                        queue_mod.STOPPED if i % 3 == 1 else queue_mod.DONE
+                    )
+                    window.items.append(
+                        queue_mod.QueueItem(
+                            path=str(Path(tmp) / f"v_{i:02d}.mp4"),
+                            status=status,
+                            duration=300.0,
+                            estimate=120.0,
+                            estimate_ready=True,
+                            error="err" if status == queue_mod.FAILED else "",
+                        )
+                    )
+
+                with mock.patch.object(
+                    window, "update_queue_summary", wraps=window.update_queue_summary
+                ) as summary_spy:
+                    t0 = time.perf_counter()
+                    window.rebuild_table()
+                    rebuild_dt = time.perf_counter() - t0
+                assert summary_spy.call_count == 1, f"rebuild_table 应只刷新一次摘要，实际 {summary_spy.call_count}"
+                assert rebuild_dt < 1.0, f"rebuild_table 过慢：{rebuild_dt:.2f}s"
+
+                with mock.patch.object(window, "rebuild_table") as rebuild_spy:
+                    t0 = time.perf_counter()
+                    window.retry_failed()
+                    retry_dt = time.perf_counter() - t0
+                assert rebuild_spy.call_count == 0, "retry_failed 不应整表重建"
+                assert retry_dt < 1.0, f"retry_failed 过慢：{retry_dt:.2f}s"
+
+                fake = engine.TaskResult(source="x.mp4", video="x.mp4", ok=True, seconds=1.0)
+                with mock.patch("app.engine.run_task", return_value=fake), \
+                        mock.patch.object(window, "rebuild_table") as rebuild_spy:
+                    t0 = time.perf_counter()
+                    window.start_queue()
+                    start_dt = time.perf_counter() - t0
+                    assert pump_until(
+                        lambda: window.worker is not None and not window.worker.isRunning(),
+                        timeout=5.0,
+                    ), "队列线程应在测试内完成"
+                assert rebuild_spy.call_count == 0, "start_queue 不应整表重建"
+                assert start_dt < 1.0, f"start_queue 过慢：{start_dt:.2f}s"
+
+                # 模拟慢算力释放：closeEvent 必须立即返回并进入后台异步关闭
+                from core.dubbing import colab_pool
+
+                class SlowPool:
+                    def __init__(self):
+                        self.released = False
+
+                    def has_active_slots(self) -> bool:
+                        return True
+
+                    def snapshot(self) -> list:
+                        return []
+
+                    def release_all(self, **_kwargs) -> int:
+                        time.sleep(0.5)
+                        self.released = True
+                        return 1
+
+                slow_pool = SlowPool()
+                with mock.patch.object(colab_pool, "has_colab_pool", return_value=True), \
+                        mock.patch.object(colab_pool, "get_colab_pool", return_value=slow_pool):
+                    t0 = time.perf_counter()
+                    window.close()
+                    close_dt = time.perf_counter() - t0
+                    assert close_dt < 0.25, f"closeEvent 阻塞了 UI 线程：{close_dt:.2f}s"
+                    assert window._closing is True
+                    assert pump_until(
+                        lambda: slow_pool.released and window._close_ready,
+                        timeout=5.0,
+                    ), "异步关闭未完成"
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     ok &= _check("window", window_case)
     ok &= _check("estimate-columns", estimate_columns_case)
     ok &= _check("queue", queue_case)
@@ -661,6 +751,7 @@ def main() -> int:
     ok &= _check("settings", settings_case)
     ok &= _check("dubbing-settings", dubbing_settings_case)
     ok &= _check("colab-settings", colab_settings_case)
+    ok &= _check("ui-responsiveness", ui_responsiveness_case)
     ok &= _check("single-instance", lock_case)
     print("DONE", flush=True)
     return 0 if ok else 1

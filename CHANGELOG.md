@@ -1,5 +1,24 @@
 # 更新日志
 
+## v4.3.41 — 2026-12-15
+
+解决点击「开始」「重试失败」以及「关闭主窗口」时界面无响应数 10 秒的问题（34 项真实队列实测：初始化 `16.38s → 0.82s`、`rebuild_table` `15.97s → 0.012s`、`retry_failed` `13.00s → 0.015s`、关闭窗口不再阻塞 UI 线程）。
+
+- **配置原始字节校验读缓存**：
+  - `core/config_utils.py` 新增 `_read_config_cached()` 与 `invalidate_config_cache()`，按配置文件路径与原始字节比对缓存解析结果，避免每次 `load_key()` / `load_key_or()` 重复触发 `ruamel.yaml` 解析（单次 ~22 ms → < 0.3 ms）；对返回的容器对象做 `copy.deepcopy()` 隔离，写入或外部修改立即失效。
+- **队列刷新去重与防抖落盘**：
+  - `app/main.py` 优化 `rebuild_table()`，使用 `setUpdatesEnabled(False)` 并在末尾统一调用一次 `update_queue_summary()`，消除 $O(N^2)$ 重复汇总。
+  - `start_queue()` 与 `retry_failed()` 改为通过 `_refresh_row_cells()` 仅原地刷新状态变更行，不再重建整张表格；`on_estimate_ready()` 通过 500 ms 防抖定时器 `_schedule_persist_queue()` 批量落盘 `.state/queue.json`。
+  - `_refresh_colab_status_bar()` 与 `on_all_done()` 先通过 `has_colab_pool()` / `has_local_pool()` 检查后再访问池实例，并通过信号 `log_message` 保证跨线程日志安全。
+- **异步非阻塞关窗与并行快速释放**：
+  - `MainWindow.closeEvent()` 在存在运行中任务或活跃算力实例时立即返回并置灰界面，交由 `_ShutdownWorker` 在后台并发停止队列、`DurationWorker`、Colab 实例与本地配音 worker（带 10s 看门狗与 `_detach_running_thread()` 安全解绑兜底），清理完成后自动关闭。
+  - `core/dubbing/colab_api.py`、`core/dubbing/colab_worker.py` 与 `core/dubbing/colab_pool.py` 支持多槽位并行释放、先断 WebSocket 通道再带超时获取 `_exec_lock`（防止执行期死锁）、快速退出时跳过冗余 `delete_kernel`，以及 `mark_idle(..., async_release=True)` 异步释放。
+  - `core/dubbing/ming.py`、`core/dubbing/local_pool.py` 与 `core/dubbing/timeline.py` 跟踪活跃本地配音 worker，支持 `release_all(fast=True, include_active=True)` 并行强杀与 `mark_idle(..., async_release=True)`。
+  - `core/step1_input.py` 与 `app/duration_estimate.py` 支持通过 `cancel_event` 迅速终止 `ffprobe` 与归档回溯扫描。
+- **回归测试**：在 `tests/test_config_atomic.py`、`tests/test_colab_tts.py`、`tests/test_local_tts_pool.py`、`tests/qt_smoke_cases.py` 与 `tests/test_qt_ui.py` 新增配置缓存、并发/防死锁释放、异步 `mark_idle` 及 `ui-responsiveness` 冒烟用例。
+
+---
+
 ## v4.3.40 — 2026-12-14
 
 全面优化本地 GPU TTS 推理与并发调度，并支持自动发现与接管远端活跃的 Colab 实例。
