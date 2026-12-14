@@ -1964,5 +1964,150 @@ class TestHybridDubbingIntegration(unittest.TestCase):
             self.assertEqual(acquire_calls["n"], 1)
 
 
+class TestColabRuntimeAdoption(unittest.TestCase):
+    def test_find_reusable_runtimes_filters_and_sorts(self):
+        client = colab_api.ColabClient(mock.MagicMock())
+        assignments = [
+            {
+                "endpoint": "ep-cpu",
+                "accelerator": "NONE",
+                "variant": "DEFAULT",
+                "runtimeProxyInfo": {"url": "https://cpu.colab.dev", "token": "t0", "tokenExpiresInSeconds": 3600},
+            },
+            {
+                "endpoint": "ep-excluded",
+                "accelerator": "L4",
+                "variant": "GPU",
+                "runtimeProxyInfo": {"url": "https://ex.colab.dev", "token": "t1", "tokenExpiresInSeconds": 3600},
+            },
+            {
+                "endpoint": "ep-t4",
+                "accelerator": "T4",
+                "variant": "GPU",
+                "runtimeProxyInfo": {"url": "https://t4.colab.dev", "token": "t2", "tokenExpiresInSeconds": 3600},
+            },
+            {
+                "endpoint": "ep-l4",
+                "accelerator": "L4",
+                "variant": "GPU",
+                "machineShape": "hm",
+                "runtimeProxyInfo": {"url": "https://l4.colab.dev", "token": "t3", "tokenExpiresInSeconds": 3600},
+            },
+        ]
+        with mock.patch.object(client, "list_assignments", return_value=assignments):
+            runtimes = client.find_reusable_runtimes(
+                preferred_accelerators=["L4", "T4"],
+                exclude_endpoints={"ep-excluded"},
+            )
+        self.assertEqual([rt.endpoint for rt in runtimes], ["ep-l4", "ep-t4"])
+        self.assertEqual(runtimes[0].shape, "highmem")
+        self.assertEqual(runtimes[1].shape, "standard")
+
+    def test_pool_adopts_existing_remote_assignment_and_clears_unmanaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = colab_pool.ColabRuntimePool(account_cache_path=Path(tmp) / "cache.json")
+            remote_item = {
+                "endpoint": "ep-remote-1",
+                "accelerator": "L4",
+                "variant": "GPU",
+                "runtimeProxyInfo": {
+                    "url": "https://l4.prod.r.colab.dev",
+                    "token": "tok-1",
+                    "tokenExpiresInSeconds": 3600,
+                },
+            }
+            fake_info = colab_api.ColabAccountInfo(
+                email="user@example.com",
+                subscription_tier="Colab Pro",
+                current_balance=88.0,
+                consumption_rate_hourly=1.9,
+                active_assignments=1,
+                eligible_gpus=["L4", "T4"],
+            )
+
+            def fake_start(self_slot, cancel_check=None):
+                self.assertIsNotNone(self_slot.runtime)
+                self.assertEqual(self_slot.runtime.endpoint, "ep-remote-1")
+                self_slot.status = "ready"
+                self_slot._script_loaded = True  # noqa: SLF001
+
+            with (
+                mock.patch.object(colab_pool, "load_key_or", return_value=""),
+                mock.patch.object(pool._auth, "status", return_value={"signed_in": True}),  # noqa: SLF001
+                mock.patch.object(pool._client, "get_account_info", return_value=fake_info),  # noqa: SLF001
+                mock.patch.object(pool._client, "list_assignments", return_value=[remote_item]),  # noqa: SLF001
+                mock.patch.object(pool._client, "assign_runtime", side_effect=AssertionError("should not allocate new")),  # noqa: SLF001
+                mock.patch.object(colab_worker.ColabWorkerSlot, "start", fake_start),
+                mock.patch.object(colab_worker.ColabWorkerSlot, "release", lambda self_slot: None),
+            ):
+                pool.fetch_account_info(model_variant="0.5b")
+                self.assertEqual(len(pool.unmanaged_remote_assignments()), 1)
+                slots = pool.acquire_workers(count=1, model_variant="0.5b", accelerator="auto")
+                self.assertEqual(len(slots), 1)
+                self.assertEqual(slots[0].runtime.endpoint, "ep-remote-1")
+                self.assertEqual(pool.unmanaged_remote_assignments(), [])
+
+    def test_slot_start_attaches_existing_kernel_and_preserves_state(self):
+        self.assertIn('globals().get("_STATE")', colab_worker.COLAB_MING_RUNTIME_PY)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep-1",
+            endpoint="ep-adopted-1",
+            nbh="",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://l4.colab.dev",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="",
+        )
+        fake_client = mock.MagicMock()
+        fake_client.list_kernels.return_value = [{"id": "warm-kernel-123", "execution_state": "idle"}]
+        fake_client.execute_code.side_effect = [
+            colab_api.ExecResult(ok=True, stdout=""),
+            colab_api.ExecResult(
+                ok=True,
+                stdout='__MING_COLAB_JSON__:{"ok": true, "sample_rate": 44100, "fst_normalization": true, "gpu": "NVIDIA L4"}',
+            ),
+        ]
+        slot = colab_worker.ColabWorkerSlot("colab-1", fake_client, log=lambda _m: None)
+        slot.runtime = rt
+        slot.start()
+        self.assertEqual(slot.runtime.kernel_id, "warm-kernel-123")
+        fake_client.assign_runtime.assert_not_called()
+        fake_client.create_kernel.assert_not_called()
+        self.assertEqual(slot.status, "ready")
+
+    def test_slot_start_recovers_from_412_via_reusable_runtime(self):
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep-412",
+            endpoint="ep-reused-412",
+            nbh="",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://l4.colab.dev",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="",
+        )
+        fake_client = mock.MagicMock()
+        fake_client.assign_runtime.side_effect = colab_api.ColabTooManyAssignmentsError("412", status_code=412)
+        fake_client.find_reusable_runtimes.return_value = [rt]
+        fake_client.list_kernels.return_value = []
+        fake_client.create_kernel.side_effect = lambda r, **_kw: setattr(r, "kernel_id", "new-k") or "new-k"
+        fake_client.execute_code.side_effect = [
+            colab_api.ExecResult(ok=True, stdout=""),
+            colab_api.ExecResult(
+                ok=True,
+                stdout='__MING_COLAB_JSON__:{"ok": true, "sample_rate": 44100, "fst_normalization": true, "gpu": "NVIDIA L4"}',
+            ),
+        ]
+        slot = colab_worker.ColabWorkerSlot("colab-1", fake_client, accelerator="L4", log=lambda _m: None)
+        slot.start()
+        self.assertEqual(slot.runtime.endpoint, "ep-reused-412")
+        self.assertEqual(slot.status, "ready")
+
+
 if __name__ == "__main__":
     unittest.main()

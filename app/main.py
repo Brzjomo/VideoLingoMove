@@ -1895,6 +1895,12 @@ class MainWindow(QMainWindow):
             get_colab_pool().mark_idle(log=self.append_log)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from core.dubbing.local_pool import get_local_pool
+
+            get_local_pool().mark_idle(log=self.append_log)
+        except Exception:  # noqa: BLE001
+            pass
 
     def toggle_pause(self) -> None:
         """暂停/继续整批任务：暂停期间不会再开始下一项。"""
@@ -2013,6 +2019,14 @@ class MainWindow(QMainWindow):
                 get_colab_pool().mark_busy()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
+            if bool(load_key_or("dubbing.enabled", False)) and mode in ("local", "hybrid"):
+                from core.dubbing.local_pool import get_local_pool
+
+                get_local_pool().mark_busy()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _refresh_colab_status_bar(self) -> None:
         try:
@@ -2077,6 +2091,12 @@ class MainWindow(QMainWindow):
             from core.dubbing.colab_pool import get_colab_pool
 
             get_colab_pool().release_all(log=self.append_log, reason="应用退出释放")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from core.dubbing.local_pool import get_local_pool
+
+            get_local_pool().release_all(log=self.append_log, reason="应用退出释放")
         except Exception:  # noqa: BLE001
             pass
         self.persist_queue()

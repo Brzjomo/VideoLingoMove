@@ -24,6 +24,19 @@ from core.subtitle_limits import measure
 from core.subprocess_utils import run_hidden
 from core.task_runner import StopTask, TaskRunner
 
+from .local_pool import (
+    DEFAULT_MAX_AUTO_LOCAL_WORKERS,
+    LocalAutoscaler,
+    LocalRuntimePool,
+    ResourceSnapshot,
+    compute_vram_reserve_mb,
+    estimate_worker_vram_mb,
+    get_local_pool,
+    is_cuda_oom_error,
+    parse_local_workers,
+    probe_gpu_metrics,
+    recommend_local_workers,
+)
 from .ming import MingProvider, TTSError
 from .reference import (
     infer_local_model_variant,
@@ -960,6 +973,31 @@ class _RecentThroughputTracker:
             return self._completed_jobs, self._completed_chars, rem, rate
 
 
+def _merge_interval_seconds(intervals: List[tuple[float, float]]) -> float:
+    """Return total wall-clock seconds covered by overlapping [start, end] intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted((float(s), max(float(s), float(e))) for s, e in intervals)
+    total = 0.0
+    cur_s, cur_e = ordered[0]
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
+def _format_worker_label(worker_id: str) -> str:
+    if worker_id == "local":
+        return "本地"
+    if worker_id.startswith("local-"):
+        return f"本地-{worker_id[6:]}"
+    return worker_id
+
+
 def _synthesize_distributed(
     *,
     jobs: List[TTSJob],
@@ -981,25 +1019,35 @@ def _synthesize_distributed(
     log: Callable[[str], None],
     telemetry_out: Optional[Dict[str, Any]] = None,
     colab_config_loader: Optional[Callable[[], Dict[str, Any]]] = None,
+    local_worker_factory: Optional[Callable[[str], MingProvider]] = None,
+    local_workers_mode: str = "fixed",
+    local_workers_target: int = 1,
+    local_dynamic_scale: bool = False,
+    local_max_workers: int = DEFAULT_MAX_AUTO_LOCAL_WORKERS,
+    local_device: str = "cuda:0",
+    local_model_path: str = "",
+    local_variant: str = "0.5b",
+    resource_probe: Optional[Callable[[], Optional[ResourceSnapshot]]] = None,
+    autoscale_interval: float = 12.0,
+    local_pool: Optional[LocalRuntimePool] = None,
+    local_pool_signature: Optional[tuple] = None,
 ) -> tuple[int, Dict[str, int]]:
     """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
-    from .colab_pool import get_colab_pool
-
     log_lock = threading.Lock()
 
     def emit_log(msg: str) -> None:
         with log_lock:
             log(msg)
 
-    cur_colab_enabled = True
     cur_colab_count = max(0, int(colab_count))
+    cur_colab_enabled = cur_colab_count > 0 or colab_config_loader is not None
     cur_colab_variant = colab_variant
     cur_colab_accelerator = colab_accelerator
     cur_colab_shape = colab_shape
     cur_colab_git_url = colab_git_url
     cur_colab_startup_timeout = colab_startup_timeout
     cur_colab_request_timeout = colab_request_timeout
-    cur_prefer_numeric_remote = bool(prefer_numeric_remote)
+    cur_prefer_numeric_remote = bool(prefer_numeric_remote) and cur_colab_enabled
     active_colab_sig = (
         cur_colab_variant,
         cur_colab_accelerator,
@@ -1012,22 +1060,36 @@ def _synthesize_distributed(
         prefer_numeric_remote=cur_prefer_numeric_remote,
         log=emit_log,
     )
-    if use_local and local_provider is not None:
+
+    use_local_factory = bool(use_local and local_worker_factory is not None)
+    use_legacy_local = bool(use_local and not use_local_factory and local_provider is not None)
+    if use_legacy_local:
         scheduler.register_worker("local", "local", "STARTING")
 
     job_chars_list = [_clean_char_count(job.text) for job in jobs]
     total_pending_chars = sum(job_chars_list)
-    local_worker_count = 1 if (use_local and local_provider is not None) else 0
-    expected_workers = local_worker_count + (cur_colab_count if cur_colab_enabled else 0)
+    if use_local_factory:
+        initial_local_hint = 1 if local_workers_mode == "auto" else max(1, int(local_workers_target or 1))
+    elif use_legacy_local:
+        initial_local_hint = 1
+    else:
+        initial_local_hint = 0
+    expected_workers = initial_local_hint + (cur_colab_count if cur_colab_enabled else 0)
     tracker = _RecentThroughputTracker(total_pending_chars, len(jobs))
+    local_tracker = _RecentThroughputTracker(total_pending_chars, len(jobs))
     telem_lock = threading.Lock()
+    local_busy_intervals: List[tuple[float, float]] = []
+    local_peak = {"value": 0}
     telem: Dict[str, Any] = {
         "local_boot_seconds": 0.0,
         "colab_boot_seconds": 0.0,
         "colab_cold_slots": 0,
         "local_synth_seconds": 0.0,
+        "local_worker_seconds": 0.0,
         "local_synth_chars": 0,
         "local_synth_jobs": 0,
+        "local_workers_peak": 0,
+        "local_workers_mode": local_workers_mode,
         "remote_synth_seconds": 0.0,
         "remote_synth_chars": 0,
         "remote_synth_jobs": 0,
@@ -1046,6 +1108,7 @@ def _synthesize_distributed(
     def report_progress_meta(phase: str) -> None:
         done_jobs, completed_chars, rem_chars, recent_rate = tracker.snapshot()
         fraction = min(0.99, (initial_done + done_jobs) / max(1, total_groups))
+        active_now = active_worker_count()
         TaskRunner.report_subprogress(
             fraction,
             meta={
@@ -1056,8 +1119,8 @@ def _synthesize_distributed(
                 "remaining_chars": rem_chars,
                 "total_pending_chars": total_pending_chars,
                 "recent_chars_per_sec": round(recent_rate, 3),
-                "active_workers": active_worker_count(),
-                "expected_workers": expected_workers,
+                "active_workers": active_now,
+                "expected_workers": max(expected_workers, active_now),
                 "cache_hits": initial_done,
             },
         )
@@ -1078,12 +1141,12 @@ def _synthesize_distributed(
         infer_seconds: Optional[float] = None,
     ) -> None:
         done_now, remaining, worker_done = scheduler.progress_snapshot(worker_id)
-        label = "本地" if worker_id == "local" else worker_id
+        label = _format_worker_label(worker_id)
         grp = job.group_number or (job.index + 1)
         cache_note = f"（含缓存 {initial_done + done_now}/{total_groups}）" if initial_done > 0 else ""
         timing_note = ""
         if elapsed is not None and elapsed > 0:
-            if worker_id != "local" and infer_seconds is not None and infer_seconds > 0:
+            if not (worker_id == "local" or worker_id.startswith("local-")) and infer_seconds is not None and infer_seconds > 0:
                 net = max(0.0, elapsed - infer_seconds)
                 timing_note = f"｜耗时 {elapsed:.1f}s（推理 {infer_seconds:.1f}s / 传输 {net:.1f}s）"
             else:
@@ -1093,27 +1156,94 @@ def _synthesize_distributed(
             f"{label}已完成 {worker_done} 句，进度 {done_now}/{len(jobs)}，剩余 {remaining} 句{cache_note}"
         )
 
-    def run_local_worker() -> None:
-        assert local_provider is not None
+    probe_fn = resource_probe or (lambda: probe_gpu_metrics(local_device))
+    measured_vram = (
+        local_pool.get_measured_vram(local_pool_signature)
+        if (local_pool is not None and local_pool_signature is not None)
+        else None
+    )
+    per_worker_vram = (
+        measured_vram
+        if measured_vram is not None
+        else estimate_worker_vram_mb(local_model_path, local_variant)
+    )
+    max_cap = max(1, int(local_max_workers if local_workers_mode == "auto" else max(1, local_workers_target)))
+    autoscaler = LocalAutoscaler(
+        per_worker_vram_mb=per_worker_vram,
+        min_workers=1,
+        max_workers=max_cap,
+    )
+    local_workers_lock = threading.Lock()
+    local_boot_cond = threading.Condition(local_workers_lock)
+    local_workers: Dict[str, Dict[str, Any]] = {}
+    next_local_slot = {"value": 1}
+    stop_scaler_event = threading.Event()
+    scaler_thread: Optional[threading.Thread] = None
+
+    def _run_one_local_worker(
+        wid: str,
+        provider: MingProvider,
+        retire_event: threading.Event,
+        entry: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        label = _format_worker_label(wid)
         try:
             eu.check_cancel()
+            already_running = bool(
+                getattr(provider, "process", None) is not None and provider.process.poll() is None
+            ) or bool(getattr(provider, "is_alive", lambda: False)())
+            before_snap = (
+                probe_fn()
+                if (local_workers_mode == "auto" and use_local_factory and not already_running)
+                else None
+            )
             boot_t0 = time.monotonic()
-            local_provider.start()
+            provider.start()
             boot_dt = max(0.0, time.monotonic() - boot_t0)
             with telem_lock:
-                telem["local_boot_seconds"] = round(boot_dt, 3)
+                telem["local_boot_seconds"] = round(max(telem["local_boot_seconds"], boot_dt), 3)
+            if before_snap is not None:
+                after_snap = probe_fn()
+                if after_snap is not None:
+                    delta_mb = after_snap.vram_used_mb - before_snap.vram_used_mb
+                    if delta_mb >= 1000.0:
+                        autoscaler.update_measured_worker_vram(delta_mb)
+                        if local_pool is not None and local_pool_signature is not None:
+                            local_pool.record_measured_vram(local_pool_signature, delta_mb)
             with sr_lock:
-                sample_rates.append(local_provider.sample_rate or 44100)
-            scheduler.set_worker_state("local", "READY")
-            emit_log("[本地] 本地算力就绪，开始优先处理普通配音任务（与 Colab 部署并行）")
+                sample_rates.append(getattr(provider, "sample_rate", 44100) or 44100)
+            with local_workers_lock:
+                if entry is not None:
+                    entry["state"] = "READY"
+                live_cnt = sum(
+                    1 for e in local_workers.values()
+                    if e.get("state") in ("READY", "BUSY")
+                ) if local_workers else 1
+                local_peak["value"] = max(local_peak["value"], live_cnt)
+                local_boot_cond.notify_all()
+            scheduler.set_worker_state(wid, "READY")
+            if cur_colab_enabled:
+                emit_log(f"[{label}] 本地算力就绪，开始优先处理普通配音任务（与 Colab 部署并行）")
+            else:
+                emit_log(f"[{label}] 本地算力就绪，开始合成配音")
             while True:
-                job = scheduler.claim_next("local", "local", cancel_check=eu.check_cancel)
+                if retire_event.is_set():
+                    break
+                job = scheduler.claim_next(
+                    wid,
+                    "local",
+                    cancel_check=eu.check_cancel,
+                    stop_check=retire_event.is_set,
+                )
                 if job is None:
                     break
-                scheduler.set_worker_state("local", "BUSY")
+                with local_workers_lock:
+                    if entry is not None:
+                        entry["state"] = "BUSY"
+                scheduler.set_worker_state(wid, "BUSY")
                 try:
                     t0 = time.monotonic()
-                    duration = local_provider.synthesize_with_retry(
+                    duration = provider.synthesize_with_retry(
                         job.text,
                         Path(voice["audio"]) if voice.get("audio") else None,
                         reference_text,
@@ -1122,8 +1252,8 @@ def _synthesize_distributed(
                         ip=voice.get("ip") or None,
                     )
                     if duration > max(10.0, job.window * 3.0):
-                        emit_log(f"配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
-                        duration = local_provider.synthesize_with_retry(
+                        emit_log(f"[{label}] 配音 {job.index + 1} 时长异常（{duration:.1f}s），重试一次")
+                        duration = provider.synthesize_with_retry(
                             job.text,
                             Path(voice["audio"]) if voice.get("audio") else None,
                             reference_text,
@@ -1133,7 +1263,7 @@ def _synthesize_distributed(
                         )
                         if duration > max(10.0, job.window * 3.0):
                             scheduler.report_failure(
-                                "local",
+                                wid,
                                 job.index,
                                 f"配音时长异常：{duration:.1f}s（字幕窗口 {job.window:.1f}s）",
                                 retryable=False,
@@ -1142,41 +1272,314 @@ def _synthesize_distributed(
                     t1 = time.monotonic()
                     job.duration = float(duration)
                     on_job_done(job)
-                    scheduler.report_success("local", job.index, duration)
-                    log_job_completed("local", job, duration, elapsed=max(0.0, t1 - t0))
+                    scheduler.report_success(wid, job.index, duration)
+                    log_job_completed(wid, job, duration, elapsed=max(0.0, t1 - t0))
                     jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
                     with telem_lock:
-                        telem["local_synth_seconds"] = round(telem["local_synth_seconds"] + max(0.0, t1 - t0), 3)
+                        local_busy_intervals.append((t0, t1))
                         telem["local_synth_chars"] += jchars
                         telem["local_synth_jobs"] += 1
+                    local_tracker.record(jchars, t0, t1)
                     tracker.record(jchars, t0, t1)
                     report_progress_meta("synthesizing")
                 except StopTask as exc:
                     scheduler.abort(exc)
                     break
                 except Exception as exc:  # noqa: BLE001
-                    emit_log(f"[local] 第 {job.index + 1} 组失败：{exc}")
+                    if is_cuda_oom_error(str(exc)):
+                        with local_workers_lock:
+                            cur_active = max(
+                                1,
+                                sum(
+                                    1 for e in local_workers.values()
+                                    if e.get("state") in ("STARTING", "READY", "BUSY")
+                                ),
+                            )
+                        new_cap = autoscaler.record_oom(cur_active)
+                        with local_workers_lock:
+                            if entry is not None:
+                                entry["state"] = "RETIRED"
+                        scheduler.set_worker_state(wid, "RETIRED")
+                        has_fallback = scheduler.any_local_alive() or scheduler.any_remote_alive()
+                        if has_fallback:
+                            emit_log(
+                                f"[{label}] 触发显存不足（OOM），已释放该 worker 并把本地并发上限降至 {new_cap}，任务重派"
+                            )
+                            scheduler.report_failure(wid, job.index, str(exc), retryable=True)
+                        else:
+                            emit_log(f"[{label}] 显存不足（OOM）：{exc}")
+                            scheduler.report_failure(wid, job.index, str(exc), retryable=False)
+                        break
+                    emit_log(f"[{label}] 第 {job.index + 1} 组失败：{exc}")
                     retryable = isinstance(exc, TTSError)
-                    scheduler.report_failure("local", job.index, str(exc), retryable=retryable)
+                    scheduler.report_failure(wid, job.index, str(exc), retryable=retryable)
                     if not retryable:
                         break
                 finally:
-                    scheduler.set_worker_state("local", "READY")
+                    with local_workers_lock:
+                        if entry is not None and entry.get("state") == "BUSY":
+                            entry["state"] = "READY"
+                    if scheduler._workers.get(wid, {}).get("state") == "BUSY":  # noqa: SLF001
+                        scheduler.set_worker_state(wid, "READY")
+            with local_workers_lock:
+                if entry is not None and entry.get("state") in ("STARTING", "READY", "BUSY"):
+                    entry["state"] = "RETIRED"
+            if scheduler._workers.get(wid, {}).get("state") in ("STARTING", "READY", "BUSY"):  # noqa: SLF001
+                scheduler.set_worker_state(wid, "RETIRED")
         except StopTask as exc:
             scheduler.abort(exc)
         except Exception as exc:  # noqa: BLE001
-            emit_log(f"[local] 本地配音引擎异常：{exc}")
-            scheduler.set_worker_state("local", "DEAD")
-            with scheduler._cond:  # noqa: SLF001
-                if not scheduler._any_remote_alive_locked():  # noqa: SLF001
-                    scheduler.abort(RuntimeError(f"本地配音引擎失败：{exc}"))
+            if is_cuda_oom_error(str(exc)):
+                with local_workers_lock:
+                    cur_active = max(
+                        1,
+                        sum(
+                            1 for e in local_workers.values()
+                            if e.get("state") in ("STARTING", "READY", "BUSY")
+                        ),
+                    )
+                autoscaler.record_oom(cur_active)
+            emit_log(f"[{label}] 本地配音引擎异常：{exc}")
+            with local_workers_lock:
+                if entry is not None:
+                    entry["state"] = "DEAD"
+                local_boot_cond.notify_all()
+            scheduler.set_worker_state(wid, "DEAD")
+            if not scheduler.any_local_alive() and not scheduler.any_remote_alive():
+                scheduler.abort(RuntimeError(f"本地配音引擎失败：{exc}"))
         finally:
-            try:
-                local_provider.close()
-            except Exception:
-                pass
+            park_warm = (
+                local_pool is not None
+                and local_pool_signature is not None
+                and not retire_event.is_set()
+                and (entry is None or entry.get("state") != "DEAD")
+                and not isinstance(scheduler.fatal_error, StopTask)
+            )
+            if park_warm:
+                kept = local_pool.checkin(local_pool_signature, [provider])
+                if kept == 0:
+                    try:
+                        provider.close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    provider.close()
+                except Exception:
+                    pass
+            scheduler.notify_all()
 
-    pool = get_colab_pool()
+    def spawn_local_worker(
+        forced_id: Optional[str] = None,
+        existing_provider: Optional[MingProvider] = None,
+    ) -> threading.Thread:
+        assert local_worker_factory is not None
+        with local_workers_lock:
+            parsed_slot = None
+            if forced_id and forced_id.startswith("local-"):
+                try:
+                    parsed_slot = int(forced_id[6:])
+                except ValueError:
+                    parsed_slot = None
+            if parsed_slot is not None and parsed_slot >= 1:
+                slot_num = parsed_slot
+                next_local_slot["value"] = max(next_local_slot["value"], slot_num + 1)
+            else:
+                slot_num = next_local_slot["value"]
+                next_local_slot["value"] += 1
+            wid = forced_id or f"local-{slot_num}"
+            retire_event = threading.Event()
+            if existing_provider is not None:
+                provider = existing_provider
+                if hasattr(provider, "log"):
+                    provider.log = emit_log
+            else:
+                provider = local_worker_factory(wid)
+            entry: Dict[str, Any] = {
+                "slot": slot_num,
+                "provider": provider,
+                "thread": None,
+                "retire_event": retire_event,
+                "state": "STARTING",
+            }
+            local_workers[wid] = entry
+        scheduler.register_worker(wid, "local", "STARTING")
+        thread = threading.Thread(
+            target=_run_one_local_worker,
+            args=(wid, provider, retire_event, entry),
+            name=f"tts-{wid}",
+            daemon=True,
+        )
+        with local_workers_lock:
+            entry["thread"] = thread
+        with threads_lock:
+            threads.append(thread)
+        thread.start()
+        return thread
+
+    def retire_one_local_worker(reason: str) -> bool:
+        chosen_wid = ""
+        chosen_slot = 0
+        with local_workers_lock:
+            candidates = [
+                (wid, e)
+                for wid, e in local_workers.items()
+                if e.get("state") in ("STARTING", "READY", "BUSY")
+                and not e["retire_event"].is_set()
+            ]
+            if len(candidates) <= 1:
+                return False
+            candidates.sort(
+                key=lambda item: (
+                    0 if item[1].get("state") == "READY" else (1 if item[1].get("state") == "BUSY" else 2),
+                    -int(item[1].get("slot") or 0),
+                )
+            )
+            chosen_wid, chosen_entry = candidates[0]
+            chosen_slot = int(chosen_entry.get("slot") or 0)
+            chosen_entry["retire_event"].set()
+        scheduler.notify_all()
+        label = f"本地-{chosen_slot}" if chosen_wid.startswith("local-") else _format_worker_label(chosen_wid)
+        emit_log(f"[{label}] 动态缩容：{reason}")
+        return True
+
+    warm_started = 0
+
+    def run_local_scaler() -> None:
+        nonlocal expected_workers
+        try:
+            if local_workers_mode == "auto":
+                snap = probe_fn()
+                _, local_pending = scheduler.pending_stats()
+                if warm_started == 0:
+                    initial_target, rec_reason = recommend_local_workers(
+                        snap,
+                        pending_jobs=local_pending,
+                        per_worker_vram_mb=per_worker_vram,
+                        max_workers=max_cap,
+                    )
+                    emit_log(f"[本地调度] {rec_reason}")
+                else:
+                    if snap is not None:
+                        vram_reserve = compute_vram_reserve_mb(snap.vram_total_mb)
+                        usable_extra = max(0.0, snap.vram_free_mb - vram_reserve)
+                        extra_vram = int(usable_extra // max(1500.0, autoscaler.per_worker_vram_mb))
+                        extra_ram = (
+                            max_cap
+                            if snap.ram_avail_mb <= 0
+                            else int(max(0.0, snap.ram_avail_mb - 3072.0) // 2500.0)
+                        )
+                        by_jobs = 1 if local_pending <= 3 else max(1, local_pending // 3)
+                        by_temp = 1 if snap.temp_c >= 80.0 else (2 if snap.temp_c >= 75.0 else max_cap)
+                        initial_target = max(
+                            warm_started,
+                            min(
+                                max_cap,
+                                warm_started + min(extra_vram, extra_ram),
+                                max(warm_started, min(by_jobs, by_temp)),
+                            ),
+                        )
+                        if initial_target > warm_started:
+                            emit_log(
+                                f"[本地调度] 复用 {warm_started} 个热 worker，空闲显存 "
+                                f"{snap.vram_free_mb / 1024.0:.1f}/{snap.vram_total_mb / 1024.0:.1f} GB"
+                                f"（单实例 {autoscaler.per_worker_vram_mb / 1024.0:.1f} GB），"
+                                f"补齐至 {initial_target} 个本地并发 worker"
+                            )
+                    else:
+                        initial_target = warm_started
+            else:
+                initial_target = max(1, int(local_workers_target or 1))
+            expected_workers = max(warm_started, initial_target) + (cur_colab_count if cur_colab_enabled else 0)
+
+            start_slot = max(2, warm_started + 1)
+            for slot_idx in range(start_slot, initial_target + 1):
+                # Stagger startup: wait until previous local worker finishes loading weights
+                with local_boot_cond:
+                    while not stop_scaler_event.is_set() and scheduler.has_unfinished_jobs():
+                        any_booting = any(
+                            e.get("state") == "STARTING" for e in local_workers.values()
+                        )
+                        any_alive = any(
+                            e.get("state") in ("STARTING", "READY", "BUSY")
+                            for e in local_workers.values()
+                        )
+                        if not any_alive or not any_booting:
+                            break
+                        local_boot_cond.wait(timeout=0.05)
+                if stop_scaler_event.is_set() or not scheduler.has_unfinished_jobs():
+                    break
+                with local_workers_lock:
+                    alive_now = sum(
+                        1 for e in local_workers.values()
+                        if e.get("state") in ("STARTING", "READY", "BUSY")
+                    )
+                if alive_now <= 0:
+                    break
+                _, local_pending = scheduler.pending_stats()
+                if local_pending < slot_idx:
+                    break
+                if local_workers_mode == "auto":
+                    if slot_idx > autoscaler.effective_max_workers:
+                        break
+                    snap2 = probe_fn()
+                    if snap2 is not None:
+                        vram_reserve = compute_vram_reserve_mb(snap2.vram_total_mb)
+                        if snap2.vram_free_mb < (autoscaler.per_worker_vram_mb + vram_reserve) or snap2.temp_c >= 80.0:
+                            emit_log(
+                                f"[本地调度] 当前空闲显存 {snap2.vram_free_mb / 1024.0:.1f} GB / "
+                                f"温度 {snap2.temp_c:.0f}°C，不再继续拉起第 {slot_idx} 个 worker"
+                            )
+                            break
+                spawn_local_worker()
+
+            if not (local_workers_mode == "auto" and local_dynamic_scale):
+                return
+
+            while not stop_scaler_event.is_set() and scheduler.has_unfinished_jobs():
+                deadline = time.monotonic() + max(0.05, float(autoscale_interval))
+                while not stop_scaler_event.is_set() and scheduler.has_unfinished_jobs():
+                    remaining_wait = deadline - time.monotonic()
+                    if remaining_wait <= 0:
+                        break
+                    stop_scaler_event.wait(min(0.25, remaining_wait))
+                if stop_scaler_event.is_set() or not scheduler.has_unfinished_jobs():
+                    break
+                with local_workers_lock:
+                    active_cnt = sum(
+                        1 for e in local_workers.values()
+                        if e.get("state") in ("STARTING", "READY", "BUSY")
+                        and not e["retire_event"].is_set()
+                    )
+                    booting_cnt = sum(
+                        1 for e in local_workers.values()
+                        if e.get("state") == "STARTING"
+                    )
+                if active_cnt <= 0:
+                    break
+                _, local_pending = scheduler.pending_stats()
+                _, _, _, local_rate = local_tracker.snapshot()
+                snap = probe_fn()
+                decision = autoscaler.evaluate(
+                    snap,
+                    active_workers=active_cnt,
+                    booting_workers=booting_cnt,
+                    pending_local_jobs=local_pending,
+                    local_chars_per_sec=local_rate,
+                )
+                if decision.action == "scale_up":
+                    emit_log(f"[本地调度] {decision.reason}")
+                    spawn_local_worker()
+                elif decision.action == "scale_down":
+                    retire_one_local_worker(decision.reason)
+        except Exception as exc:  # noqa: BLE001
+            emit_log(f"[本地调度] 动态扩缩容线程异常：{exc}")
+
+    pool = None
+    if cur_colab_enabled:
+        from .colab_pool import get_colab_pool
+
+        pool = get_colab_pool()
     active_remote_slots: Dict[str, tuple[Any, threading.Thread]] = {}
     colab_acquire_thread: Optional[threading.Thread] = None
 
@@ -1405,7 +1808,7 @@ def _synthesize_distributed(
                             scheduler.set_worker_state(rid, "DEAD")
                     with scheduler._cond:  # noqa: SLF001
                         if (
-                            scheduler._workers.get("local", {}).get("state") == "DEAD"  # noqa: SLF001
+                            not scheduler.any_local_alive()
                             and not scheduler._any_remote_alive_locked()  # noqa: SLF001
                         ):
                             scheduler.abort(RuntimeError(f"本地与 Colab 算力均启动失败：{exc}"))
@@ -1451,7 +1854,7 @@ def _synthesize_distributed(
                 cur_prefer_numeric_remote = bool(live["prefer_numeric_remote"])
                 scheduler.set_prefer_numeric_remote(cur_prefer_numeric_remote)
 
-        expected_workers = local_worker_count + (cur_colab_count if cur_colab_enabled else 0)
+        expected_workers = initial_local_hint + (cur_colab_count if cur_colab_enabled else 0)
         if not cur_colab_enabled or cur_colab_count <= 0:
             return
 
@@ -1480,19 +1883,51 @@ def _synthesize_distributed(
                 )
             launch_colab_acquire(is_recovery=True)
 
-    if use_local and local_provider is not None:
-        local_thread = threading.Thread(target=run_local_worker, name="tts-local", daemon=True)
+    if local_pool is not None:
+        local_pool.mark_busy()
+
+    if use_local_factory:
+        warm_providers = (
+            local_pool.checkout(
+                local_pool_signature,
+                max_count=(max(1, int(local_workers_target)) if local_workers_mode == "fixed" else max_cap),
+            )
+            if (local_pool is not None and local_pool_signature is not None)
+            else []
+        )
+        warm_started = len(warm_providers)
+        if warm_started > 0:
+            emit_log(f"[本地调度] 复用 {warm_started} 个已预热的本地 worker（免重新加载模型与 CUDA Graph）")
+            for wp in warm_providers:
+                spawn_local_worker(forced_id=getattr(wp, "worker_id", None) or None, existing_provider=wp)
+        else:
+            first_id = "local" if (local_workers_mode == "fixed" and local_workers_target <= 1) else "local-1"
+            spawn_local_worker(forced_id=first_id)
+        if local_workers_mode == "auto" or local_workers_target > 1:
+            scaler_thread = threading.Thread(target=run_local_scaler, name="tts-local-scaler", daemon=True)
+            scaler_thread.start()
+    elif use_legacy_local:
+        assert local_provider is not None
+        legacy_retire = threading.Event()
+        local_peak["value"] = 1
+        local_thread = threading.Thread(
+            target=_run_one_local_worker,
+            args=("local", local_provider, legacy_retire, None),
+            name="tts-local",
+            daemon=True,
+        )
         with threads_lock:
             threads.append(local_thread)
         local_thread.start()
 
-    pool.mark_busy()
+    if pool is not None:
+        pool.mark_busy()
     try:
         last_resume_count = TaskRunner.current_resume_count()
-        if cur_colab_enabled and cur_colab_count > 0:
+        if pool is not None and cur_colab_enabled and cur_colab_count > 0:
             launch_colab_acquire(is_recovery=False)
 
-        # Wait for all spawned worker threads (local + remotes + acquire) to finish.
+        # Wait for all spawned worker threads (local + remotes + acquire + scaler) to finish.
         while True:
             try:
                 eu.check_cancel()
@@ -1502,16 +1937,27 @@ def _synthesize_distributed(
             cur_resume = TaskRunner.current_resume_count()
             if cur_resume > last_resume_count:
                 last_resume_count = cur_resume
-                maybe_recover_colab_on_resume()
+                if pool is not None:
+                    maybe_recover_colab_on_resume()
             with threads_lock:
                 pending = [t for t in threads if t.is_alive()]
             if colab_acquire_thread is not None and colab_acquire_thread.is_alive():
                 pending.append(colab_acquire_thread)
+            if scaler_thread is not None and scaler_thread.is_alive():
+                pending.append(scaler_thread)
             if not pending:
                 break
             pending[0].join(timeout=0.2)
     finally:
-        pool.mark_idle(log=emit_log)
+        stop_scaler_event.set()
+        with local_boot_cond:
+            local_boot_cond.notify_all()
+        if scaler_thread is not None and scaler_thread.is_alive():
+            scaler_thread.join(timeout=2.0)
+        if pool is not None:
+            pool.mark_idle(log=emit_log)
+        if local_pool is not None:
+            local_pool.mark_idle(log=emit_log)
 
     if scheduler.fatal_error is not None:
         raise scheduler.fatal_error
@@ -1519,6 +1965,13 @@ def _synthesize_distributed(
         raise RuntimeError(
             f"配音未完成：仅完成 {scheduler.completed_count()}/{len(jobs)} 组（本地与 Colab 算力均已中止）"
         )
+    with telem_lock:
+        telem["local_synth_seconds"] = round(_merge_interval_seconds(local_busy_intervals), 3)
+        telem["local_worker_seconds"] = round(
+            sum(max(0.0, e - s) for s, e in local_busy_intervals), 3
+        )
+        telem["local_workers_peak"] = local_peak["value"]
+        telem["local_workers_mode"] = local_workers_mode
     if telemetry_out is not None:
         with telem_lock:
             telemetry_out.update(telem)
@@ -1551,6 +2004,14 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     colab_only = execution_mode == "colab_only"
 
     local_variant = infer_local_model_variant(model)
+    local_workers_mode, local_workers_fixed = parse_local_workers(
+        load_key_or("dubbing.local_workers", "auto")
+    )
+    local_dynamic_scale = bool(load_key_or("dubbing.local_dynamic_scale", True))
+    cuda_graph = bool(load_key_or("dubbing.cuda_graph", True))
+    use_distributed_path = use_colab or (
+        use_local and (local_workers_mode == "auto" or local_workers_fixed > 1)
+    )
     colab_variant = resolve_colab_model_variant(
         model,
         str(load_key_or("dubbing.colab.model_variant", "follow_local") or "follow_local"),
@@ -1583,6 +2044,13 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     reference_text = voice.get("text", "")
     log(f"音色：{voice.get('ip') or Path(voice.get('audio', '')).name or '自动截取'}"
         f"（{reference_text[:20]}…）")
+    if use_local:
+        cg_label = "CUDA Graph 开" if cuda_graph else "CUDA Graph 关"
+        if local_workers_mode == "auto":
+            dyn_label = "动态扩缩容" if local_dynamic_scale else "仅启动择优"
+            log(f"本地算力：自动并发（{dyn_label}，{cg_label}）")
+        else:
+            log(f"本地算力：固定 {local_workers_fixed} 并发（{cg_label}）")
     if use_colab:
         mode_label = "仅 Colab" if colab_only else "本地 + Colab 负载均衡"
         log(f"配音算力：{mode_label}（权重 {colab_variant}，实例数 {colab_count}，规格 {colab_accelerator}）")
@@ -1643,13 +2111,30 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     log(f"配音分组：{len(rows)} 条字幕 → {len(groups)} 组")
     trim_lead = float(load_key_or("dubbing.trim_lead", 0.05))
     trim_trail = float(load_key_or("dubbing.trim_trail", 0.08))
-    provider = MingProvider(
-        repo, python, model, device, log=log,
-        drive_wait=drive_wait,
-        retry_attempts=int(load_key_or("dubbing.tts_retry_attempts", 3) or 3),
-        start_timeout=float(load_key_or("dubbing.start_timeout_seconds", 900) or 0),
-        request_timeout=float(load_key_or("dubbing.tts_timeout_seconds", 300) or 0),
-    ) if use_local else None
+    retry_attempts = int(load_key_or("dubbing.tts_retry_attempts", 3) or 3)
+    start_timeout = float(load_key_or("dubbing.start_timeout_seconds", 900) or 0)
+    request_timeout = float(load_key_or("dubbing.tts_timeout_seconds", 300) or 0)
+
+    def make_local_provider(worker_id: str = "local") -> MingProvider:
+        return MingProvider(
+            repo,
+            python,
+            model,
+            device,
+            log=log,
+            worker_id=worker_id,
+            cuda_graph=cuda_graph,
+            drive_wait=drive_wait,
+            retry_attempts=retry_attempts,
+            start_timeout=start_timeout,
+            request_timeout=request_timeout,
+        )
+
+    local_pool_sig = (str(Path(repo)), str(python), str(model), str(device), bool(cuda_graph))
+    local_pool_obj = get_local_pool() if use_local else None
+    provider = None
+    single_pool_busy = False
+    single_worker_ok = False
     scheduled: List[Dict[str, Any]] = []
     cache_lock = threading.Lock()
     manifest_lock = threading.Lock()
@@ -1660,6 +2145,9 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     telemetry: Dict[str, Any] = {
         "execution_mode": execution_mode,
         "local_variant": local_variant,
+        "local_workers_mode": local_workers_mode if use_local else None,
+        "local_workers_peak": 1 if (use_local and not use_distributed_path) else 0,
+        "cuda_graph": bool(cuda_graph) if use_local else False,
         "colab_variant": colab_variant if use_colab else None,
         "colab_accelerator": colab_accelerator if use_colab else None,
         "colab_count": colab_count if use_colab else 0,
@@ -1667,6 +2155,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         "colab_boot_seconds": 0.0,
         "colab_cold_slots": 0,
         "local_synth_seconds": 0.0,
+        "local_worker_seconds": 0.0,
         "local_synth_chars": 0,
         "local_synth_jobs": 0,
         "remote_synth_seconds": 0.0,
@@ -1703,7 +2192,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         trimmed_paths: List[Path] = []
         clip_gains: List[float] = []
 
-        if not use_colab:
+        if not use_distributed_path:
             pending_total = 0
             pending_total_chars = 0
             for group in groups:
@@ -1732,9 +2221,19 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                 },
             )
             if need_tts:
-                assert provider is not None
+                assert local_pool_obj is not None
+                local_pool_obj.mark_busy()
+                single_pool_busy = True
+                warm = local_pool_obj.checkout(local_pool_sig, max_count=1)
                 boot_t0 = time.monotonic()
-                provider.start()
+                if warm:
+                    provider = warm[0]
+                    if hasattr(provider, "log"):
+                        provider.log = log
+                    log("[本地] 复用已预热的本地 worker（免重新加载模型与 CUDA Graph）")
+                else:
+                    provider = make_local_provider("local")
+                    provider.start()
                 telemetry["local_boot_seconds"] = round(max(0.0, time.monotonic() - boot_t0), 3)
                 detected_sample_rate = provider.sample_rate or 44100
             else:
@@ -1856,7 +2355,7 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                         used_cache[key] = {**entry, "clip": f"{key}.wav", "duration": duration}
                         cache_hits += 1
                         continue
-                is_numeric = prefer_numeric_remote and needs_remote_text_norm(text)
+                is_numeric = use_colab and prefer_numeric_remote and needs_remote_text_norm(text)
                 if is_numeric:
                     numeric_remote_count += 1
                 pending_jobs.append(
@@ -1934,21 +2433,30 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                     voice=voice,
                     reference_text=reference_text,
                     use_local=use_local,
-                    local_provider=provider,
-                    colab_count=colab_count,
+                    local_provider=None,
+                    colab_count=(colab_count if use_colab else 0),
                     colab_variant=colab_variant,
                     colab_accelerator=colab_accelerator,
                     colab_shape=colab_shape,
                     colab_git_url=colab_git_url,
                     colab_startup_timeout=colab_startup_timeout,
                     colab_request_timeout=colab_request_timeout,
-                    prefer_numeric_remote=prefer_numeric_remote,
+                    prefer_numeric_remote=(prefer_numeric_remote if use_colab else False),
                     total_groups=len(groups),
                     initial_done=cache_hits,
                     on_job_done=on_job_done,
                     log=log,
                     telemetry_out=telemetry,
-                    colab_config_loader=load_live_colab_config,
+                    colab_config_loader=(load_live_colab_config if use_colab else None),
+                    local_worker_factory=(make_local_provider if use_local else None),
+                    local_workers_mode=local_workers_mode,
+                    local_workers_target=(local_workers_fixed if local_workers_mode == "fixed" else 1),
+                    local_dynamic_scale=local_dynamic_scale,
+                    local_device=device,
+                    local_model_path=model,
+                    local_variant=local_variant,
+                    local_pool=local_pool_obj,
+                    local_pool_signature=(local_pool_sig if local_pool_obj is not None else None),
                 )
                 if worker_stats:
                     summary = "，".join(f"{k}: {v} 句" for k, v in sorted(worker_stats.items()))
@@ -2005,10 +2513,17 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
         mean_ratio = sum(item["ratio"] for item in scheduled) / max(1, len(scheduled))
         log(f"配音对齐：{len(groups)} 组，{changed} 组需变速；平均 {mean_ratio:.2f}×，"
             f"最大偏移 {max((abs(item['drift']) for item in scheduled), default=0.0):.2f}s")
+        single_worker_ok = True
     finally:
         flush_cache()
         if provider is not None:
-            provider.close()
+            if single_worker_ok and local_pool_obj is not None:
+                if local_pool_obj.checkin(local_pool_sig, [provider]) == 0:
+                    provider.close()
+            else:
+                provider.close()
+        if single_pool_busy and local_pool_obj is not None:
+            local_pool_obj.mark_idle(log=log)
 
     post_tail_t0 = time.monotonic()
     adjusted = _adjust_subtitles(groups, scheduled)

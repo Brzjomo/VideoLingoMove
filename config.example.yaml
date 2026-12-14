@@ -70,6 +70,9 @@ dubbing:
   start_timeout_seconds: 900
   # 配音执行模式：local（仅本地）| hybrid（本地 + Colab 负载均衡）| colab_only（仅 Colab）
   execution_mode: local
+  local_workers: auto       # auto=按显存/算力自动择优；1~6=固定本地并发 worker 数
+  local_dynamic_scale: true # auto 模式下根据实时 GPU/显存/队列动态扩缩容
+  cuda_graph: true          # 0.5B 模型开启 CUDA Graph + TF32 单卡推理加速（自动兼容回退）
   # Google Colab 远端算力与负载均衡配置
   colab:
     auth_mode: oauth2              # oauth2（浏览器登录）| adc（gcloud 凭证）

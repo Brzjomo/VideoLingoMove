@@ -43,6 +43,7 @@ class ColabRuntimePool:
         self._account_cache_path = Path(account_cache_path or DEFAULT_ACCOUNT_CACHE_PATH)
         self._cached_account: Optional[ColabAccountInfo] = None
         self._cached_account_at: float = 0.0
+        self._remote_assignments: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------ auth / client sync
 
@@ -216,6 +217,12 @@ class ColabRuntimePool:
 
     def fetch_account_info(self, *, model_variant: str = "0.5b") -> ColabAccountInfo:
         info = self.client.get_account_info(model_variant=model_variant)
+        remote_assignments: List[Dict[str, Any]] = []
+        if info.active_assignments > 0:
+            try:
+                remote_assignments = list(self.client.list_assignments() or [])
+            except Exception:  # noqa: BLE001
+                remote_assignments = []
         now = time.time()
         payload = {
             "email": info.email,
@@ -231,6 +238,7 @@ class ColabRuntimePool:
         with self._lock:
             self._cached_account = info
             self._cached_account_at = now
+            self._remote_assignments = remote_assignments
             path = self._account_cache_path
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,11 +253,32 @@ class ColabRuntimePool:
         with self._lock:
             self._cached_account = None
             self._cached_account_at = 0.0
+            self._remote_assignments = []
             try:
                 if self._account_cache_path.is_file():
                     self._account_cache_path.unlink()
             except OSError:
                 pass
+
+    def clear_remote_assignments_cache(self) -> None:
+        with self._lock:
+            self._remote_assignments = []
+
+    def unmanaged_remote_assignments(self) -> List[Dict[str, Any]]:
+        """Return active remote Colab assignments not currently managed by a local slot."""
+        with self._lock:
+            owned = {
+                s.runtime.endpoint
+                for s in self._slots
+                if s.runtime is not None and s.runtime.endpoint and s.status != "released"
+            }
+            return [
+                dict(item)
+                for item in self._remote_assignments
+                if isinstance(item, dict)
+                and str(item.get("endpoint") or "").strip()
+                and str(item.get("endpoint") or "").strip() not in owned
+            ]
 
     def resolve_accelerator_candidates(self, configured: str, model_variant: str) -> List[str]:
         choice = str(configured or "auto").strip()
@@ -324,6 +353,26 @@ class ColabRuntimePool:
 
         reused: List[ColabWorkerSlot] = []
         new_slots: List[ColabWorkerSlot] = []
+        adopted_runtimes: List[Any] = []
+        with self._lock:
+            reused = list(self._slots)
+            owned_endpoints = {
+                s.runtime.endpoint for s in reused if s.runtime is not None and s.runtime.endpoint
+            }
+            need_new = max(0, target_count - len(reused))
+        if need_new > 0 and self._auth.status(probe_email=False).get("signed_in"):
+            try:
+                adopted_runtimes = list(
+                    client.find_reusable_runtimes(
+                        preferred_accelerators=candidates,
+                        exclude_endpoints=owned_endpoints,
+                        require_match=(str(accelerator or "auto").strip().lower() != "auto"),
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                adopted_runtimes = []
+
+        adopted_endpoints: set[str] = set()
         with self._lock:
             reused = list(self._slots)
             existing_ids = {s.slot_id for s in reused}
@@ -333,20 +382,37 @@ class ColabRuntimePool:
                 idx += 1
                 if sid in existing_ids:
                     continue
+                rt = adopted_runtimes.pop(0) if adopted_runtimes else None
+                slot_acc = (rt.accelerator if rt is not None and rt.accelerator else resolved_acc)
+                slot_shape = (rt.shape if rt is not None and rt.shape else shape)
                 slot = ColabWorkerSlot(
                     sid,
                     client,
                     model_variant=model_variant,
-                    accelerator=resolved_acc,
+                    accelerator=slot_acc,
                     fallback_accelerators=fallback_accs,
-                    shape=shape,
+                    shape=slot_shape,
                     git_url=git_url,
                     startup_timeout=startup_timeout,
                     request_timeout=request_timeout,
                     log=log,
                 )
+                if rt is not None:
+                    slot.runtime = rt
+                    slot.gpu_name = slot_acc
+                    adopted_endpoints.add(rt.endpoint)
+                    log(
+                        f"[{sid}] 检测到远端已有活跃 Colab 实例"
+                        f"（{rt.endpoint[:10]} / {slot_acc}），直接复用接管（无需重新申请）"
+                    )
                 self._slots.append(slot)
                 new_slots.append(slot)
+            if adopted_endpoints and self._remote_assignments:
+                self._remote_assignments = [
+                    item
+                    for item in self._remote_assignments
+                    if str(item.get("endpoint") or "").strip() not in adopted_endpoints
+                ]
 
         for slot in reused:
             if on_worker_ready is not None:
@@ -418,6 +484,7 @@ class ColabRuntimePool:
             slots = list(self._slots)
             self._slots = []
             self._config_signature = None
+            self._remote_assignments = []
         released = 0
         for slot in slots:
             if slot.runtime is not None:

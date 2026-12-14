@@ -535,3 +535,18 @@ TTS 会一路合成到整段结束；点停止则引擎线程继续跑，最后�
   1. `_assemble(..., min_duration=...)` 在末尾补齐数字静音至 `max(last_end + 0.2, min_duration)`（不影响 `ebur128` 响度测量，不截断超出视频时长的语音）。
   2. `_mux_command()` / `_mux()` 为配音轨追加 `apad=whole_dur=<duration>`（直接调用 `_mux` 时自动探测源视频时长兜底）并启用 `-movflags +faststart`。
   3. `run_dubbing()` 取输入视频与成片视频的较大时长传给 `_assemble` 和 `_mux`。
+
+## 二十、本地 GPU 加速、自适应多并发与跨视频热池（v4.3.40）
+
+针对单本地 worker 利用率受 Python/PyTorch 调度瓶颈限制的问题，v4.3.40 从「单实例图捕获加速」与「多实例自适应并发」两个维度优化：
+
+1. **单 worker CUDA Graph + TF32 加速（`core/dubbing/ming_worker.py` / `ming.py`）**：
+   - 启动时启用 TF32 与 `torch.set_float32_matmul_precision("high")`，将 `loguru` 级别收紧为 `WARNING`；Windows 下跳过不兼容的 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，并按 `worker_id` 分文件输出 `stderr` 日志。
+   - 对 `Ming-3.0-tts-0.5b` 的 CFM DiT 采样与 Aggregator 投影启用懒捕获 `torch.cuda.CUDAGraph`：在捕获记录 `entry` 中持久持有迭代时间张量 `t_buf`（避免跨调用 GC 悬垂）、对输出执行 `.clone()` 隔离并在首次回放时校验有限性与最大误差（`max_diff <= 5e-2`），不通过则自动关闭 CUDA Graph 并无感回退到 Eager 模式。
+2. **多并发择优、动态扩缩容与实测显存记忆（`core/dubbing/local_pool.py` / `timeline.py`）**：
+   - 新增 `probe_gpu_metrics()`（基于 `nvidia-smi`）与 `compute_vram_reserve_mb()`（8–12 GB 预留 1.5 GB，20 GB+ 上限 2.0 GB），`estimate_worker_vram_mb()` 按权重体积给出合理先验（0.5B 约 `3.6 GB`），`recommend_local_workers()` 结合空闲显存、系统内存、GPU 温度与待合成句数决定初始并发（自动上限 6）。
+   - `LocalAutoscaler` 在合成期间按滞后与冷却窗口动态扩容/缩容，默认关闭句尾缩容（`allow_tail_drain=False`），遇到 CUDA OOM 时降低有效上限并将任务重派给其余算力。
+3. **跨视频热池与 ASR 显存协调（`LocalRuntimePool` / `core/step2_asr.py` / `app/main.py`）**：
+   - `LocalRuntimePool` 在批量队列期间跨视频复用已加载模型与 CUDA Graph 的本地 worker，并通过 `record_measured_vram()` / `get_measured_vram()` 在会话内记住实测单实例显存占用；即使下一视频在 ASR 缓存未命中前调用 `ensure_vram_headroom(needed_mb=6500)` 让出了 1 个 worker，再次进入配音时也能按实测显存与统一预留立即补齐并发。
+   - 队列全部完成后触发 `mark_idle()`，按空闲超时自动释放显存；窗口关闭时 `release_all()` 兜底清理。
+4. **相关配置键**：`dubbing.local_workers`（`auto` 或 `1..6`）、`dubbing.local_dynamic_scale`（默认 `true`）、`dubbing.cuda_graph`（默认 `true`）、`dubbing.local_idle_release_minutes`（默认 `3`）。

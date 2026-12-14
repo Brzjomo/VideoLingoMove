@@ -14,7 +14,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .colab_api import ColabApiError, ColabClient, ColabRuntime, ColabSessionLostError
+from .colab_api import (
+    ColabApiError,
+    ColabClient,
+    ColabRuntime,
+    ColabSessionLostError,
+    ColabTooManyAssignmentsError,
+)
 from .ming import TTSError
 
 REMOTE_WORKDIR = "videolingo_colab"
@@ -60,13 +66,22 @@ _OUT_DIR = _WORK_BASE / "out"
 _VOICES_DIR.mkdir(parents=True, exist_ok=True)
 _OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-_STATE = {
-    "bootstrapped_variant": None,
-    "loaded_variant": None,
-    "model": None,
-    "sample_rate": 44100,
-    "fst_normalization": False,
-}
+_EXISTING_STATE = globals().get("_STATE")
+if isinstance(_EXISTING_STATE, dict):
+    _STATE = _EXISTING_STATE
+    _STATE.setdefault("bootstrapped_variant", None)
+    _STATE.setdefault("loaded_variant", None)
+    _STATE.setdefault("model", None)
+    _STATE.setdefault("sample_rate", 44100)
+    _STATE.setdefault("fst_normalization", False)
+else:
+    _STATE = {
+        "bootstrapped_variant": None,
+        "loaded_variant": None,
+        "model": None,
+        "sample_rate": 44100,
+        "fst_normalization": False,
+    }
 
 def _emit(payload: dict) -> None:
     print(MARKER + json.dumps(payload, ensure_ascii=False), flush=True)
@@ -574,13 +589,12 @@ class ColabWorkerSlot:
             if self.started_at <= 0:
                 self.started_at = time.time()
             try:
-                if cancel_check:
-                    cancel_check()
-                if self.runtime is None:
-                    candidates = [
-                        self.accelerator,
-                        *[a for a in self.fallback_accelerators if a != self.accelerator],
-                    ]
+                candidates = [
+                    self.accelerator,
+                    *[a for a in self.fallback_accelerators if a != self.accelerator],
+                ]
+
+                def allocate_runtime() -> None:
                     for idx, acc in enumerate(candidates):
                         if cancel_check:
                             cancel_check()
@@ -594,6 +608,28 @@ class ColabWorkerSlot:
                             )
                             self.accelerator = acc
                             break
+                        except ColabTooManyAssignmentsError:
+                            adopted = None
+                            if hasattr(self.client, "find_reusable_runtimes"):
+                                try:
+                                    reusable = self.client.find_reusable_runtimes(
+                                        preferred_accelerators=candidates,
+                                        require_match=False,
+                                    )
+                                    if reusable:
+                                        adopted = reusable[0]
+                                except Exception:  # noqa: BLE001
+                                    adopted = None
+                            if adopted is not None:
+                                self.runtime = adopted
+                                self.gpu_name = adopted.accelerator or acc
+                                self.accelerator = self.gpu_name
+                                self.log(
+                                    f"[{self.slot_id}] 检测到远端已达实例上限，自动接管已有活跃实例"
+                                    f"（{adopted.endpoint[:10]} / {self.gpu_name}）"
+                                )
+                                break
+                            raise
                         except ColabApiError as exc:
                             if exc.status_code in (502, 503, 504) and idx + 1 < len(candidates):
                                 next_acc = candidates[idx + 1]
@@ -605,64 +641,135 @@ class ColabWorkerSlot:
                             raise
                     assert self.runtime is not None
                     self.gpu_name = self.runtime.accelerator or self.accelerator
-                    self.log(
-                        f"[{self.slot_id}] 实例已分配（{self.runtime.endpoint[:10]} / {self.gpu_name}），"
-                        "正在启动 Kernel 并部署 Ming 3.0…"
-                    )
-                if cancel_check:
-                    cancel_check()
-                if not self.runtime.kernel_id:
-                    self.client.create_kernel(self.runtime, cancel_check=cancel_check)
-                if not self._script_loaded:
-                    self.client.upload_bytes(
-                        self.runtime,
-                        REMOTE_RUNTIME_REL,
-                        COLAB_MING_RUNTIME_PY.encode("utf-8"),
-                    )
-                    loader_code = (
-                        "import os\n"
-                        "_p = next((p for p in ("
-                        f"{REMOTE_RUNTIME_REL!r}, "
-                        f"'/content/{REMOTE_RUNTIME_REL}', "
-                        f"'/{REMOTE_RUNTIME_REL}'"
-                        ") if os.path.isfile(p)), None)\n"
-                        "if not _p:\n"
-                        "    raise FileNotFoundError('ming_colab_runtime.py not found')\n"
-                        "exec(open(_p, encoding='utf-8').read(), globals())\n"
+
+                def deploy_and_boot() -> Dict[str, Any]:
+                    assert self.runtime is not None
+                    if not self._script_loaded:
+                        self.client.upload_bytes(
+                            self.runtime,
+                            REMOTE_RUNTIME_REL,
+                            COLAB_MING_RUNTIME_PY.encode("utf-8"),
+                        )
+                        loader_code = (
+                            "import os\n"
+                            "_p = next((p for p in ("
+                            f"{REMOTE_RUNTIME_REL!r}, "
+                            f"'/content/{REMOTE_RUNTIME_REL}', "
+                            f"'/{REMOTE_RUNTIME_REL}'"
+                            ") if os.path.isfile(p)), None)\n"
+                            "if not _p:\n"
+                            "    raise FileNotFoundError('ming_colab_runtime.py not found')\n"
+                            "exec(open(_p, encoding='utf-8').read(), globals())\n"
+                        )
+                        res = self.client.execute_code(
+                            self.runtime,
+                            loader_code,
+                            timeout=60.0,
+                            cancel_check=cancel_check,
+                            reuse_connection=True,
+                        )
+                        if not res.ok:
+                            raise TTSError(f"Colab 初始化运行时脚本失败：{res.error_name}: {res.error_value}")
+                        self._script_loaded = True
+
+                    boot_code = (
+                        f"bootstrap_and_load(model_variant={self.model_variant!r}, git_url={self.git_url!r})"
                     )
                     res = self.client.execute_code(
                         self.runtime,
-                        loader_code,
-                        timeout=60.0,
+                        boot_code,
+                        timeout=self.startup_timeout,
+                        on_stream=self._on_boot_stream,
                         cancel_check=cancel_check,
                         reuse_connection=True,
                     )
                     if not res.ok:
-                        raise TTSError(f"Colab 初始化运行时脚本失败：{res.error_name}: {res.error_value}")
-                    self._script_loaded = True
-
-                boot_code = (
-                    f"bootstrap_and_load(model_variant={self.model_variant!r}, git_url={self.git_url!r})"
-                )
-                res = self.client.execute_code(
-                    self.runtime,
-                    boot_code,
-                    timeout=self.startup_timeout,
-                    on_stream=self._on_boot_stream,
-                    cancel_check=cancel_check,
-                    reuse_connection=True,
-                )
-                if not res.ok:
-                    clean_tb = "\n".join(_strip_ansi(line) for line in res.traceback[-4:])
-                    raise TTSError(
-                        f"Colab 部署/加载 Ming 失败：{res.error_name}: {_strip_ansi(res.error_value)}\n"
-                        + clean_tb
+                        clean_tb = "\n".join(_strip_ansi(line) for line in res.traceback[-4:])
+                        raise TTSError(
+                            f"Colab 部署/加载 Ming 失败：{res.error_name}: {_strip_ansi(res.error_value)}\n"
+                            + clean_tb
+                        )
+                    return _parse_marker_json(
+                        res.stdout,
+                        stderr=res.stderr,
+                        text_result=res.text_result,
                     )
-                payload = _parse_marker_json(
-                    res.stdout,
-                    stderr=res.stderr,
-                    text_result=res.text_result,
-                )
+
+                if cancel_check:
+                    cancel_check()
+                adopted_vm = self.runtime is not None
+                if self.runtime is None:
+                    allocate_runtime()
+                    assert self.runtime is not None
+                    self.log(
+                        f"[{self.slot_id}] 实例已分配（{self.runtime.endpoint[:10]} / {self.gpu_name}），"
+                        "正在启动 Kernel 并部署 Ming 3.0…"
+                    )
+
+                if cancel_check:
+                    cancel_check()
+                adopted_kernel = False
+                if self.runtime is not None and not self.runtime.kernel_id:
+                    if adopted_vm and hasattr(self.client, "list_kernels"):
+                        try:
+                            kernels = self.client.list_kernels(self.runtime)
+                        except ColabSessionLostError:
+                            kernels = []
+                            self.log(
+                                f"[{self.slot_id}] 接管的远端实例已过期，改为重新申请新实例…"
+                            )
+                            self.runtime = None
+                            self._script_loaded = False
+                            adopted_vm = False
+                            allocate_runtime()
+                        except Exception:  # noqa: BLE001
+                            kernels = []
+                        for item in kernels:
+                            kid = str(item.get("id") or "").strip()
+                            state = str(item.get("execution_state") or "").strip().lower()
+                            if kid and state != "dead":
+                                self.runtime.kernel_id = kid
+                                adopted_kernel = True
+                                self.log(
+                                    f"[{self.slot_id}] 已接管远端活跃 Kernel（{kid[:8]}），跳过重复分配 VM…"
+                                )
+                                break
+                    if self.runtime is not None and not self.runtime.kernel_id:
+                        self.client.create_kernel(self.runtime, cancel_check=cancel_check)
+
+                try:
+                    payload = deploy_and_boot()
+                except ColabSessionLostError:
+                    if not adopted_vm:
+                        raise
+                    self.log(
+                        f"[{self.slot_id}] 接管的远端实例已失效，正在重新申请 Colab 实例…"
+                    )
+                    if self.runtime is not None:
+                        self.client.close_kernel_channel(self.runtime)
+                    self.runtime = None
+                    self._script_loaded = False
+                    allocate_runtime()
+                    assert self.runtime is not None
+                    self.client.create_kernel(self.runtime, cancel_check=cancel_check)
+                    payload = deploy_and_boot()
+                except Exception:
+                    if not adopted_kernel or self.runtime is None:
+                        raise
+                    self.log(
+                        f"[{self.slot_id}] 接管已有 Kernel 异常，正在该实例上重建全新 Kernel 重试…"
+                    )
+                    old_kid = self.runtime.kernel_id
+                    self.client.close_kernel_channel(self.runtime)
+                    if old_kid and hasattr(self.client, "delete_kernel"):
+                        try:
+                            self.client.delete_kernel(self.runtime, old_kid)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self.runtime.kernel_id = ""
+                    self._script_loaded = False
+                    self.client.create_kernel(self.runtime, cancel_check=cancel_check)
+                    payload = deploy_and_boot()
                 self.sample_rate = int(payload.get("sample_rate") or 44100)
                 self.fst_normalization = bool(payload.get("fst_normalization"))
                 self.gpu_name = str(payload.get("gpu") or self.gpu_name)

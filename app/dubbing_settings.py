@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.config_utils import load_key_or, update_key
+from core.dubbing.local_pool import parse_local_workers
 from core.dubbing.reference import list_voice_presets, ming_runtime_problem
 
 
@@ -56,12 +57,51 @@ class DubbingSettingsPanel(QWidget):
         cur_exec_mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
         self.execution_mode.setCurrentIndex(max(0, self.execution_mode.findData(cur_exec_mode)))
         self.execution_mode.currentIndexChanged.connect(self._reload_presets)
+        self.execution_mode.currentIndexChanged.connect(self._sync_local_worker_controls)
         self.btn_colab_config = QPushButton("配置 Colab 算力 →")
         self.btn_colab_config.clicked.connect(self._open_colab_settings)
         exec_row = QHBoxLayout()
         exec_row.addWidget(self.execution_mode, 1)
         exec_row.addWidget(self.btn_colab_config)
         base_form.addRow("算力模式", exec_row)
+
+        self.local_workers = QComboBox()
+        self.local_workers.addItem("自动（按显存/算力择优）", "auto")
+        self.local_workers.addItem("1（单进程，省显存）", 1)
+        self.local_workers.addItem("2（双并发）", 2)
+        self.local_workers.addItem("3（三并发）", 3)
+        self.local_workers.addItem("4（四并发）", 4)
+        self.local_workers.addItem("5（五并发）", 5)
+        self.local_workers.addItem("6（六并发）", 6)
+        lw_mode, lw_count = parse_local_workers(load_key_or("dubbing.local_workers", "auto"))
+        lw_data = "auto" if lw_mode == "auto" else lw_count
+        self.local_workers.setCurrentIndex(max(0, self.local_workers.findData(lw_data)))
+        self.local_workers.currentIndexChanged.connect(self._sync_local_worker_controls)
+
+        self.local_dynamic_scale = QCheckBox("动态扩缩容")
+        self.local_dynamic_scale.setChecked(bool(load_key_or("dubbing.local_dynamic_scale", True)))
+        self.local_dynamic_scale.setToolTip(
+            "自动模式下根据实时显存、GPU 功耗/温度与剩余任务量动态增减本地并发 worker"
+        )
+
+        self.cuda_graph = QCheckBox("CUDA Graph 加速")
+        self.cuda_graph.setChecked(bool(load_key_or("dubbing.cuda_graph", True)))
+        self.cuda_graph.setToolTip(
+            "开启后对 Ming-3.0-tts-0.5b 的 DiT 采样与音频投影启用 CUDA Graph + TF32 加速（失败自动回退）"
+        )
+
+        local_perf_row = QHBoxLayout()
+        local_perf_row.addWidget(self.local_workers, 2)
+        local_perf_row.addSpacing(8)
+        local_perf_row.addWidget(self.local_dynamic_scale)
+        local_perf_row.addSpacing(8)
+        local_perf_row.addWidget(self.cuda_graph)
+        base_form.addRow("本地并发", local_perf_row)
+
+        self.local_workers_hint = QLabel()
+        self.local_workers_hint.setStyleSheet("color: gray")
+        self.local_workers_hint.setWordWrap(True)
+        base_form.addRow("", self.local_workers_hint)
 
         self.repo = QLineEdit(str(load_key_or("dubbing.ming_repo", r"M:\Ming-3.0-tts")))
         repo_row = QHBoxLayout()
@@ -213,6 +253,7 @@ class DubbingSettingsPanel(QWidget):
         self._sync_voice_controls()
         self._sync_track_controls()
         self._sync_loudness_controls()
+        self._sync_local_worker_controls()
 
     def _open_colab_settings(self) -> None:
         from app.colab_settings import ColabManagerDialog
@@ -254,6 +295,27 @@ class DubbingSettingsPanel(QWidget):
                     break
         self.preset.setCurrentIndex(max(0, index))
         self.preset.setEnabled(self.voice_mode.currentData() == "preset")
+
+    def _sync_local_worker_controls(self) -> None:
+        exec_mode = str(self.execution_mode.currentData() or "local")
+        local_active = exec_mode != "colab_only"
+        is_auto = self.local_workers.currentData() == "auto"
+        self.local_workers.setEnabled(local_active)
+        self.cuda_graph.setEnabled(local_active)
+        self.local_dynamic_scale.setEnabled(local_active and is_auto)
+        if not local_active:
+            self.local_workers_hint.setText("当前为「仅 Colab」模式，本地 GPU 不参与配音合成。")
+        elif is_auto:
+            self.local_workers_hint.setText(
+                "启动时按空闲显存、内存与待配音句数自动决定并发数；开启「动态扩缩容」后会在合成期间"
+                "按 GPU 功耗/显存/温度余量自动增减本地 worker。"
+            )
+        else:
+            count = int(self.local_workers.currentData() or 1)
+            self.local_workers_hint.setText(
+                f"固定启动 {count} 个本地并发 worker（0.5B 模型单实例约占 3.3–3.8 GB 显存）；"
+                "固定模式下不自动增减进程数。"
+            )
 
     def _sync_voice_controls(self) -> None:
         enabled = self.voice_mode.currentData() == "preset"
@@ -356,6 +418,9 @@ class DubbingSettingsPanel(QWidget):
             "dubbing.enabled": self.enabled.isChecked(),
             "dubbing.provider": self.backend.currentData(),
             "dubbing.execution_mode": self.execution_mode.currentData(),
+            "dubbing.local_workers": self.local_workers.currentData(),
+            "dubbing.local_dynamic_scale": self.local_dynamic_scale.isChecked(),
+            "dubbing.cuda_graph": self.cuda_graph.isChecked(),
             "dubbing.ming_repo": self.repo.text().strip(),
             "dubbing.ming_python": self.python.text().strip(),
             "dubbing.model": self.model.text().strip(),
@@ -393,6 +458,7 @@ class DubbingSettingsDialog(QDialog):
         # 代理常用控件属性，保持与历史单测/调用方的完全兼容
         for name in (
             "enabled", "backend", "execution_mode", "btn_colab_config",
+            "local_workers", "local_dynamic_scale", "cuda_graph", "local_workers_hint",
             "repo", "python", "model", "device",
             "voice_mode", "preset", "preset_refresh", "preset_hint",
             "max_speedup", "merge_gap", "loudness_mode", "loudness_target",

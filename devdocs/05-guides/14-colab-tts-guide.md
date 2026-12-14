@@ -141,6 +141,9 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 - **同编号替换实例调度复位**：新实例就绪后，调度器 `TTSScheduler` 会清除该 `slot_id` 在 `PENDING` 任务上的历史失败标记（`clear_worker_failures()`）并复位含数字回退/等待标记，使剩余含数字符号句重新优先派往 Linux `pynini`。
 - **OAuth Token 刷新瞬时网络重试**：`ColabAuthManager._refresh_creds()` 对 `TransportError`、`SSLError`（如代理断流触发的 `SSLZeroReturnError`）、`ConnectionError`、`Timeout` 最多重试 3 次（退避 `1.0s`、`2.5s`，每次重建并关闭会话）；凭证彻底失效（如 `RefreshError`）仍立即报错提示重新登录。
 - **失败槽位清理**：`ColabRuntimePool.acquire_workers()` 在实例启动失败或取消释放后会立即将其从内部 `_slots` 列表移除，防止残留 `released` 记录污染状态监控与后续恢复。
+- **远端活跃实例自动发现与接管（v4.3.40）**：
+  - `colab_api.py` 新增 `find_reusable_runtimes()`、`runtime_from_assignment()` 与 `list_kernels()`，可在应用重启后或本机未持有历史状态时探测当前 Google 账号下远端仍在运行的 GPU 实例；遇新分配请求返回 `HTTP 412`（实例数达上限）时也会兜底尝试接管已有活跃实例。
+  - `ColabWorkerSlot.start()` 会在接管 VM 时优先复用已有活跃内核，且 `COLAB_MING_RUNTIME_PY` 通过 `globals().get("_STATE")` 保留已加载权重状态，避免重复装包或重复下载模型；`app/colab_settings.py` 状态表直接显示未纳管的远端活跃实例。
 
 ---
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -37,6 +38,7 @@ class MingProvider:
 
     def __init__(self, repo: str, python: str, model: str, device: str = "cuda:0",
                  log: Callable[[str], None] = print, *,
+                 worker_id: str = "local", cuda_graph: bool = True,
                  drive_wait: float = 0.0, retry_attempts: int = 3,
                  retry_delay: float = 5.0, start_timeout: float = 900.0,
                  request_timeout: float = 300.0):
@@ -45,6 +47,9 @@ class MingProvider:
         self.model = str(model)
         self.device = str(device)
         self.log = log
+        self.worker_id = str(worker_id or "local")
+        self.cuda_graph = bool(cuda_graph)
+        self.cuda_graph_active = False
         self.process: Optional[subprocess.Popen] = None
         self.sample_rate = 44100
         self._counter = 0
@@ -64,12 +69,21 @@ class MingProvider:
     # ------------------------------------------------------------------ 诊断
 
     def _stderr_target(self) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.worker_id).strip("_") or "local"
+        filename = "ming_worker.stderr.log" if safe_id == "local" else f"ming_worker_{safe_id}.stderr.log"
         try:
             directory = Path("output") / "dubbing"
             directory.mkdir(parents=True, exist_ok=True)
-            return directory / "ming_worker.stderr.log"
+            return directory / filename
         except OSError:
-            return Path(tempfile.gettempdir()) / "ming_worker.stderr.log"
+            return Path(tempfile.gettempdir()) / filename
+
+    def _log_prefix(self) -> str:
+        if self.worker_id == "local":
+            return ""
+        if self.worker_id.startswith("local-"):
+            return f"[本地-{self.worker_id[6:]}] "
+        return f"[{self.worker_id}] "
 
     def _stderr_tail(self, limit: int = 1500) -> str:
         """读 worker stderr 日志的最后一段，用于错误提示。"""
@@ -211,27 +225,43 @@ class MingProvider:
             # 上一轮 worker 已经死了：回收句柄，避免句柄/handle 泄漏
             self._kill_process()
         self._crashed = False
+        self.cuda_graph_active = False
         self._wait_for_runtime()
         if not self.worker_script.is_file():
             raise TTSError(f"配音 worker 脚本不存在：{self.worker_script}")
-        self.log(f"启动配音引擎：{self.model}（{self.device}）")
+        prefix = self._log_prefix()
+        self.log(f"{prefix}启动配音引擎：{self.model}（{self.device}）")
         env = os.environ.copy()
         env["TQDM_DISABLE"] = "1"
         env["PYTHONUTF8"] = "1"
-        # 长时间连续合成时减少 CUDA 显存碎片，降低显存不足/驱动崩溃概率
-        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        # 长时间连续合成时减少 CUDA 显存碎片，降低显存不足/驱动崩溃概率（Windows PyTorch 不支持 expandable_segments）
+        if os.name != "nt":
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         self._stderr_path = self._stderr_target()
         self._close_stderr()
+        cmd = [
+            self.python,
+            str(self.worker_script),
+            "--repo",
+            str(self.repo),
+            "--model",
+            self.model,
+            "--device",
+            self.device,
+            "--worker-id",
+            self.worker_id,
+        ]
+        if not self.cuda_graph:
+            cmd.append("--no-cuda-graph")
         try:
             self._stderr_file = open(self._stderr_path, "a", encoding="utf-8",
                                      errors="replace")
             self._stderr_file.write(
-                f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start "
+                f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start ({self.worker_id}) "
                 f"{self.model} ({self.device}) =====\n")
             self._stderr_file.flush()
             self.process = popen_hidden(
-                [self.python, str(self.worker_script), "--repo", str(self.repo),
-                 "--model", self.model, "--device", self.device],
+                cmd,
                 cwd=str(self.repo),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -266,7 +296,9 @@ class MingProvider:
             self._close_stderr()
             raise TTSError(f"配音引擎未就绪：{data}")
         self.sample_rate = int(data.get("sample_rate", 44100))
-        self.log(f"配音引擎就绪：{self.sample_rate} Hz")
+        self.cuda_graph_active = bool(data.get("cuda_graph", False))
+        cg_note = "（CUDA Graph 加速）" if self.cuda_graph_active else ""
+        self.log(f"{self._log_prefix()}配音引擎就绪：{self.sample_rate} Hz{cg_note}")
 
     # ------------------------------------------------------------------ 合成
 

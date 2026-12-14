@@ -603,6 +603,76 @@ class ColabClient:
         items = data.get("assignments") if isinstance(data, dict) else None
         return list(items or [])
 
+    @staticmethod
+    def runtime_from_assignment(item: Dict[str, Any]) -> Optional[ColabRuntime]:
+        if not isinstance(item, dict):
+            return None
+        endpoint = str(item.get("endpoint") or "").strip()
+        proxy_info = item.get("runtimeProxyInfo") or {}
+        if not isinstance(proxy_info, dict):
+            return None
+        proxy_url = str(proxy_info.get("url") or "").strip().rstrip("/")
+        proxy_token = str(proxy_info.get("token") or "").strip()
+        if not endpoint or not proxy_url or not proxy_token:
+            return None
+        try:
+            expires_in = int(proxy_info.get("tokenExpiresInSeconds") or 3600)
+        except (TypeError, ValueError):
+            expires_in = 3600
+        acc = str(item.get("accelerator") or "").strip().upper()
+        variant_raw = str(item.get("variant") or "").strip().upper()
+        if variant_raw:
+            variant = variant_raw
+        elif acc and acc not in ("NONE", "CPU"):
+            variant = "GPU"
+        else:
+            variant = "DEFAULT"
+        shape_raw = str(item.get("machineShape") or item.get("shape") or "").strip().lower()
+        shape = "highmem" if ("high" in shape_raw or shape_raw == "hm") else "standard"
+        nbh = str(item.get("nbh") or "")
+        return ColabRuntime(
+            runtime_id=endpoint[:12],
+            endpoint=endpoint,
+            nbh=nbh,
+            accelerator=acc or "GPU",
+            shape=shape,
+            variant=variant,
+            proxy_url=proxy_url,
+            proxy_token=proxy_token,
+            token_expires_at=time.time() + max(60, expires_in),
+        )
+
+    def find_reusable_runtimes(
+        self,
+        *,
+        preferred_accelerators: Iterable[str] = (),
+        exclude_endpoints: Iterable[str] = (),
+        require_match: bool = False,
+    ) -> List[ColabRuntime]:
+        """Discover existing active Colab GPU runtimes on the user's account for adoption."""
+        preferred = [
+            str(acc).strip().upper()
+            for acc in (preferred_accelerators or ())
+            if str(acc).strip()
+        ]
+        excluded = {str(ep).strip() for ep in (exclude_endpoints or ()) if str(ep).strip()}
+        candidates: List[tuple[int, int, ColabRuntime]] = []
+        for idx, item in enumerate(self.list_assignments()):
+            rt = self.runtime_from_assignment(item)
+            if rt is None or rt.endpoint in excluded:
+                continue
+            acc = rt.accelerator.upper()
+            if acc in ("", "NONE", "CPU") and rt.variant != "GPU":
+                continue
+            if acc in ("NONE", "CPU"):
+                continue
+            if require_match and preferred and acc not in preferred:
+                continue
+            rank = preferred.index(acc) if acc in preferred else len(preferred)
+            candidates.append((rank, idx, rt))
+        candidates.sort(key=lambda entry: (entry[0], entry[1]))
+        return [entry[2] for entry in candidates]
+
     def assign_runtime(
         self,
         accelerator: str = "L4",
@@ -947,6 +1017,11 @@ class ColabClient:
     @staticmethod
     def _decode_jupyter_ws_message(raw: Any) -> Optional[Dict[str, Any]]:
         return _decode_jupyter_ws_message(raw)
+
+    def list_kernels(self, runtime: ColabRuntime) -> List[Dict[str, Any]]:
+        resp = self._proxy_request(runtime, "GET", "/api/kernels", timeout=20.0, retries=1)
+        data = resp.json()
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
     def create_kernel(
         self,

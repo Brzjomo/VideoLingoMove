@@ -127,6 +127,36 @@ class TTSScheduler:
             for w in self._workers.values()
         )
 
+    def _any_local_alive_locked(self) -> bool:
+        return any(
+            w["kind"] == "local" and w["state"] in ("STARTING", "READY", "BUSY")
+            for w in self._workers.values()
+        )
+
+    def any_local_alive(self) -> bool:
+        """Return True if at least one local worker is STARTING, READY, or BUSY."""
+        with self._cond:
+            return self._any_local_alive_locked()
+
+    def any_remote_alive(self) -> bool:
+        """Return True if at least one remote worker is STARTING, READY, or BUSY."""
+        with self._cond:
+            return self._any_remote_alive_locked()
+
+    def pending_stats(self) -> tuple[int, int]:
+        """Return ``(total_pending, local_eligible_pending)``."""
+        with self._cond:
+            pending = [job for job in self.jobs if job.status == "PENDING"]
+            if self.prefer_numeric_remote and self._any_remote_alive_locked():
+                local_eligible = sum(1 for job in pending if not job.prefer_remote)
+            else:
+                local_eligible = len(pending)
+            return len(pending), local_eligible
+
+    def notify_all(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
     def _any_other_healthy_locked(self, worker_id: str) -> bool:
         return any(
             wid != worker_id and w["state"] in ("STARTING", "READY", "BUSY")
@@ -178,15 +208,20 @@ class TTSScheduler:
         kind: str,
         *,
         cancel_check: Optional[Callable[[], None]] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
     ) -> Optional[TTSJob]:
         """Atomically claim the next available PENDING job, or return None when done/aborted."""
         while True:
             if cancel_check is not None:
                 cancel_check()
+            if stop_check is not None and stop_check():
+                return None
             with self._cond:
                 if self._aborted or self._all_done_locked():
                     return None
                 if any(job.status == "FAILED" for job in self.jobs):
+                    return None
+                if stop_check is not None and stop_check():
                     return None
                 job = self._pick_job_locked(worker_id, kind)
                 if job is not None:

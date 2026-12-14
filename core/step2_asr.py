@@ -509,6 +509,17 @@ def transcribe():
             save_results(df)
             return
 
+    try:
+        from core.dubbing.local_pool import get_local_pool
+
+        get_local_pool().ensure_vram_headroom(
+            needed_mb=6500.0,
+            device=str(load_key_or("dubbing.device", "cuda:0") or "cuda:0"),
+            log=rprint,
+        )
+    except Exception:
+        pass
+
     convert_video_to_audio(video_file)
 
     # step1 Demucs vocal separation:

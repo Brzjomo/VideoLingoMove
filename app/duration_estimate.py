@@ -1105,7 +1105,7 @@ def calibrate(records: Sequence[HistoryRecord]) -> DurationModel:
     for var, (w_chars, w_secs) in local_rate_acc.items():
         prior_r = _prior_local_rate(var)
         posterior = (w_chars + prior_chars) / (w_secs + prior_chars / prior_r)
-        model.local_rate_by_variant[var] = _clamp(posterior, 0.4, 15.0)
+        model.local_rate_by_variant[var] = _clamp(posterior, 0.4, 45.0)
     for key, (w_chars, w_secs) in colab_rate_acc.items():
         gpu, var = key.split(":", 1)
         prior_r = _prior_colab_rate(gpu, var)

@@ -1,5 +1,23 @@
 # 更新日志
 
+## v4.3.40 — 2026-12-14
+
+全面优化本地 GPU TTS 推理与并发调度，并支持自动发现与接管远端活跃的 Colab 实例。
+
+- **本地 TTS 单卡推理加速（CUDA Graph + TF32）**：
+  - `core/dubbing/ming_worker.py` 开启 TF32 与 `set_float32_matmul_precision("high")`，收紧 `loguru` 日志级别为 `WARNING`，并对 Ming-3.0-tts-0.5b 的 CFM DiT 采样与 Aggregator 投影启用懒捕获 `torch.cuda.CUDAGraph`；在捕获项中持久持有 `t_buf`、执行 `.clone()` 输出隔离与首次数值一致性校验（不一致或非有限值自动降级回退 Eager）。
+  - `core/dubbing/ming.py` 新增 `--worker-id` / `--no-cuda-graph` 参数与按 worker 分文件落盘 `stderr` 日志，并在 Windows 上跳过不支持的 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。
+- **本地多并发自动择优、动态扩缩容与跨视频热池**：
+  - 新增 `core/dubbing/local_pool.py`（`probe_gpu_metrics`、`compute_vram_reserve_mb`、`estimate_worker_vram_mb`、`recommend_local_workers`、`LocalAutoscaler`、`LocalRuntimePool`），支持自动/固定并发（`dubbing.local_workers`）、运行期间按显存/功耗/温度/吞吐饱和度动态增减 worker（`dubbing.local_dynamic_scale`）、以及 CUDA OOM 时自动降低并发上限并重派任务。
+  - 默认关闭句尾缩容（`allow_tail_drain=False`），整批队列处理期间通过 `LocalRuntimePool` 跨视频复用已预热的本地 worker 与 CUDA Graph；跨视频持久化实测单实例显存并采用合理预留（8–12 GB 预留 1.5 GB，20 GB+ 上限 2.0 GB，自动上限 6），下一视频在 ASR（`core/step2_asr.py`）按需让出多余显存后进入配音可自动补齐并发；队列完成后按空闲超时自动释放显存（`app/main.py`）。
+  - `app/dubbing_settings.py`、`config.example.yaml`、`app/duration_estimate.py` 新增本地并发/动态扩缩容/CUDA Graph 设置项，并将本地速率估算上限从 `15.0` 放宽至 `45.0` 字/秒。
+- **远端活跃 Colab 实例自动发现与接管**：
+  - `core/dubbing/colab_api.py` 新增 `runtime_from_assignment()`、`find_reusable_runtimes()`、`list_kernels()`，支持探测当前账号下远端已在运行的 GPU 实例与活跃内核。
+  - `core/dubbing/colab_worker.py` 在部署脚本中保留既有内核 `_STATE` 避免重复加载权重，并在 `ColabWorkerSlot.start()` 优先复用活跃内核；`core/dubbing/colab_pool.py` 在申请实例与遇到 HTTP 412 配额上限时自动接管可复用远端实例，`app/colab_settings.py` 直接在运行时列表中展示未纳管的远端活跃实例。
+- **测试与文档**：新增 `tests/test_local_tts_pool.py`（覆盖 CUDA Graph 数值校验与回退、显存预留、动态扩缩容、跨视频热池复用与实测显存记忆），扩展 `tests/test_colab_tts.py`（远端实例接管）与 `tests/qt_smoke_cases.py`，并更新 `devdocs/05-guides/12-dubbing-design.md` 与 `devdocs/05-guides/14-colab-tts-guide.md`。
+
+---
+
 ## v4.3.39 — 2026-12-14
 
 支持配音任务暂停后继续时自动按设置重新拉起或补齐缺失的 Colab 实例，并增强 OAuth Token 刷新在代理波动下的瞬时 TLS/网络重试能力。

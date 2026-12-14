@@ -528,6 +528,7 @@ class ColabSettingsPanel(QWidget):
             f"可用 GPU：{', '.join(info.eligible_gpus) or '无'}"
             + (f"（不可用：{', '.join(info.ineligible_gpus)}）" if info.ineligible_gpus else "")
         )
+        self.refresh_runtime_table()
 
     def _restore_cached_account_info(self) -> bool:
         if not self._signed_in:
@@ -688,11 +689,14 @@ class ColabSettingsPanel(QWidget):
                 if ep:
                     pool.client.unassign_runtime(ep)
                     released += 1
+            pool.clear_remote_assignments_cache()
             return released
 
         def ok(count: int) -> None:
             self.btn_cleanup_remote.setEnabled(True)
             self.refresh_runtime_table()
+            if self._signed_in:
+                self.refresh_account_async()
             self.monitor_status.setText(
                 f"远端扫描完成：已释放 {count} 个残留实例。" if count else "远端没有残留的 Colab 实例。"
             )
@@ -704,8 +708,10 @@ class ColabSettingsPanel(QWidget):
         self._run_async(work, ok, err)
 
     def refresh_runtime_table(self) -> None:
-        snapshots = get_colab_pool().snapshot()
-        self.runtime_table.setRowCount(len(snapshots))
+        pool = get_colab_pool()
+        snapshots = pool.snapshot()
+        unmanaged = pool.unmanaged_remote_assignments()
+        self.runtime_table.setRowCount(len(snapshots) + len(unmanaged))
         status_map = {
             "idle": "待机",
             "starting": "部署/加载中",
@@ -734,6 +740,23 @@ class ColabSettingsPanel(QWidget):
                 item = QTableWidgetItem(val)
                 if snap.get("error"):
                     item.setToolTip(str(snap["error"]))
+                self.runtime_table.setItem(row, col, item)
+        for offset, remote in enumerate(unmanaged):
+            row = len(snapshots) + offset
+            ep = str(remote.get("endpoint") or "")
+            acc = str(remote.get("accelerator") or "GPU").upper()
+            values = [
+                f"远端-{ep[:8]}",
+                acc,
+                "待接管",
+                "远端运行中（任务启动自动接管）",
+                "—",
+                "远端活跃",
+            ]
+            for col, val in enumerate(values):
+                item = QTableWidgetItem(val)
+                if ep:
+                    item.setToolTip(f"远端实例 endpoint: {ep}")
                 self.runtime_table.setItem(row, col, item)
 
     # ------------------------------------------------------------------ Config collect
