@@ -10,7 +10,7 @@ from core.subtitle_trim import check_len_then_trim
 from core.step6_generate_final_timeline import align_timestamp
 from core.config_utils import load_key
 from core.workers import api_workers
-from core.task_runner import StopTask
+from core.task_runner import InsufficientBalanceError, StopTask
 import easy_util as eu
 from rich.console import Console
 from rich.panel import Panel
@@ -58,7 +58,7 @@ def _translate_lines_resilient(text, previous, after, things, theme, index, dept
     """先整块翻；输出被截断/漏行时把块对半拆开再翻（最多两层）。"""
     try:
         return translate_lines(text, previous, after, things, theme, index)
-    except StopTask:
+    except (StopTask, InsufficientBalanceError):
         raise
     except Exception as error:  # noqa: BLE001 - 只有可拆分的块才值得重试
         rows = text.split('\n')

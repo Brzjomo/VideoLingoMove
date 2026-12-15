@@ -24,6 +24,8 @@ RUNNING = "running"
 PAUSED = "paused"
 DONE = "done"
 SKIPPED = "skipped"
+WAITING_BALANCE = "waiting_balance"
+ASR_ONLY = "asr_only"
 FAILED = "failed"
 STOPPED = "stopped"
 
@@ -33,6 +35,8 @@ STATUS_LABELS = {
     PAUSED: "已暂停",
     DONE: "已完成",
     SKIPPED: "已跳过",
+    WAITING_BALANCE: "余额不足",
+    ASR_ONLY: "仅完成ASR",
     FAILED: "失败",
     STOPPED: "已停止",
 }
@@ -111,7 +115,9 @@ def load_queue_state(path: str | os.PathLike | None = None
             continue
         if _is_ignored_queue_path(str(entry.get("path", ""))):
             continue  # 旧版本可能把 macOS 的 ._xxx.mp4 当成视频入队
-        items.append(QueueItem.from_dict(_migrate_legacy_no_speech(entry)))
+        entry = _migrate_legacy_no_speech(entry)
+        entry = _migrate_legacy_balance_error(entry)
+        items.append(QueueItem.from_dict(entry))
     meta = {}
     if isinstance(data, dict):
         for key in ("finished_at", "estimated_finish_at"):
@@ -148,6 +154,30 @@ def _migrate_legacy_no_speech(entry: dict) -> dict:
     migrated = dict(entry)
     migrated["status"] = SKIPPED
     migrated["error"] = NO_SPEECH_REASON
+    return migrated
+
+
+_LEGACY_BALANCE_MARKERS = (
+    "insufficient_balance_error",
+    "insufficient_balance",
+    "insufficient balance",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "error code: 402",
+    "402 payment required",
+    "余额不足",
+)
+
+
+def _migrate_legacy_balance_error(entry: dict) -> dict:
+    """把旧版本因 LLM 余额不足记成「失败」的队列项迁成「余额不足」。"""
+    if entry.get("status") != FAILED:
+        return entry
+    err = str(entry.get("error", "") or "").lower()
+    if not err or not any(marker in err for marker in _LEGACY_BALANCE_MARKERS):
+        return entry
+    migrated = dict(entry)
+    migrated["status"] = WAITING_BALANCE
     return migrated
 
 

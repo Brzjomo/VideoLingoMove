@@ -456,10 +456,10 @@ def _translate_group(group: List[Dict[str, Any]], previous: Optional[Dict[str, s
     try:
         return _translate_batch(group, previous, target_language, terminology)
     except Exception as error:  # noqa: BLE001
-        from core.task_runner import StopTask
+        from core.task_runner import InsufficientBalanceError, StopTask
 
-        if isinstance(error, StopTask):
-            raise  # 用户点了停止：不要当失败去拆批重试
+        if isinstance(error, (StopTask, InsufficientBalanceError)):
+            raise  # 停止或余额不足：不要当失败去拆批重试
         if len(group) == 1:
             console.print(f"[yellow]⚠️ 单句 JSON 翻译失败，改纯文本：{error}[/yellow]")
             return [_translate_plain(group[0], previous, target_language, terminology)]

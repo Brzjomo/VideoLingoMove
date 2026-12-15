@@ -128,6 +128,7 @@ class QueueWorker(QThread):
     log = Signal(str)
     updated = Signal(int, dict)
     done = Signal()
+    balance_insufficient = Signal(int, str, str)
 
     def __init__(self, items, parent=None, task=None):
         super().__init__(parent)
@@ -140,6 +141,9 @@ class QueueWorker(QThread):
         self._lock = threading.Lock()
         self._paused = False
         self._stop_requested = False
+        self._asr_only_after_balance = False
+        self._balance_notified = False
+        self._balance_paused_index = -1
         self._resume_event = threading.Event()
         self._resume_event.set()
 
@@ -148,6 +152,10 @@ class QueueWorker(QThread):
     @property
     def paused(self) -> bool:
         return self._paused
+
+    @property
+    def asr_only_mode(self) -> bool:
+        return self._asr_only_after_balance
 
     @property
     def current_index(self) -> int:
@@ -161,7 +169,9 @@ class QueueWorker(QThread):
 
         task = self.task or engine.run_task
         try:
-            for index, path in self.items:
+            pos = 0
+            while pos < len(self.items):
+                index, path = self.items[pos]
                 if not self._wait_until_runnable():
                     break
                 self._current_index = index
@@ -198,15 +208,78 @@ class QueueWorker(QThread):
                                     "chars": chars,
                                     "trans_chars": trans_chars,
                                 })
+                        if self._asr_only_after_balance and self._accepts_kwarg(task, "asr_only"):
+                            kwargs["asr_only"] = True
                     result = task(path, **kwargs)
-                    if getattr(result, "skipped", False):
+                    if getattr(result, "insufficient_balance", False):
+                        policy = str(
+                            load_key_or("api.on_insufficient_balance", "pause") or "pause"
+                        ).strip().lower()
+                        if policy not in ("pause", "asr_only"):
+                            policy = "pause"
+                        asr_completed = bool(getattr(result, "asr_completed", False))
+                        base_payload = {
+                            "elapsed": result.seconds,
+                            "amount": result.amount,
+                            "result_dir": result.result_dir,
+                            "error": result.error,
+                            "duration": result.duration,
+                            "chars": result.chars,
+                            "progress": 0.25 if asr_completed else 0.0,
+                        }
+                        if policy == "asr_only" or self._asr_only_after_balance:
+                            status = (
+                                queue_mod.ASR_ONLY
+                                if asr_completed
+                                else queue_mod.WAITING_BALANCE
+                            )
+                            self.updated.emit(index, {**base_payload, "status": status})
+                            self._asr_only_after_balance = True
+                            if not self._balance_notified:
+                                self._balance_notified = True
+                                self.balance_insufficient.emit(index, result.error, "asr_only")
+                            pos += 1
+                            continue
+
+                        self.updated.emit(index, {
+                            **base_payload,
+                            "status": queue_mod.WAITING_BALANCE,
+                        })
+                        self._current_index = -1
+                        self.pause_for_balance(index)
+                        self.balance_insufficient.emit(index, result.error, "pause")
+                        if not self._wait_until_runnable():
+                            break
+                        if self._asr_only_after_balance:
+                            if asr_completed:
+                                self.updated.emit(index, {
+                                    "status": queue_mod.ASR_ONLY,
+                                    "progress": 0.25,
+                                    "error": (
+                                        "LLM 账户余额不足，仅完成 ASR 并已写入本地缓存；"
+                                        "充值后点「开始」继续翻译"
+                                    ),
+                                })
+                            pos += 1
+                            continue
+                        # 充值/换 Key 后点击「继续」：重试当前项（ASR 命中缓存直奔翻译）
+                        continue
+
+                    if getattr(result, "asr_only", False):
+                        status = queue_mod.ASR_ONLY
+                        progress_val = 0.25
+                    elif getattr(result, "skipped", False):
                         status = queue_mod.SKIPPED
+                        progress_val = 1.0
                     elif result.ok:
                         status = queue_mod.DONE
+                        progress_val = 1.0
                     elif result.error == "已停止":
                         status = queue_mod.STOPPED
+                        progress_val = 0.0
                     else:
                         status = queue_mod.FAILED
+                        progress_val = 0.0
                     self.updated.emit(index, {
                         "status": status,
                         "elapsed": result.seconds,
@@ -215,11 +288,13 @@ class QueueWorker(QThread):
                         "error": result.error,
                         "duration": result.duration,
                         "chars": result.chars,
-                        "progress": 1.0 if (result.ok or getattr(result, "skipped", False)) else 0.0,
+                        "progress": progress_val,
                     })
+                    pos += 1
                 except Exception as error:  # noqa: BLE001 - 单个任务失败不能拖垮队列
                     self.log.emit(f"任务异常：{type(error).__name__}: {error}")
                     self.updated.emit(index, {"status": queue_mod.FAILED, "error": str(error)})
+                    pos += 1
                 finally:
                     self._current_index = -1
         finally:
@@ -261,6 +336,29 @@ class QueueWorker(QThread):
             elif self._paused:
                 runner.pause()
 
+    def pause_for_balance(self, index: int) -> None:
+        """因余额不足自动暂停整批队列。"""
+        with self._lock:
+            if self._stop_requested:
+                return
+            self._paused = True
+            self._balance_paused_index = index
+            self._resume_event.clear()
+
+    def continue_asr_only(self) -> bool:
+        """从余额不足暂停切换为「继续仅做 ASR（跳过翻译与配音）」。"""
+        with self._lock:
+            if self._stop_requested:
+                return False
+            self._asr_only_after_balance = True
+            self._balance_paused_index = -1
+            self._paused = False
+            self._resume_event.set()
+            runner = self._runner
+            if runner is not None:
+                runner.resume()
+        return True
+
     def pause_or_resume(self) -> bool:
         """切换整批暂停；返回 True 表示现在处于暂停。"""
         with self._lock:
@@ -271,6 +369,7 @@ class QueueWorker(QThread):
             if paused:
                 self._resume_event.clear()
             else:
+                self._balance_paused_index = -1
                 self._resume_event.set()
             runner = self._runner
             if runner is not None:
@@ -284,6 +383,7 @@ class QueueWorker(QThread):
         with self._lock:
             self._stop_requested = True
             self._paused = False
+            self._balance_paused_index = -1
             self._resume_event.set()  # 闸门前等待时也要能退出
             runner = self._runner
             if runner is not None:
@@ -449,7 +549,7 @@ def _detach_running_thread(thread) -> None:
         return
     if not running:
         return
-    for sig_name in ("log", "updated", "done", "estimated"):
+    for sig_name in ("log", "updated", "done", "estimated", "balance_insufficient"):
         sig = getattr(thread, sig_name, None)
         if sig is not None:
             try:
@@ -553,6 +653,7 @@ class MainWindow(QMainWindow):
         self._redub_row = -1
         self._redub_previous_status = ""
         self._cost_dialog = None
+        self._balance_dialog = None
         self._closing = False
         self._close_ready = False
         self._shutdown_worker = None
@@ -850,6 +951,27 @@ class MainWindow(QMainWindow):
                          f"（视频 {format_duration(item.duration)}）")
         return "\n".join(lines) or "正在计算预计处理时长…"
 
+    @staticmethod
+    def _default_progress_value(status: str) -> int:
+        from app import task_queue as queue_mod
+
+        if status in (queue_mod.DONE, queue_mod.SKIPPED):
+            return 100
+        if status == queue_mod.ASR_ONLY:
+            return 25
+        return 0
+
+    @staticmethod
+    def _apply_status_style(cell: QTableWidgetItem, status: str) -> None:
+        from app import task_queue as queue_mod
+
+        if status == queue_mod.WAITING_BALANCE:
+            cell.setForeground(QColor("#b45309"))
+        elif status == queue_mod.ASR_ONLY:
+            cell.setForeground(QColor("#0f766e"))
+        else:
+            cell.setData(Qt.ItemDataRole.ForegroundRole, None)
+
     def _append_row(self, item, *, update_summary: bool = True) -> None:
         from app import task_queue as queue_mod
 
@@ -863,12 +985,13 @@ class MainWindow(QMainWindow):
         duration_item.setToolTip(item.path)
         self.table.setItem(row, 1, duration_item)
         status_item = QTableWidgetItem(queue_mod.STATUS_LABELS.get(item.status, item.status))
+        self._apply_status_style(status_item, item.status)
         if item.error:
             status_item.setToolTip(item.error)
         self.table.setItem(row, 2, status_item)
         bar = QProgressBar()
         bar.setRange(0, 100)
-        bar.setValue(100 if item.status in (queue_mod.DONE, queue_mod.SKIPPED) else 0)
+        bar.setValue(self._default_progress_value(item.status))
         self.table.setCellWidget(row, 3, bar)
         self.table.setItem(row, 4, QTableWidgetItem(
             format_duration(item.seconds) if item.seconds else "-"))
@@ -941,9 +1064,7 @@ class MainWindow(QMainWindow):
         if reset_progress:
             bar = self.table.cellWidget(row, 3)
             if isinstance(bar, QProgressBar):
-                bar.setValue(
-                    100 if item.status in (queue_mod.DONE, queue_mod.SKIPPED) else 0
-                )
+                bar.setValue(self._default_progress_value(item.status))
 
     def _refresh_status_cell(self, row: int) -> None:
         """按 item.status 重画状态列（保留 tooltip 里的错误/结果目录）。"""
@@ -956,6 +1077,7 @@ class MainWindow(QMainWindow):
             return
         item = self.items[row]
         cell.setText(queue_mod.STATUS_LABELS.get(item.status, item.status))
+        self._apply_status_style(cell, item.status)
         if item.result_dir:
             cell.setToolTip(f"{item.error}\n{item.result_dir}".strip())
         else:
@@ -1058,13 +1180,20 @@ class MainWindow(QMainWindow):
         pending = sum(1 for item in self.items if item.status == queue_mod.PENDING)
         done = sum(1 for item in self.items if item.status == queue_mod.DONE)
         skipped = sum(1 for item in self.items if item.status == queue_mod.SKIPPED)
+        asr_only = sum(1 for item in self.items if item.status == queue_mod.ASR_ONLY)
+        waiting_balance = sum(1 for item in self.items if item.status == queue_mod.WAITING_BALANCE)
         failed = sum(1 for item in self.items
                      if item.status in (queue_mod.FAILED, queue_mod.STOPPED))
+        parts = [f"未开始 {pending}", f"已完成 {done}", f"已跳过 {skipped}"]
+        if asr_only:
+            parts.append(f"仅完成ASR {asr_only}")
+        if waiting_balance:
+            parts.append(f"余额不足 {waiting_balance}")
+        parts.append(f"失败或停止 {failed}")
         answer = QMessageBox.question(
             self, "清空列表",
             f"将移除队列中的 {len(self.items)} 个任务"
-            f"（未开始 {pending} / 已完成 {done} / 已跳过 {skipped} / "
-            f"失败或停止 {failed}）。\n"
+            f"（{' / '.join(parts)}）。\n"
             "已归档的结果文件不会被删除。确定清空吗？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
@@ -1081,13 +1210,16 @@ class MainWindow(QMainWindow):
     def retry_failed(self) -> None:
         from app import task_queue as queue_mod
 
+        retry_statuses = (
+            queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED,
+            queue_mod.WAITING_BALANCE,
+        )
         retried_rows: list[int] = []
-        if any(item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED)
-               for item in self.items):
+        if any(item.status in retry_statuses for item in self.items):
             self._actual_finished_at = 0.0
             self._predicted_finish_at = 0.0
         for row, item in enumerate(self.items):
-            if item.status in (queue_mod.FAILED, queue_mod.STOPPED, queue_mod.PAUSED):
+            if item.status in retry_statuses:
                 item.status = queue_mod.PENDING
                 item.error = ""
                 retried_rows.append(row)
@@ -1301,12 +1433,16 @@ class MainWindow(QMainWindow):
 
         if self.worker is not None and self.worker.isRunning():
             return
-        # 「开始」会从被中断的地方继续：排队中 + 上次暂停/停止留下的项都重新排队，
+        self._close_balance_dialog()
+        # 「开始」会从被中断的地方继续：排队中 + 上次暂停/停止/余额不足/仅ASR 留下的项都重新排队，
         # 已完成的不重跑；失败项仍要用户显式「重试失败」。
         runnable = []
         reset_rows: list[int] = []
         for index, item in enumerate(self.items):
-            if item.status in (queue_mod.PENDING, queue_mod.STOPPED, queue_mod.PAUSED):
+            if item.status in (
+                queue_mod.PENDING, queue_mod.STOPPED, queue_mod.PAUSED,
+                queue_mod.WAITING_BALANCE, queue_mod.ASR_ONLY,
+            ):
                 if item.status != queue_mod.PENDING:
                     item.status = queue_mod.PENDING
                     item.error = ""
@@ -1329,6 +1465,7 @@ class MainWindow(QMainWindow):
         self.worker = QueueWorker(runnable, self)
         self.worker.log.connect(self.append_log)
         self.worker.updated.connect(self.on_task_update)
+        self.worker.balance_insufficient.connect(self.on_balance_insufficient)
         self.worker.done.connect(self.on_all_done)
         self.worker.start()
         self.btn_start.setEnabled(False)
@@ -1348,8 +1485,11 @@ class MainWindow(QMainWindow):
         status = data.get("status")
         if isinstance(status, str) and status in queue_mod.STATUS_LABELS:
             item.status = status
-            self.table.item(row, 2).setText(queue_mod.STATUS_LABELS[status])
+            cell = self.table.item(row, 2)
+            cell.setText(queue_mod.STATUS_LABELS[status])
+            self._apply_status_style(cell, status)
             final = status in (queue_mod.DONE, queue_mod.SKIPPED,
+                               queue_mod.WAITING_BALANCE, queue_mod.ASR_ONLY,
                                queue_mod.FAILED, queue_mod.STOPPED)
             if status == queue_mod.RUNNING and index != self._redub_row:
                 self._begin_run(item)
@@ -1384,7 +1524,9 @@ class MainWindow(QMainWindow):
                 self._total_steps = int(data.get("total_steps") or 0)
             except (TypeError, ValueError):
                 self._total_steps = 0
-        if "label" in data and item.status != queue_mod.PAUSED:
+        if "label" in data and item.status not in (
+            queue_mod.PAUSED, queue_mod.WAITING_BALANCE, queue_mod.ASR_ONLY
+        ):
             self.table.item(row, 2).setText(str(data["label"]))
         if "elapsed" in data and index != self._redub_row:
             # 重新配音只重跑配音，不能把整条流水线的历史耗时覆盖成几分钟
@@ -2052,7 +2194,19 @@ class MainWindow(QMainWindow):
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
         self.btn_pause.setText("暂停")
-        self.statusBar().showMessage("队列处理完毕")
+        asr_only_count = sum(1 for item in self.items if item.status == queue_mod.ASR_ONLY)
+        balance_count = sum(1 for item in self.items if item.status == queue_mod.WAITING_BALANCE)
+        if asr_only_count or balance_count:
+            summary_parts = []
+            if asr_only_count:
+                summary_parts.append(f"{asr_only_count} 个仅完成 ASR 缓存")
+            if balance_count:
+                summary_parts.append(f"{balance_count} 个因余额不足暂停")
+            msg = f"队列已停下（{'，'.join(summary_parts)}）；充值或更换 API Key 后点「开始」继续翻译"
+            self.statusBar().showMessage(msg)
+            self.append_log(f"💡 {msg}")
+        else:
+            self.statusBar().showMessage("队列处理完毕")
         # 停止后仍有未处理项：用刚归档的新样本刷新它们的预计耗时。
         # 全部完成时不要 bump，否则会把 _on_item_final 刚排的真实字数估算作废。
         from app import task_queue as queue_mod
@@ -2061,6 +2215,10 @@ class MainWindow(QMainWindow):
                for item in self.items):
             self._reestimate_pending()
         self.update_queue_summary()
+        self._mark_pools_idle()
+
+    def _mark_pools_idle(self) -> None:
+        """队列停下/余额暂停时把 Colab 与本地配音池标为空闲，避免白占算力。"""
         try:
             colab_mod = sys.modules.get("core.dubbing.colab_pool")
             if colab_mod is not None and colab_mod.has_colab_pool():
@@ -2080,6 +2238,133 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
 
+    def _close_balance_dialog(self) -> None:
+        dialog = getattr(self, "_balance_dialog", None)
+        self._balance_dialog = None
+        if dialog is not None:
+            try:
+                dialog.close()
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _continue_asr_only_from_alert(self) -> None:
+        """用户点击「继续仅做 ASR」：把剩余任务切换到仅执行本地 ASR。"""
+        from app import task_queue as queue_mod
+
+        self._close_balance_dialog()
+        worker = self.worker
+        if worker is None or not worker.isRunning():
+            return
+        for row, item in enumerate(self.items):
+            if item.status == queue_mod.PAUSED:
+                self._set_item_status(row, queue_mod.PENDING)
+        if self._run_paused_since:
+            self._run_paused_total += time.time() - self._run_paused_since
+            self._run_paused_since = 0.0
+        self.btn_pause.setText("暂停")
+        worker.continue_asr_only()
+        self.append_log("⏭️ 已切换为「仅做 ASR」模式：跳过翻译与配音，为剩余视频完成本地 ASR 缓存")
+        self.statusBar().showMessage("已切换为仅执行 ASR（跳过翻译与配音）")
+        self.update_queue_summary()
+        self.persist_queue()
+
+    def _show_balance_alert(self, index: int, detail: str, mode: str) -> None:
+        from app import task_queue as queue_mod
+        from app.settings import SettingsDialog
+
+        self._close_balance_dialog()
+        video_name = (
+            Path(self.items[index].path).name
+            if 0 <= index < len(self.items) else "当前任务"
+        )
+        remaining = sum(
+            1 for item in self.items
+            if item.status in (queue_mod.PENDING, queue_mod.PAUSED)
+        )
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("LLM 账户余额不足")
+        dialog.setModal(False)
+        if mode == "asr_only":
+            dialog.setText(
+                f"处理「{video_name}」时检测到 LLM 账户余额不足，已按设置自动切换为「仅完成 ASR」模式。"
+            )
+            dialog.setInformativeText(
+                f"原因：{detail}\n\n"
+                "剩余任务将继续完成本地 ASR 并写入缓存，跳过翻译与配音（不标记失败）。\n"
+                "充值或更换 API Key 后，点「开始」即可命中 ASR 缓存继续翻译。"
+            )
+            dialog.addButton("知道了", QMessageBox.ButtonRole.AcceptRole)
+            btn_settings = dialog.addButton("打开设置…", QMessageBox.ButtonRole.ActionRole)
+            btn_settings.clicked.connect(
+                lambda: self.open_settings(initial_page=SettingsDialog.PAGE_LLM)
+            )
+        else:
+            dialog.setText(
+                f"处理「{video_name}」时检测到 LLM 账户余额不足，已自动暂停全部任务。"
+            )
+            dialog.setInformativeText(
+                f"原因：{detail}\n\n"
+                "未花钱继续调用不会白白报错，已完成步骤已写入本地缓存。\n"
+                "• 充值或更换 API Key 后，点「继续」即可从中断处恢复翻译；\n"
+                "• 也可选择只继续跑完本地 ASR（跳过翻译与配音），等充值后再翻译。"
+            )
+            dialog.addButton("保持暂停（充值后点继续）", QMessageBox.ButtonRole.AcceptRole)
+            asr_label = (
+                "继续仅做 ASR（跳过翻译与配音）"
+                if remaining > 0
+                else "标记仅完成 ASR 并结束"
+            )
+            btn_asr_only = dialog.addButton(asr_label, QMessageBox.ButtonRole.ActionRole)
+            btn_settings = dialog.addButton(
+                "打开设置（更换 API Key）…", QMessageBox.ButtonRole.ActionRole
+            )
+            btn_asr_only.clicked.connect(self._continue_asr_only_from_alert)
+            btn_settings.clicked.connect(
+                lambda: self.open_settings(initial_page=SettingsDialog.PAGE_LLM)
+            )
+        dialog.finished.connect(
+            lambda _res, d=dialog: setattr(self, "_balance_dialog", None)
+            if getattr(self, "_balance_dialog", None) is d else None
+        )
+        self._balance_dialog = dialog
+        dialog.show()
+
+    def on_balance_insufficient(self, index: int, detail: str, mode: str) -> None:
+        """收到 Worker 的余额不足通知：释放算力、更新暂停态、写日志、闪烁任务栏并弹窗提醒。"""
+        self._mark_pools_idle()
+        video_name = (
+            Path(self.items[index].path).name
+            if 0 <= index < len(self.items) else "当前任务"
+        )
+        if mode == "asr_only":
+            self.append_log(
+                f"⚠️ 检测到 LLM 账户余额不足（{video_name}：{detail}），"
+                "已自动切换为「仅做 ASR」，跳过剩余翻译与配音。"
+            )
+            self.statusBar().showMessage(
+                "LLM 余额不足：已自动切换为仅完成 ASR（跳过翻译与配音）"
+            )
+        else:
+            self.append_log(
+                f"⚠️ 检测到 LLM 账户余额不足（{video_name}：{detail}），"
+                "已暂停全部任务（未标记失败）。充值后点「继续」，或选择仅做 ASR。"
+            )
+            if self._run_path and not self._run_paused_since:
+                self._run_paused_since = time.time()
+            self._set_queue_paused(True)
+            self.btn_pause.setText("继续")
+            self.statusBar().showMessage(
+                "LLM 账户余额不足：已暂停全部任务（充值后点「继续」，或点弹窗「继续仅做 ASR」）"
+            )
+            self.update_queue_summary()
+        try:
+            QApplication.alert(self)
+        except Exception:  # noqa: BLE001
+            pass
+        self._show_balance_alert(index, detail, mode)
+
     def toggle_pause(self) -> None:
         """暂停/继续整批任务：暂停期间不会再开始下一项。"""
         worker = self.worker
@@ -2089,9 +2374,13 @@ class MainWindow(QMainWindow):
         if paused:
             if self._run_path and not self._run_paused_since:
                 self._run_paused_since = time.time()
-        elif self._run_paused_since:
-            self._run_paused_total += time.time() - self._run_paused_since
-            self._run_paused_since = 0.0
+        else:
+            self._close_balance_dialog()
+            if self._run_paused_since:
+                self._run_paused_total += time.time() - self._run_paused_since
+                self._run_paused_since = 0.0
+            if not getattr(worker, "asr_only_mode", False):
+                self._mark_colab_busy_if_enabled()
         if worker.is_batch:
             self._set_queue_paused(paused)
         self.btn_pause.setText("继续" if paused else "暂停")
@@ -2109,6 +2398,7 @@ class MainWindow(QMainWindow):
         worker = self.worker
         if worker is None or not worker.isRunning():
             return
+        self._close_balance_dialog()
         worker.stop()
         if worker.is_batch:
             for row, item in enumerate(self.items):
@@ -2239,10 +2529,10 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
 
-    def open_settings(self) -> None:
+    def open_settings(self, _checked: bool = False, *, initial_page: int = 0) -> None:
         from app.settings import SettingsDialog
 
-        dialog = SettingsDialog(self)
+        dialog = SettingsDialog(self, initial_page=initial_page)
         if dialog.exec():
             current_language = str(load_key_or("whisper.language", "auto") or "auto")
             idx = self.source_language.findData(current_language)
@@ -2265,6 +2555,7 @@ class MainWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, event):  # noqa: N802
+        self._close_balance_dialog()
         if getattr(self, "_close_ready", False):
             _detach_running_thread(getattr(self, "worker", None))
             _detach_running_thread(getattr(self, "duration_worker", None))

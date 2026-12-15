@@ -42,6 +42,7 @@ from core import subtitle_limits
 from core import subtitle_split
 from core.prompts_storage import get_polish_prompt, get_polish_audit_prompt
 from core.subtitle_limits import resolve_limits
+from core.task_runner import InsufficientBalanceError, StopTask
 import easy_util as eu
 from rich.console import Console
 from rich.panel import Panel
@@ -121,6 +122,8 @@ def _audit_info_changes(pairs: Sequence[Tuple[int, str, str]], stats: Dict[str, 
 
     try:
         data = ask_gpt(prompt, response_json=True, valid_def=valid_audit, log_title='polish_audit')
+    except (StopTask, InsufficientBalanceError):
+        raise
     except Exception as exc:  # noqa: BLE001 - 审校不可用不能变成"整批丢词"
         console.print(f"[yellow]⚠️ 润色审校不可用（{type(exc).__name__}），本批改动按原样保留[/yellow]")
         stats['audit_failed'] += 1
@@ -170,6 +173,8 @@ def _process_polish_batch(batch_index: int, index_group: Sequence[int],
         parsed = _parse_polish_response(data, tuple(i for i, _, _ in rows))
         if parsed is None:
             raise ValueError("响应行数与输入的 id 对不上")
+    except (StopTask, InsufficientBalanceError):
+        raise
     except Exception as exc:  # noqa: BLE001 - 一批失败只影响这一批
         batch_stats['failed_batches'] = 1
         console.print(f"[yellow]⚠️ 第 {batch_index} 批润色不可用（{type(exc).__name__}），"

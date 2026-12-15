@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tests" / "qt_smoke_cases.py"
 EXPECTED = ("OK window", "OK estimate-columns", "OK queue", "OK done-summary",
-            "OK skipped", "OK pause-stop", "OK cost", "OK skip-srt",
+            "OK skipped", "OK pause-stop", "OK balance", "OK cost", "OK skip-srt",
             "OK models", "OK settings", "OK dubbing-settings", "OK colab-settings",
             "OK ui-responsiveness", "OK single-instance", "DONE")
 #: 0 正常；其余是 PySide6 退出阶段已知崩溃码（0xC0000409 / 0xC0000005，有符号/无符号两种表示）

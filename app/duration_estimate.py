@@ -776,7 +776,7 @@ def backfill_from_results(
     for archive in entries:
         if cancel_event is not None and cancel_event.is_set():
             break
-        if not archive.is_dir() or archive.name.endswith("_failed"):
+        if not archive.is_dir() or archive.name.endswith(("_failed", "_skipped", "_asr")):
             continue
         metadata_path = archive / "details" / "task.json"
         if not metadata_path.is_file():

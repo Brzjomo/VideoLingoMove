@@ -25,6 +25,7 @@ class TestDefaultConfig(unittest.TestCase):
         self.assertEqual(data["subtitle"]["copy_to_source_which"], "trans")
         self.assertTrue(data["subtitle"].get("skip_if_source_has_subtitle"))
         self.assertTrue(data["translation"]["utterance_mode"])
+        self.assertEqual(data["api"]["on_insufficient_balance"], "pause")
         self.assertTrue(data["dubbing"]["enabled"])
         self.assertEqual(str(data["resolution"]), "0x0")
 

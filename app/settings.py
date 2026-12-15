@@ -357,6 +357,28 @@ class SettingsDialog(QDialog):
             self.utterance_mode, utterance_hint,
         ):
             strategy_layout.addWidget(widget)
+
+        balance_label = QLabel("余额不足时")
+        self.balance_action = QComboBox()
+        self.balance_action.addItem("提醒并暂停全部任务", "pause")
+        self.balance_action.addItem("跳过翻译，继续完成 ASR", "asr_only")
+        cur_balance_action = str(
+            load_key_or("api.on_insufficient_balance", "pause") or "pause"
+        ).strip().lower()
+        idx = self.balance_action.findData(cur_balance_action)
+        self.balance_action.setCurrentIndex(idx if idx >= 0 else 0)
+        self.balance_action.setToolTip(
+            "遇到 402/余额不足时：默认提醒并暂停队列；"
+            "也可选择跳过 LLM 与配音，继续把剩余视频的本地 ASR 缓存跑完"
+        )
+        balance_hint = QLabel("仅做 ASR 会写入本地缓存，充值后点「开始」可直接续跑翻译")
+        balance_hint.setStyleSheet("color: gray;")
+        balance_hint.setWordWrap(True)
+        strategy_layout.addSpacing(4)
+        strategy_layout.addWidget(balance_label)
+        strategy_layout.addWidget(self.balance_action)
+        strategy_layout.addWidget(balance_hint)
+
         strategy_layout.addStretch(1)
         top_row.addWidget(strategy_box, 2)
         layout.addLayout(top_row)
@@ -871,6 +893,7 @@ class SettingsDialog(QDialog):
             "api.model": self.api_model.text().strip(),
             "api.max_tokens": int(self.api_max_tokens.value()),
             "api.max_workers": int(self.api_workers.value()),
+            "api.on_insufficient_balance": self.balance_action.currentData() or "pause",
             "output.results_dir": self.results_dir.text().strip() or "./results",
         }
         updates.update(self.dubbing_panel.collect_updates())

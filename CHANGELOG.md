@@ -1,5 +1,25 @@
 # 更新日志
 
+## v4.3.44 — 2026-12-15
+
+新增 LLM 账户余额不足（HTTP 402 / 配额耗尽）检测、零重试快速熔断、队列自动暂停与「仅做 ASR 缓存续跑」机制，避免余额不足时反复报错、浪费重试或把任务误标为「失败」。
+
+- **余额不足识别、零重试快失败与并发熔断**：
+  - `core/task_runner.py` 新增 `InsufficientBalanceError` 与 `TaskRunner` 终态 `"insufficient_balance"`，新增 `signal_balance_error()` / `check_balance_abort()`（并在 `check_cancel()` 中检查），使高并发线程池内其余请求立即熔断。
+  - `core/ask_gpt.py` 新增 `is_insufficient_balance_error()` 与 `format_balance_error_detail()`，识别 HTTP 402、`insufficient_balance_error`、`insufficient_quota`、`account_overdue` 及常见中英文余额不足/欠费报错（严格排除普通 429 限流、401/500/超时）；命中后跳过重试与退避等待并立即抛出 `InsufficientBalanceError`。
+  - 更新 `core/utterance_mode.py`、`core/step4_2_translate_all.py`、`core/step5_splitforsub.py`、`core/step5_2_polish_subs.py`、`core/subtitle_trim.py`，透传 `InsufficientBalanceError` 与 `StopTask` 并取消未开始的并发 future，不再拆批重试或降级吞异常。
+- **非失败归档与仅 ASR 模式**：
+  - `app/engine.py` 的 `TaskResult` 新增 `insufficient_balance`、`asr_only`、`asr_completed` 字段，`build_steps(..., asr_only=True)` 支持只跑本地 `step2_asr.transcribe` 写入 `.cache/asr`。
+  - 余额不足与仅完成 ASR 的任务归档至 `results/<视频名>_asr/`（不生成 `*_failed`），完整成功后不复用 `_asr` 并自动清理旧的 `<视频名>_asr`；`app/duration_estimate.py` 回溯历史时自动忽略 `_failed` / `_skipped` / `_asr`。
+- **专属队列状态、提醒弹窗、默认暂停与设置页策略**：
+  - `app/task_queue.py` 新增 `WAITING_BALANCE`（「余额不足」）与 `ASR_ONLY`（「仅完成ASR」）状态及持久化；启动加载队列时自动把旧版因 402 / `insufficient_balance_error` 标记为「失败」的记录迁移为「余额不足」。
+  - `config.example.yaml` 与 `app/settings.py`（「大模型与计费」）新增 `api.on_insufficient_balance` 设置：默认 `pause`（提醒并暂停全部任务），可选 `asr_only`（跳过翻译与配音，继续完成本地 ASR 缓存）。
+  - `app/main.py` 在触发余额不足时立刻释放/标空闲 Colab 与本地配音池、闪烁任务栏并弹出非模态提醒窗：默认暂停整批队列（支持充值/换 Key 后点「继续」原地续跑，或在弹窗切换「继续仅做 ASR」）；充值后点「开始」可直接续跑「余额不足」和「仅完成ASR」项并命中 `.cache/asr` 跳过转录直奔翻译。
+- **回归测试与文档**：
+  - 新增 `tests/test_insufficient_balance.py`，并扩展 `tests/qt_smoke_cases.py`（`balance_case` 与 `settings_case`）、`tests/test_qt_ui.py`、`tests/test_default_config.py` 与 `devdocs/04-interfaces/04-原生队列与入队规则.md`。
+
+---
+
 ## v4.3.43 — 2026-12-15
 
 修复 VideoLingo 主进程在 ASR 阶段结束后残留约 6–7 GB 显存未释放导致本地配音少开 worker 的问题，并新增主进程显存自动检测回收与「极低显存预留」设置。

@@ -7,6 +7,8 @@ api:
   # 单次输出上限：DeepSeek 默认 4096，两段式翻译容易截断；8K 适配 flash/chat
   max_tokens: 8192
   max_workers: 8
+  # LLM 账户余额不足时的默认处理：pause（提醒并暂停全部任务）| asr_only（跳过翻译与配音，继续完成本地 ASR）
+  on_insufficient_balance: pause
 deepseek_api:
   key: 'YOUR_DEEPSEEK_API_KEY'
   base_url: 'https://api.deepseek.com'
@@ -309,3 +311,5 @@ local:
   # 单次输出上限：DeepSeek 默认 4096，两段式翻译容易截断；8K 适配 flash/chat
   max_tokens: 8192
   max_workers: 8
+  # LLM 账户余额不足时的默认处理：pause（提醒并暂停全部任务）| asr_only（跳过翻译与配音，继续完成本地 ASR）
+  on_insufficient_balance: pause

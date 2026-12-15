@@ -15,6 +15,7 @@ from core import subtitle_limits
 from core import subtitle_split
 from core.subtitle_limits import resolve_limits, normalize_language
 from core.workers import local_workers
+from core.task_runner import InsufficientBalanceError, StopTask
 import easy_util as eu
 from rich.panel import Panel
 from rich.console import Console
@@ -392,6 +393,8 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
                 split_src = split_sentence(src_lines[i], num_parts=2).strip()
                 try:
                     src_parts, tr_parts, tr_remerged = align_subs(src_lines[i], tr_lines[i], split_src)
+                except (StopTask, InsufficientBalanceError):
+                    raise
                 except Exception as exc:  # noqa: BLE001 - 对齐不可用就降级，别让整行丢内容
                     # LLM 对齐连续校验失败/网络失败 → 退回**机械等分**：拼接一定等于原译文、
                     # 无重复、无漏词、无碎片；代价只是那一条的切点不如 LLM 精修漂亮。
@@ -403,6 +406,8 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
                     _bump_align_stat("fallback", f"第 {i} 行 {type(exc).__name__}")
                     console.print(f"[yellow]⚠️ 第 {i} 行 LLM 对齐不可用（{type(exc).__name__}），"
                                   f"已退回机械等分切分[/yellow]")
+        except (StopTask, InsufficientBalanceError):
+            raise
         except Exception as e:
             # 单行切分失败不应该让整批静默失败：记录告警并保留原始行
             console.print(f"[yellow]⚠️ 第 {i} 行切分失败（保留原行）: {type(e).__name__}: {e}[/yellow]")
@@ -418,9 +423,15 @@ def split_align_subs(src_lines: List[str], tr_lines: List[str],
         remerged_tr_lines[i] = tr_remerged
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=local_workers()) as executor:
-        # 必须消费 map 的返回值：executor.map 是惰性的，不迭代就不会取回结果，
-        # 工作线程里的异常会被完全吞掉（见 devdocs 已知问题 P3-6）。
-        list(executor.map(process, to_split))
+        futures = [executor.submit(process, i) for i in to_split]
+        try:
+            for future in futures:
+                eu.check_cancel()
+                future.result()
+        except BaseException:
+            for pending in futures:
+                pending.cancel()
+            raise
     
     # Flatten `src_lines` and `tr_lines`
     src_lines = [item for sublist in src_lines for item in (sublist if isinstance(sublist, list) else [sublist])]

@@ -39,6 +39,10 @@ class TaskResult:
     video: str = ""
     #: 没有可处理内容（纯音乐/静音）而主动跳过；不是失败
     skipped: bool = False
+    #: 因 LLM 余额不足中断/仅完成 ASR；不是任务自身失败
+    insufficient_balance: bool = False
+    asr_only: bool = False
+    asr_completed: bool = False
     # 时长估算用（v4.3.25）：媒体时长、原文字幕字数、配音步骤实际耗时、各步骤耗时
     duration: float = 0.0
     chars: int = 0
@@ -68,6 +72,12 @@ class TaskResult:
         }
         if self.asr_cache_hit:
             payload["asr_cache_hit"] = True
+        if self.insufficient_balance:
+            payload["insufficient_balance"] = True
+        if self.asr_only:
+            payload["asr_only"] = True
+        if self.asr_completed:
+            payload["asr_completed"] = True
         if self.dubbing_telemetry:
             payload["dubbing_telemetry"] = dict(self.dubbing_telemetry)
         return payload
@@ -154,16 +164,20 @@ def _burn_enabled() -> bool:
     return str(load_key_or("resolution", "0x0")) != "0x0"
 
 
-def build_steps(log: Optional[Callable[[str], None]] = None
+def build_steps(log: Optional[Callable[[str], None]] = None,
+                *, asr_only: bool = False
                 ) -> List[Tuple[str, Callable[[], None]]]:
     """按当前 config 拼步骤；函数在调用时才 import（避免 GUI 启动即加载 torch）。
 
     ``log`` 会传给需要把过程写进任务日志的步骤（配音）。其它步骤目前只用
     ``print``，在 pythonw 下会丢；配音这类“长且容易失败”的步骤必须留痕，
     否则失败时 results/<视频>/details/run.log 里只剩两行。
+    ``asr_only=True`` 时只执行本地 ASR（写入本地缓存），跳过后续所有 LLM 翻译与配音步骤。
     """
     log = log or print
     import core.step2_asr as step2
+    if asr_only:
+        return [("转录（ASR）", step2.transcribe)]
     import core.step3_1_spacy_split as step3_1
     import core.step3_2_splitbymeaning as step3_2
     import core.step4_1_summarize as step4_1
@@ -227,6 +241,9 @@ def _direct_write_source() -> bool:
             and bool(load_key_or("dubbing.overwrite_source", False)))
 
 
+_SPECIAL_ARCHIVE_SUFFIXES = ("_failed", "_skipped", "_asr")
+
+
 def _result_target(base: str) -> Path:
     """重复处理同一视频时复用最近的结果目录（含旧的 <名>_时间戳），不新建。"""
     root = results_root()
@@ -234,25 +251,29 @@ def _result_target(base: str) -> Path:
     candidates = []
     if preferred.exists():
         candidates.append(preferred)
+    exclude = () if base.endswith(_SPECIAL_ARCHIVE_SUFFIXES) else _SPECIAL_ARCHIVE_SUFFIXES
     candidates.extend(path for path in root.glob(f"{glob_escape(base)}_*")
-                      if path.is_dir() and not path.name.endswith("_failed"))
+                      if path.is_dir() and not (exclude and path.name.endswith(exclude)))
     if candidates:
         return max(candidates, key=lambda path: path.stat().st_mtime)
     return preferred
 
 
 def archive_results(source: Path, result: TaskResult, workspace: str = "output",
-                    failed: bool = False, skipped: bool = False) -> Path:
+                    failed: bool = False, skipped: bool = False,
+                    asr_only: bool = False) -> Path:
     """把 workdir 的产物复制到 `results/<视频名>/`，重名时加时间后缀。
 
     失败/停止的任务也归档（`_failed` 后缀），否则 output/ 会被下一条任务清空，
     用户连排查用的 srt/xlsx/日志都拿不到。没有语音而跳过的用 `_skipped`，
-    与真正的失败区分开。
+    仅完成 ASR / 余额不足中断的用 `_asr`，与真正的失败区分开。
     """
     work = Path(workspace)
     base = sanitize_name(Path(source).stem)
     if skipped:
         base += "_skipped"
+    elif asr_only:
+        base += "_asr"
     elif failed:
         base += "_failed"
     target = _result_target(base)
@@ -286,6 +307,10 @@ def archive_results(source: Path, result: TaskResult, workspace: str = "output",
     payload = result.as_dict()
     payload["video_stored"] = not skip_video
     metadata.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not failed and not skipped and not asr_only:
+        stale_asr = results_root() / f"{sanitize_name(Path(source).stem)}_asr"
+        if stale_asr.is_dir() and not _is_within(Path(source).resolve(), stale_asr.resolve()):
+            shutil.rmtree(stale_asr, ignore_errors=True)
     return target
 
 
@@ -577,6 +602,7 @@ def run_task(
     on_runner=None,
     workspace: str = "output",
     archive: bool = True,
+    asr_only: bool = False,
 ) -> TaskResult:
     """跑完一个视频（阻塞，直到完成/停止/失败）。GUI 在后台线程里调用它。
 
@@ -664,15 +690,20 @@ def run_task(
             return
 
     try:
-        steps = build_steps(log)
+        steps = build_steps(log, asr_only=asr_only)
+        asr_done = {"ok": False}
 
         def timed(label: str, func):
             def wrapped():
                 step_started = time.time()
+                succeeded = False
                 try:
                     func()
+                    succeeded = True
                 finally:
                     result.step_seconds[label] = time.time() - step_started
+                    if succeeded and "转录" in str(label):
+                        asr_done["ok"] = True
                     maybe_report_text()
 
             return wrapped
@@ -694,15 +725,32 @@ def run_task(
         runner.wait(timeout=5)
 
         if runner.state == "completed":
-            result.ok = True
-            if progress is not None:
-                progress(1.0, "完成")
+            if asr_only:
+                result.ok = False
+                result.asr_only = True
+                result.asr_completed = True
+                result.error = (
+                    "LLM 账户余额不足，仅完成 ASR 并已写入本地缓存；充值后点「开始」继续翻译"
+                )
+                if progress is not None:
+                    progress(0.25, "仅完成ASR")
+            else:
+                result.ok = True
+                if progress is not None:
+                    progress(1.0, "完成")
         elif runner.state == "skipped":
             result.skipped = True
             result.error = runner.skip_reason or "没有可处理的内容，已跳过"
             result.error_step = runner.current_label or ""
             if progress is not None:
                 progress(1.0, "已跳过")
+        elif runner.state == "insufficient_balance":
+            result.insufficient_balance = True
+            result.asr_completed = bool(asr_done["ok"])
+            result.error = runner.balance_error or runner.error_msg or "LLM API 账户余额不足"
+            result.error_step = runner.current_label or ""
+            if progress is not None:
+                progress(0.25 if result.asr_completed else 0.0, "余额不足")
         elif runner.state == "stopped":
             result.error = "已停止"
             result.error_step = runner.current_label or ""
@@ -779,10 +827,12 @@ def run_task(
 
     if archive and prepared:
         try:
+            asr_archived = bool(result.asr_only or result.insufficient_balance)
             result.result_dir = str(archive_results(
                 source, result, workspace=workspace,
-                failed=not result.ok and not result.skipped,
-                skipped=result.skipped))
+                failed=not result.ok and not result.skipped and not asr_archived,
+                skipped=result.skipped,
+                asr_only=asr_archived))
             log(f"产物已归档：{result.result_dir}")
         except Exception as error:  # noqa: BLE001
             log(f"归档失败：{type(error).__name__}: {error}")
@@ -825,6 +875,11 @@ def run_task(
         log(f"完成：{source.name}（{_format_elapsed(result.seconds)}，约 {result.amount:.3f} 元）")
     elif result.skipped:
         log(f"跳过：{source.name}（{result.error}）")
+    elif result.insufficient_balance:
+        asr_note = "（ASR 已缓存，充值后可跳过转录直接翻译）" if result.asr_completed else ""
+        log(f"余额不足暂停：{source.name}：{result.error}{asr_note}")
+    elif result.asr_only:
+        log(f"仅完成ASR：{source.name}（已写入本地缓存，充值后点「开始」继续翻译）")
     else:
         log(f"失败：{source.name}：{result.error}")
     _cleanup_staging(workspace)

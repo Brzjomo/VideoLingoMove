@@ -9,6 +9,7 @@ from core.ask_gpt import ask_gpt
 from core.prompts_storage import get_subtitle_trim_prompt
 from core.config_utils import load_key
 from core.estimate_duration import init_estimator, estimate_duration
+from core.task_runner import InsufficientBalanceError, StopTask
 
 console = Console()
 ESTIMATOR = None
@@ -48,6 +49,8 @@ def check_len_then_trim(text, duration):
         try:
             response = ask_gpt(prompt, response_json=True, log_title='subtitle_trim', valid_def=valid_trim)
             shortened_text = response['result']
+        except (StopTask, InsufficientBalanceError):
+            raise
         except Exception:
             rprint("[bold red]🚫 AI refused to answer due to sensitivity, so manually remove punctuation[/bold red]")
             shortened_text = re.sub(r'[,.!?;:，。！？；：]', ' ', text).strip()

@@ -8,6 +8,7 @@ import time
 import easy_util as eu
 from requests.exceptions import RequestException
 from core.config_utils import load_key, load_key_or
+from core.task_runner import InsufficientBalanceError, TaskRunner
 
 LOG_FOLDER = 'output/gpt_log'
 LOCK = Lock()
@@ -40,6 +41,138 @@ def fix_base_url(base_url: str) -> str:
 
 def _is_no_log(log_title):
     return log_title in NO_LOG_TITLES
+
+
+_BALANCE_ERROR_CODES = frozenset({
+    "insufficient_balance",
+    "insufficient_balance_error",
+    "insufficient_quota",
+    "exceeded_current_quota_error",
+    "billing_not_active",
+    "account_overdue",
+    "accountoverdueerror",
+    "arrearage",
+    "balance_not_enough",
+    "quota_not_enough",
+    "payment_required",
+})
+
+_BALANCE_ERROR_PHRASES = (
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficient quota",
+    "insufficient_quota",
+    "insufficient credits",
+    "exceeded your current quota",
+    "credit balance is too low",
+    "out of credits",
+    "billing hard limit",
+    "account is overdue",
+    "payment required",
+    "余额不足",
+    "账户余额不足",
+    "账户已欠费",
+    "账号欠费",
+    "无可用资源包",
+)
+
+
+def _extract_error_fields(error: BaseException):
+    """提取单层异常上的 HTTP 状态码、错误 code/type 集合与文本消息列表。"""
+    status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        response = getattr(error, "response", None)
+        status_code = getattr(response, "status_code", None)
+
+    codes = []
+    messages = []
+
+    for attr in ("code", "type"):
+        val = getattr(error, attr, None)
+        if isinstance(val, str) and val.strip():
+            codes.append(val.strip().lower())
+
+    msg_attr = getattr(error, "message", None)
+    if isinstance(msg_attr, str) and msg_attr.strip():
+        messages.append(msg_attr.strip())
+
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        containers = [body]
+        nested = body.get("error")
+        if isinstance(nested, dict):
+            containers.append(nested)
+        for container in containers:
+            for key in ("code", "type"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    codes.append(val.strip().lower())
+            msg = container.get("message")
+            if isinstance(msg, str) and msg.strip():
+                messages.append(msg.strip())
+
+    raw_text = str(error or "").strip()
+    if raw_text:
+        messages.append(raw_text)
+
+    return status_code, codes, messages
+
+
+def is_insufficient_balance_error(error: BaseException) -> bool:
+    """判断异常是否属于 LLM 账户余额不足 / 配额耗尽（普通 429 限流不计入）。"""
+    cur: BaseException | None = error
+    visited: set[int] = set()
+    for _ in range(4):
+        if cur is None or id(cur) in visited:
+            break
+        visited.add(id(cur))
+        if isinstance(cur, InsufficientBalanceError):
+            return True
+        status_code, codes, messages = _extract_error_fields(cur)
+        if status_code == 402:
+            return True
+        if any(code in _BALANCE_ERROR_CODES for code in codes):
+            return True
+        combined = " ".join(messages).lower()
+        if any(phrase in combined for phrase in _BALANCE_ERROR_PHRASES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def format_balance_error_detail(error: BaseException) -> str:
+    """生成简短、适合 UI 与日志展示的余额不足说明。"""
+    if isinstance(error, InsufficientBalanceError):
+        text = str(error or "").strip()
+        if text:
+            return text
+
+    status_code = None
+    picked_msg = ""
+    cur: BaseException | None = error
+    visited: set[int] = set()
+    for _ in range(4):
+        if cur is None or id(cur) in visited:
+            break
+        visited.add(id(cur))
+        code, _codes, messages = _extract_error_fields(cur)
+        if status_code is None and code is not None:
+            status_code = code
+        if not picked_msg and messages:
+            picked_msg = messages[0]
+        cur = cur.__cause__ or cur.__context__
+
+    picked_msg = " ".join(picked_msg.split())
+    if len(picked_msg) > 160:
+        picked_msg = picked_msg[:157] + "..."
+
+    if status_code is not None and picked_msg:
+        return f"LLM API 账户余额不足（HTTP {status_code}: {picked_msg}）"
+    if status_code is not None:
+        return f"LLM API 账户余额不足（HTTP {status_code}）"
+    if picked_msg:
+        return f"LLM API 账户余额不足（{picked_msg}）"
+    return "LLM API 账户余额不足"
 
 
 def _retry_delay(attempt: int, error) -> float:
@@ -140,6 +273,8 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
     if history_response is not None and history_response is not False:
         return history_response
 
+    TaskRunner.check_balance_abort()
+
     if not api_set["key"]:
         raise ValueError("API_KEY is missing")
 
@@ -153,6 +288,7 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
     last_error = None
 
     for attempt in range(max_retries):
+        TaskRunner.check_balance_abort()
         # 失败重试时，把上一次的真实失败原因回注给模型，否则重试等于原样再问一遍
         if attempt > 0 and last_error is not None:
             if response_json:
@@ -181,6 +317,10 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
                 completion_args["extra_body"] = extra_body
             response = client.chat.completions.create(**completion_args)
         except RequestException as e:
+            if is_insufficient_balance_error(e):
+                detail = format_balance_error_detail(e)
+                TaskRunner.signal_balance_error(detail)
+                raise InsufficientBalanceError(detail) from e
             last_error = f"网络请求失败: {e}"
             if attempt < max_retries - 1:
                 delay = _retry_delay(attempt, e)
@@ -189,6 +329,10 @@ def ask_gpt(prompt, response_json=True, valid_def=None, log_title='default', use
                 continue
             raise Exception(f"Still failed after {max_retries} attempts: {e}") from e
         except Exception as e:
+            if is_insufficient_balance_error(e):
+                detail = format_balance_error_detail(e)
+                TaskRunner.signal_balance_error(detail)
+                raise InsufficientBalanceError(detail) from e
             last_error = f"调用失败: {e}"
             if attempt < max_retries - 1:
                 delay = _retry_delay(attempt, e)

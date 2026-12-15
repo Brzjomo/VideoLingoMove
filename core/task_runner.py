@@ -7,7 +7,7 @@ core/ 下，`st_components/task_runner.py` 只是兼容垫片。
     runner = TaskRunner.get(st.session_state)
     runner.start([("转录", step2_asr.transcribe), ...])
     runner.pause() / runner.resume() / runner.stop()
-    runner.state  # idle | running | paused | stopped | completed | error | skipped
+    runner.state  # idle | running | paused | stopped | completed | error | skipped | insufficient_balance
 
 为什么需要它：早期是在界面线程里同步跑整条流程，唯一的
 "中止"手段是杀掉服务进程。长视频的 Whisper 识别与多轮翻译动辄十几分钟，
@@ -35,17 +35,27 @@ class SkipTask(Exception):
     """
 
 
+class InsufficientBalanceError(Exception):
+    """LLM API 账户余额不足或配额耗尽时抛出。
+
+    与普通异常不同：这不是任务自身失败，继续重试只会白白触发更多报错；
+    任务执行器应标记为 `insufficient_balance`，由上层提醒用户并暂停队列
+    或切换到「仅完成 ASR」模式。
+    """
+
+
 @dataclass
 class TaskRunner:
     """在后台线程里顺序执行多个步骤，并支持暂停/停止。"""
 
     # 对外只读状态
-    state: str = "idle"  # idle | running | paused | stopped | completed | error | skipped
+    state: str = "idle"  # idle | running | paused | stopped | completed | error | skipped | insufficient_balance
     current_step: int = -1  # 0 起，-1 表示尚未开始
     total_steps: int = 0
     current_label: str = ""
     error_msg: str = ""
     skip_reason: str = ""
+    balance_error: str = ""
     #: 当前步骤内部的进度（0~1）；长步骤（配音）会按 TTS 组数上报，None 表示未知
     subprogress: Optional[float] = None
     subprogress_meta: dict = field(default_factory=dict)
@@ -61,6 +71,7 @@ class TaskRunner:
     _steps: List[Tuple[str, Callable]] = field(default_factory=list)
     _started: bool = False
     _resume_count: int = 0
+    _balance_abort_msg: Optional[str] = None
 
     # 类级指针，让 core 里的长循环无需持有 runner 引用即可调用
     # TaskRunner.check_cancel()。只在 start() 起的后台线程内有意义。
@@ -85,6 +96,24 @@ class TaskRunner:
         runner._pause_event.wait()
         if runner._stop_event.is_set():
             raise StopTask()
+        if runner._balance_abort_msg:
+            raise InsufficientBalanceError(runner._balance_abort_msg)
+
+    @classmethod
+    def signal_balance_error(cls, message: str) -> None:
+        """通知同一活跃任务内的并发线程：LLM 余额已耗尽，立即熔断后续调用。"""
+        runner = cls._current
+        if runner is None:
+            return
+        if not runner._balance_abort_msg:
+            runner._balance_abort_msg = str(message or "LLM API 账户余额不足")
+
+    @classmethod
+    def check_balance_abort(cls) -> None:
+        """若当前任务已触发余额不足熔断，立即抛出 InsufficientBalanceError。"""
+        runner = cls._current
+        if runner is not None and runner._balance_abort_msg:
+            raise InsufficientBalanceError(runner._balance_abort_msg)
 
     # ------ 每个 session_state 一个单例 ------
 
@@ -157,6 +186,7 @@ class TaskRunner:
         self.current_label = ""
         self.error_msg = ""
         self.skip_reason = ""
+        self.balance_error = ""
         self.subprogress = None
         self.subprogress_meta = {}
         self.step_started_at = 0.0
@@ -164,6 +194,7 @@ class TaskRunner:
         self._step_pause_started = 0.0
         self.paused_for_review = False
         self._resume_count = 0
+        self._balance_abort_msg = None
         self._stop_event.clear()
         if start_paused:
             self._pause_event.clear()
@@ -225,6 +256,7 @@ class TaskRunner:
             self.current_label = ""
             self.error_msg = ""
             self.skip_reason = ""
+            self.balance_error = ""
             self.subprogress = None
             self.subprogress_meta = {}
             self.step_started_at = 0.0
@@ -235,6 +267,7 @@ class TaskRunner:
             self._thread = None
             self._started = False
             self._resume_count = 0
+            self._balance_abort_msg = None
             self._stop_event.clear()
             self._pause_event.set()
 
@@ -246,7 +279,9 @@ class TaskRunner:
 
     @property
     def is_done(self) -> bool:
-        return self.state in ("completed", "stopped", "error", "skipped")
+        return self.state in (
+            "completed", "stopped", "error", "skipped", "insufficient_balance"
+        )
 
     @property
     def progress(self) -> float:
@@ -305,6 +340,11 @@ class TaskRunner:
         except SkipTask as e:
             self.skip_reason = str(e) or "没有可处理的内容"
             self.state = "skipped"
+        except InsufficientBalanceError as e:
+            self.balance_error = str(e) or "LLM API 账户余额不足"
+            self.error_msg = self.balance_error
+            self.state = "insufficient_balance"
+            print(f"⚠️ {self.balance_error}")
         except Exception as e:
             self.error_msg = f"{type(e).__name__}: {e}"
             self.state = "error"

@@ -162,6 +162,9 @@ def main() -> int:
         assert dialog.skip_with_subtitle.isChecked()
         dialog.skip_with_subtitle.setChecked(False)
         assert hasattr(dialog, "utterance_mode")
+        assert hasattr(dialog, "balance_action")
+        assert dialog.balance_action.currentData() in ("pause", "asr_only")
+        dialog.balance_action.setCurrentIndex(dialog.balance_action.findData("asr_only"))
         assert hasattr(dialog, "dubbing") and hasattr(dialog, "dubbing_panel")
         assert hasattr(dialog, "colab_panel")
         dialog.dubbing.setChecked(True)
@@ -197,6 +200,7 @@ def main() -> int:
         assert saved["asr.qwen_batch_size"] == 8, saved
         assert saved["asr.qwen_cuda_graph"] is False, saved
         assert saved["asr.qwen_window_seconds"] == 30, saved
+        assert saved["api.on_insufficient_balance"] == "asr_only", saved
         dialog.close()
 
     def colab_settings_case():
@@ -780,12 +784,162 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def balance_case():
+        """余额不足（402）：默认暂停队列、支持「继续」续跑或切换「仅做 ASR」、支持设置默认仅做 ASR。"""
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app import engine
+        from app.main import MainWindow
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                for name in ("a.mp4", "b.mp4"):
+                    (videos / name).write_bytes(b"x")
+
+                # 场景 1：pause 模式 → a.mp4 余额不足暂停全部任务 → 点「继续」后恢复并全部完成
+                queue_mod.QUEUE_PATH = str(Path(tmp) / "state1" / "queue.json")
+                window = MainWindow()
+                window.add_paths([str(videos)])
+                seen_1 = []
+                first_402 = {"triggered": False}
+
+                def fake_task_pause(path, progress=None, log=None, on_runner=None,
+                                    on_text=None, asr_only=False):
+                    name = Path(path).name
+                    seen_1.append((name, asr_only))
+                    if name == "a.mp4" and not first_402["triggered"]:
+                        first_402["triggered"] = True
+                        return engine.TaskResult(
+                            source=str(path), video=name,
+                            insufficient_balance=True, asr_completed=True,
+                            error="LLM API 账户余额不足（HTTP 402: Insufficient Balance）",
+                            seconds=1.0,
+                        )
+                    return engine.TaskResult(
+                        source=str(path), video=name, ok=True, seconds=1.0,
+                    )
+
+                with mock.patch("app.engine.run_task", side_effect=fake_task_pause), \
+                     mock.patch("app.main.load_key_or",
+                                side_effect=lambda k, d=None: "pause"
+                                if k == "api.on_insufficient_balance" else d):
+                    window.start_queue()
+                    assert pump_until(
+                        lambda: window.items[0].status == queue_mod.WAITING_BALANCE
+                        and window.worker is not None and window.worker.paused
+                        and window.items[1].status == queue_mod.PAUSED
+                        and window._balance_dialog is not None
+                    ), ([i.status for i in window.items], getattr(window.worker, "paused", None))
+                    assert window.btn_pause.text() == "继续", window.btn_pause.text()
+                    assert seen_1 == [("a.mp4", False)], seen_1
+                    # 充值/换 Key 后点「继续」：先重试 a.mp4 再跑 b.mp4
+                    window.toggle_pause()
+                    assert pump_until(
+                        lambda: window.worker is not None and not window.worker.isRunning()
+                        and [i.status for i in window.items] == [queue_mod.DONE, queue_mod.DONE]
+                    ), [i.status for i in window.items]
+                    assert seen_1 == [("a.mp4", False), ("a.mp4", False), ("b.mp4", False)], seen_1
+                window.close()
+
+                # 场景 2：pause 模式中点「继续仅做 ASR」→ a/b 标为「仅完成ASR」→ 点「开始」续跑完成
+                queue_mod.QUEUE_PATH = str(Path(tmp) / "state2" / "queue.json")
+                window2 = MainWindow()
+                window2.add_paths([str(videos)])
+                seen_2 = []
+
+                def fake_task_switch_asr(path, progress=None, log=None, on_runner=None,
+                                         on_text=None, asr_only=False):
+                    name = Path(path).name
+                    seen_2.append((name, asr_only))
+                    if name == "a.mp4" and not asr_only and len(seen_2) == 1:
+                        return engine.TaskResult(
+                            source=str(path), video=name,
+                            insufficient_balance=True, asr_completed=True,
+                            error="HTTP 402: Insufficient Balance", seconds=1.0,
+                        )
+                    if asr_only:
+                        return engine.TaskResult(
+                            source=str(path), video=name,
+                            asr_only=True, asr_completed=True,
+                            error="仅完成 ASR", seconds=1.0,
+                        )
+                    return engine.TaskResult(
+                        source=str(path), video=name, ok=True, seconds=1.0,
+                    )
+
+                with mock.patch("app.engine.run_task", side_effect=fake_task_switch_asr), \
+                     mock.patch("app.main.load_key_or",
+                                side_effect=lambda k, d=None: "pause"
+                                if k == "api.on_insufficient_balance" else d):
+                    window2.start_queue()
+                    assert pump_until(
+                        lambda: window2.items[0].status == queue_mod.WAITING_BALANCE
+                        and window2.worker is not None and window2.worker.paused
+                        and window2._balance_dialog is not None
+                    ), [i.status for i in window2.items]
+                    window2._continue_asr_only_from_alert()
+                    assert pump_until(
+                        lambda: window2.worker is not None and not window2.worker.isRunning()
+                        and [i.status for i in window2.items] == [queue_mod.ASR_ONLY, queue_mod.ASR_ONLY]
+                    ), [i.status for i in window2.items]
+                    assert seen_2 == [("a.mp4", False), ("b.mp4", True)], seen_2
+
+                    # 充值后点「开始」续跑「仅完成ASR」的两项
+                    window2.start_queue()
+                    assert pump_until(
+                        lambda: window2.worker is not None and not window2.worker.isRunning()
+                        and [i.status for i in window2.items] == [queue_mod.DONE, queue_mod.DONE]
+                    ), [i.status for i in window2.items]
+                window2.close()
+
+                # 场景 3：配置为默认 asr_only → 遇 402 不暂停，自动用 asr_only=True 跑完剩余项
+                queue_mod.QUEUE_PATH = str(Path(tmp) / "state3" / "queue.json")
+                window3 = MainWindow()
+                window3.add_paths([str(videos)])
+                seen_3 = []
+
+                def fake_task_auto_asr(path, progress=None, log=None, on_runner=None,
+                                       on_text=None, asr_only=False):
+                    name = Path(path).name
+                    seen_3.append((name, asr_only))
+                    if name == "a.mp4":
+                        return engine.TaskResult(
+                            source=str(path), video=name,
+                            insufficient_balance=True, asr_completed=True,
+                            error="HTTP 402: Insufficient Balance", seconds=1.0,
+                        )
+                    return engine.TaskResult(
+                        source=str(path), video=name,
+                        asr_only=asr_only, asr_completed=True,
+                        error="仅完成 ASR", seconds=1.0,
+                    )
+
+                with mock.patch("app.engine.run_task", side_effect=fake_task_auto_asr), \
+                     mock.patch("app.main.load_key_or",
+                                side_effect=lambda k, d=None: "asr_only"
+                                if k == "api.on_insufficient_balance" else d):
+                    window3.start_queue()
+                    assert pump_until(
+                        lambda: window3.worker is not None and not window3.worker.isRunning()
+                        and [i.status for i in window3.items] == [queue_mod.ASR_ONLY, queue_mod.ASR_ONLY]
+                    ), [i.status for i in window3.items]
+                    assert seen_3 == [("a.mp4", False), ("b.mp4", True)], seen_3
+                window3.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
     ok &= _check("window", window_case)
     ok &= _check("estimate-columns", estimate_columns_case)
     ok &= _check("queue", queue_case)
     ok &= _check("done-summary", done_summary_case)
     ok &= _check("skipped", skipped_case)
     ok &= _check("pause-stop", pause_stop_case)
+    ok &= _check("balance", balance_case)
     ok &= _check("cost", cost_case)
     ok &= _check("skip-srt", skip_srt_case)
     ok &= _check("models", models_case)
