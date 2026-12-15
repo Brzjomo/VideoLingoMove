@@ -933,6 +933,202 @@ def main() -> int:
             finally:
                 queue_mod.QUEUE_PATH = old_path
 
+    def queue_done_log_and_pool_idle_case():
+        """队列全部完成时日志输出“任务队列全部完成”，且暂停/继续不会泄漏 _busy_count。"""
+        import threading
+        import time
+        from unittest import mock
+
+        import app.task_queue as queue_mod
+        from app import engine
+        from app.main import MainWindow
+        from core.dubbing import colab_api, colab_pool, colab_worker, local_pool
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_path = queue_mod.QUEUE_PATH
+            queue_mod.QUEUE_PATH = str(Path(tmp) / "state" / "queue.json")
+            try:
+                cpool = colab_pool.ColabRuntimePool(
+                    account_cache_path=Path(tmp) / "colab_cache.json"
+                )
+                slot = colab_worker.ColabWorkerSlot("colab-1", cpool.client, log=lambda _m: None)
+                slot.runtime = colab_api.ColabRuntime(
+                    runtime_id="ep-q",
+                    endpoint="ep-q",
+                    nbh="nbh",
+                    accelerator="L4",
+                    shape="standard",
+                    variant="GPU",
+                    proxy_url="https://example",
+                    proxy_token="tok",
+                    token_expires_at=time.time() + 3600,
+                )
+                slot.status = "ready"
+                with cpool._lock:  # noqa: SLF001
+                    cpool._slots = [slot]  # noqa: SLF001
+
+                class FakeWarmProvider:
+                    def is_alive(self) -> bool:
+                        return True
+
+                    def close(self, **_kw) -> None:
+                        return None
+
+                lpool = local_pool.LocalRuntimePool()
+                lpool.checkin(("sig",), [FakeWarmProvider()])
+
+                def fake_load_key(key, default=None):
+                    if key == "dubbing.enabled":
+                        return True
+                    if key == "dubbing.execution_mode":
+                        return "hybrid"
+                    if key == "dubbing.colab.idle_release_minutes":
+                        return 5
+                    if key == "dubbing.local_idle_release_minutes":
+                        return 3
+                    return default
+
+                window = MainWindow()
+                videos = Path(tmp) / "videos"
+                videos.mkdir()
+                (videos / "a.mp4").write_bytes(b"x")
+                (videos / "b.mp4").write_bytes(b"x")
+                window.add_paths([str(videos)])
+
+                gates = []
+                calls = []
+                lock = threading.Lock()
+
+                def fake_task(path, progress=None, log=None, on_runner=None, on_text=None):
+                    with lock:
+                        calls.append(Path(path).name)
+                        g = threading.Event()
+                        gates.append(g)
+                    g.wait(10)
+                    return engine.TaskResult(
+                        source=str(path), video=Path(path).name, ok=True, seconds=1.0,
+                    )
+
+                with mock.patch("app.engine.run_task", side_effect=fake_task), \
+                     mock.patch("app.main.load_key_or", side_effect=fake_load_key), \
+                     mock.patch("core.dubbing.colab_pool.load_key_or", side_effect=fake_load_key), \
+                     mock.patch("core.dubbing.local_pool.load_key_or", side_effect=fake_load_key), \
+                     mock.patch("core.dubbing.colab_pool.has_colab_pool", return_value=True), \
+                     mock.patch("core.dubbing.colab_pool.get_colab_pool", return_value=cpool), \
+                     mock.patch("core.dubbing.local_pool.has_local_pool", return_value=True), \
+                     mock.patch("core.dubbing.local_pool.get_local_pool", return_value=lpool):
+                    window.start_queue()
+                    assert pump_until(lambda: calls == ["a.mp4"]), calls
+                    # 途中手动暂停再继续一次，不应导致 _busy_count 翻倍泄漏
+                    window.toggle_pause()
+                    assert window.worker.paused
+                    window.toggle_pause()
+                    assert not window.worker.paused
+                    gates[0].set()
+                    assert pump_until(lambda: calls == ["a.mp4", "b.mp4"]), calls
+                    gates[1].set()
+                    assert pump_until(
+                        lambda: window.worker is not None and not window.worker.isRunning()
+                        and window.btn_start.isEnabled()
+                        and [i.status for i in window.items] == [queue_mod.DONE, queue_mod.DONE]
+                    ), [i.status for i in window.items]
+
+                log_text = window.log_view.toPlainText()
+                assert "任务队列全部完成" in log_text, log_text
+                assert "空闲 5 分钟后自动释放" in log_text, log_text
+                assert "空闲 3 分钟后自动释放显存" in log_text, log_text
+                assert cpool._busy_count == 0, cpool._busy_count  # noqa: SLF001
+                assert lpool._busy_count == 0, lpool._busy_count  # noqa: SLF001
+                cpool._cancel_idle_timer_locked()  # noqa: SLF001
+                lpool._cancel_idle_timer_locked()  # noqa: SLF001
+                window.close()
+            finally:
+                queue_mod.QUEUE_PATH = old_path
+
+    def colab_panel_refresh_and_cleanup_sync_case():
+        """Colab 设置面板：点击刷新同步对账表格；清理残留同步归零上方账号活跃实例数。"""
+        import time
+        from unittest import mock
+
+        from app.colab_settings import ColabSettingsPanel
+        from core.dubbing import colab_api, colab_pool, colab_worker
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cpool = colab_pool.ColabRuntimePool(
+                account_cache_path=Path(tmp) / "colab_cache.json"
+            )
+            stale_rt = colab_api.ColabRuntime(
+                runtime_id="ep-stale",
+                endpoint="ep-stale",
+                nbh="nbh",
+                accelerator="L4",
+                shape="standard",
+                variant="GPU",
+                proxy_url="https://example",
+                proxy_token="tok",
+                token_expires_at=time.time() + 3600,
+            )
+            slot = colab_worker.ColabWorkerSlot("colab-1", cpool.client, log=lambda _m: None)
+            slot.runtime = stale_rt
+            slot.status = "ready"
+            with cpool._lock:  # noqa: SLF001
+                cpool._slots = [slot]  # noqa: SLF001
+
+            # 模拟 ccu-info 滞后仍返回 assignmentsCount=1，而 list_assignments 实时返回空
+            lagged_info = colab_api.ColabAccountInfo(
+                email="user@example.com",
+                subscription_tier="Colab Pro",
+                current_balance=95.0,
+                consumption_rate_hourly=2.73,
+                active_assignments=1,
+                eligible_gpus=["L4", "T4"],
+            )
+            with mock.patch("app.colab_settings.get_colab_pool", return_value=cpool), \
+                 mock.patch("app.colab_settings.load_key_or",
+                            side_effect=lambda key, default=None: default), \
+                 mock.patch.object(cpool.auth, "status",
+                                   return_value={"signed_in": True, "email": "user@example.com", "source": "oauth2"}), \
+                 mock.patch.object(cpool.client, "get_account_info", return_value=lagged_info), \
+                 mock.patch.object(cpool.client, "list_assignments", return_value=[]):
+                panel = ColabSettingsPanel(embedded=True)
+                assert panel.runtime_table.rowCount() == 1, panel.runtime_table.rowCount()
+                panel.refresh_account_async()
+                assert pump_until(
+                    lambda: panel.btn_refresh.isEnabled() and panel.runtime_table.rowCount() == 0
+                ), (panel.btn_refresh.isEnabled(), panel.runtime_table.rowCount())
+                assert "远端活跃实例：0 个" in panel.balance_label.text(), panel.balance_label.text()
+
+                # 再次模拟有 1 个远端未接管残留实例，点击清理后表格清空且上方状态归零
+                remote_item = {
+                    "endpoint": "ep-rem-1",
+                    "accelerator": "L4",
+                    "runtimeProxyInfo": {"url": "https://example", "token": "tok", "tokenExpiresInSeconds": 3600},
+                }
+                with mock.patch.object(cpool.client, "list_assignments", return_value=[remote_item]):
+                    cpool.fetch_account_info(model_variant="0.5b")
+                panel.refresh_runtime_table()
+                assert panel.runtime_table.rowCount() == 1, panel.runtime_table.rowCount()
+                assert "远端活跃实例：1 个" in panel.balance_label.text(), panel.balance_label.text()
+
+                list_calls = {"n": 0}
+
+                def fake_list_assignments():
+                    list_calls["n"] += 1
+                    return [remote_item] if list_calls["n"] == 1 else []
+
+                with mock.patch.object(cpool.client, "list_assignments", side_effect=fake_list_assignments), \
+                     mock.patch.object(cpool.client, "unassign_runtime") as unassign_mock:
+                    panel._cleanup_remote_assignments()  # noqa: SLF001
+                    assert pump_until(
+                        lambda: panel.btn_cleanup_remote.isEnabled()
+                        and not panel._refresh_in_flight  # noqa: SLF001
+                        and panel.runtime_table.rowCount() == 0
+                        and "远端活跃实例：0 个" in panel.balance_label.text()
+                    ), (panel.runtime_table.rowCount(), panel.balance_label.text())
+                    unassign_mock.assert_called_once_with("ep-rem-1")
+                panel.stop_polling()
+                panel.close()
+
     ok &= _check("window", window_case)
     ok &= _check("estimate-columns", estimate_columns_case)
     ok &= _check("queue", queue_case)
@@ -940,6 +1136,8 @@ def main() -> int:
     ok &= _check("skipped", skipped_case)
     ok &= _check("pause-stop", pause_stop_case)
     ok &= _check("balance", balance_case)
+    ok &= _check("queue-done-log-pool-idle", queue_done_log_and_pool_idle_case)
+    ok &= _check("colab-panel-refresh-sync", colab_panel_refresh_and_cleanup_sync_case)
     ok &= _check("cost", cost_case)
     ok &= _check("skip-srt", skip_srt_case)
     ok &= _check("models", models_case)

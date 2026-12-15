@@ -1914,46 +1914,51 @@ def _synthesize_distributed(
                 )
             launch_colab_acquire(is_recovery=True)
 
-    if local_pool is not None:
-        local_pool.mark_busy()
-
-    if use_local_factory:
-        warm_providers = (
-            local_pool.checkout(
-                local_pool_signature,
-                max_count=(max(1, int(local_workers_target)) if local_workers_mode == "fixed" else max_cap),
-            )
-            if (local_pool is not None and local_pool_signature is not None)
-            else []
-        )
-        warm_started = len(warm_providers)
-        if warm_started > 0:
-            emit_log(f"[本地调度] 复用 {warm_started} 个已预热的本地 worker（免重新加载模型与 CUDA Graph）")
-            for wp in warm_providers:
-                spawn_local_worker(forced_id=getattr(wp, "worker_id", None) or None, existing_provider=wp)
-        else:
-            first_id = "local" if (local_workers_mode == "fixed" and local_workers_target <= 1) else "local-1"
-            spawn_local_worker(forced_id=first_id)
-        if local_workers_mode == "auto" or local_workers_target > 1:
-            scaler_thread = threading.Thread(target=run_local_scaler, name="tts-local-scaler", daemon=True)
-            scaler_thread.start()
-    elif use_legacy_local:
-        assert local_provider is not None
-        legacy_retire = threading.Event()
-        local_peak["value"] = 1
-        local_thread = threading.Thread(
-            target=_run_one_local_worker,
-            args=("local", local_provider, legacy_retire, None),
-            name="tts-local",
-            daemon=True,
-        )
-        with threads_lock:
-            threads.append(local_thread)
-        local_thread.start()
-
-    if pool is not None:
-        pool.mark_busy()
+    local_busy_marked = False
+    colab_busy_marked = False
     try:
+        if local_pool is not None:
+            local_pool.mark_busy()
+            local_busy_marked = True
+
+        if use_local_factory:
+            warm_providers = (
+                local_pool.checkout(
+                    local_pool_signature,
+                    max_count=(max(1, int(local_workers_target)) if local_workers_mode == "fixed" else max_cap),
+                )
+                if (local_pool is not None and local_pool_signature is not None)
+                else []
+            )
+            warm_started = len(warm_providers)
+            if warm_started > 0:
+                emit_log(f"[本地调度] 复用 {warm_started} 个已预热的本地 worker（免重新加载模型与 CUDA Graph）")
+                for wp in warm_providers:
+                    spawn_local_worker(forced_id=getattr(wp, "worker_id", None) or None, existing_provider=wp)
+            else:
+                first_id = "local" if (local_workers_mode == "fixed" and local_workers_target <= 1) else "local-1"
+                spawn_local_worker(forced_id=first_id)
+            if local_workers_mode == "auto" or local_workers_target > 1:
+                scaler_thread = threading.Thread(target=run_local_scaler, name="tts-local-scaler", daemon=True)
+                scaler_thread.start()
+        elif use_legacy_local:
+            assert local_provider is not None
+            legacy_retire = threading.Event()
+            local_peak["value"] = 1
+            local_thread = threading.Thread(
+                target=_run_one_local_worker,
+                args=("local", local_provider, legacy_retire, None),
+                name="tts-local",
+                daemon=True,
+            )
+            with threads_lock:
+                threads.append(local_thread)
+            local_thread.start()
+
+        if pool is not None:
+            pool.mark_busy()
+            colab_busy_marked = True
+
         last_resume_count = TaskRunner.current_resume_count()
         if pool is not None and cur_colab_enabled and cur_colab_count > 0:
             launch_colab_acquire(is_recovery=False)
@@ -1985,9 +1990,9 @@ def _synthesize_distributed(
             local_boot_cond.notify_all()
         if scaler_thread is not None and scaler_thread.is_alive():
             scaler_thread.join(timeout=2.0)
-        if pool is not None:
+        if colab_busy_marked and pool is not None:
             pool.mark_idle(log=emit_log)
-        if local_pool is not None:
+        if local_busy_marked and local_pool is not None:
             local_pool.mark_idle(log=emit_log)
 
     if scheduler.fatal_error is not None:

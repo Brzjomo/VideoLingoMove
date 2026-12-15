@@ -138,6 +138,7 @@ class ColabRuntimePool:
                     self._slots = []
                     self._config_signature = None
                     self._remote_assignments = []
+                    self._sync_cached_account_assignments_locked(0)
             else:
                 delay = idle_minutes * 60.0
                 self._idle_deadline = time.time() + delay
@@ -149,6 +150,8 @@ class ColabRuntimePool:
                 return
 
         if immediate_slots:
+            if log:
+                log(f"Colab：队列已完成，正在立即释放 {len(active)} 个实例…")
             t = threading.Thread(
                 target=_release_slots,
                 args=(immediate_slots,),
@@ -232,15 +235,7 @@ class ColabRuntimePool:
             except (OSError, ValueError, TypeError):
                 return None
 
-    def fetch_account_info(self, *, model_variant: str = "0.5b") -> ColabAccountInfo:
-        info = self.client.get_account_info(model_variant=model_variant)
-        remote_assignments: List[Dict[str, Any]] = []
-        if info.active_assignments > 0:
-            try:
-                remote_assignments = list(self.client.list_assignments() or [])
-            except Exception:  # noqa: BLE001
-                remote_assignments = []
-        now = time.time()
+    def _write_account_cache_locked(self, info: ColabAccountInfo, updated_at: float) -> None:
         payload = {
             "email": info.email,
             "subscription_tier": info.subscription_tier,
@@ -250,21 +245,90 @@ class ColabRuntimePool:
             "eligible_gpus": list(info.eligible_gpus),
             "ineligible_gpus": list(info.ineligible_gpus),
             "eligible_tpus": list(info.eligible_tpus),
-            "updated_at": now,
+            "updated_at": updated_at,
         }
+        path = self._account_cache_path
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _sync_cached_account_assignments_locked(self, active_count: Optional[int] = None) -> None:
+        if self._cached_account is None:
+            return
+        if active_count is None:
+            owned = {
+                s.runtime.endpoint
+                for s in self._slots
+                if s.runtime is not None and s.runtime.endpoint and s.status != "released"
+            }
+            remote = {
+                str(item.get("endpoint") or "").strip()
+                for item in self._remote_assignments
+                if isinstance(item, dict) and str(item.get("endpoint") or "").strip()
+            }
+            count = len(owned | remote)
+        else:
+            count = max(0, int(active_count))
+        self._cached_account.active_assignments = count
+        if count == 0:
+            self._cached_account.consumption_rate_hourly = 0.0
+        self._write_account_cache_locked(self._cached_account, self._cached_account_at)
+
+    def fetch_account_info(self, *, model_variant: str = "0.5b") -> ColabAccountInfo:
+        info = self.client.get_account_info(model_variant=model_variant)
+        remote_assignments: List[Dict[str, Any]] = []
+        assignments_fetched = False
+        try:
+            remote_assignments = list(self.client.list_assignments() or [])
+            assignments_fetched = True
+        except Exception:  # noqa: BLE001
+            remote_assignments = []
+        now = time.time()
+        stale_runtimes: List[Any] = []
         with self._lock:
-            self._cached_account = info
+            if assignments_fetched:
+                live_assignments = [
+                    item
+                    for item in remote_assignments
+                    if isinstance(item, dict) and str(item.get("endpoint") or "").strip()
+                ]
+                live_endpoints = {
+                    str(item.get("endpoint") or "").strip()
+                    for item in live_assignments
+                }
+                kept_slots: List[ColabWorkerSlot] = []
+                for slot in self._slots:
+                    ep = slot.runtime.endpoint if slot.runtime is not None else ""
+                    if slot.status == "starting" or slot.runtime is None or ep in live_endpoints:
+                        kept_slots.append(slot)
+                    else:
+                        if slot.runtime is not None:
+                            stale_runtimes.append(slot.runtime)
+                        slot.status = "released"
+                        slot.runtime = None
+                self._slots = kept_slots
+                if not self._slots:
+                    self._cancel_idle_timer_locked()
+                    self._config_signature = None
+                info.active_assignments = len(live_endpoints)
+                if info.active_assignments == 0:
+                    info.consumption_rate_hourly = 0.0
+                self._remote_assignments = live_assignments
+            elif info.active_assignments == 0:
+                self._remote_assignments = []
+            self._cached_account = self._clone_account_with_variant(info, model_variant)
             self._cached_account_at = now
-            self._remote_assignments = remote_assignments
-            path = self._account_cache_path
+            self._write_account_cache_locked(self._cached_account, now)
+        for rt in stale_runtimes:
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(tmp, path)
-            except OSError:
+                self._client.close_kernel_channel(rt)
+            except Exception:
                 pass
-        return info
+        return self._clone_account_with_variant(info, model_variant)
 
     def clear_account_cache(self) -> None:
         with self._lock:
@@ -280,6 +344,7 @@ class ColabRuntimePool:
     def clear_remote_assignments_cache(self) -> None:
         with self._lock:
             self._remote_assignments = []
+            self._sync_cached_account_assignments_locked()
 
     def unmanaged_remote_assignments(self) -> List[Dict[str, Any]]:
         """Return active remote Colab assignments not currently managed by a local slot."""
@@ -446,6 +511,8 @@ class ColabRuntimePool:
         def boot_one(slot: ColabWorkerSlot) -> None:
             try:
                 slot.start(cancel_check=cancel_check)
+                with self._lock:
+                    self._sync_cached_account_assignments_locked()
                 with lock:
                     ready_slots.append(slot)
                 if on_worker_ready is not None:
@@ -508,6 +575,7 @@ class ColabRuntimePool:
             self._slots = []
             self._config_signature = None
             self._remote_assignments = []
+            self._sync_cached_account_assignments_locked(0)
         return _release_slots(slots, log=log, reason=reason, fast=fast, timeout=timeout)
 
     def idle_remaining_seconds(self) -> float:

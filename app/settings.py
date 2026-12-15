@@ -130,7 +130,7 @@ class SettingsDialog(QDialog):
             lambda: self.nav.setCurrentRow(self.PAGE_COLAB)
         )
 
-        self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.nav.currentRowChanged.connect(self._on_nav_changed)
         target_page = max(0, min(self.nav.count() - 1, int(initial_page)))
         self.nav.setCurrentRow(target_page)
 
@@ -608,6 +608,11 @@ class SettingsDialog(QDialog):
     def _build_colab_page(self) -> QWidget:
         self.colab_panel = ColabSettingsPanel(self, embedded=True)
         return self.colab_panel
+
+    def _on_nav_changed(self, row: int) -> None:
+        self.pages.setCurrentIndex(row)
+        if row == self.PAGE_COLAB:
+            self.colab_panel.refresh_on_show()
 
     def _sync_exec_mode(self, source: QComboBox, target: QComboBox) -> None:
         if self._syncing_exec_mode:

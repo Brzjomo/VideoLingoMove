@@ -654,6 +654,8 @@ class MainWindow(QMainWindow):
         self._redub_previous_status = ""
         self._cost_dialog = None
         self._balance_dialog = None
+        self._colab_pool_busy = False
+        self._local_pool_busy = False
         self._closing = False
         self._close_ready = False
         self._shutdown_worker = None
@@ -2196,6 +2198,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setText("暂停")
         asr_only_count = sum(1 for item in self.items if item.status == queue_mod.ASR_ONLY)
         balance_count = sum(1 for item in self.items if item.status == queue_mod.WAITING_BALANCE)
+        was_redub = self.worker is not None and not self.worker.is_batch
         if asr_only_count or balance_count:
             summary_parts = []
             if asr_only_count:
@@ -2205,8 +2208,52 @@ class MainWindow(QMainWindow):
             msg = f"队列已停下（{'，'.join(summary_parts)}）；充值或更换 API Key 后点「开始」继续翻译"
             self.statusBar().showMessage(msg)
             self.append_log(f"💡 {msg}")
+        elif was_redub:
+            self.statusBar().showMessage("重新配音处理完毕")
+            self.append_log("✅ 重新配音处理完毕")
         else:
-            self.statusBar().showMessage("队列处理完毕")
+            done_count = sum(1 for item in self.items if item.status == queue_mod.DONE)
+            skipped_count = sum(1 for item in self.items if item.status == queue_mod.SKIPPED)
+            failed_count = sum(1 for item in self.items if item.status == queue_mod.FAILED)
+            unfinished_count = sum(
+                1 for item in self.items
+                if item.status in (queue_mod.STOPPED, queue_mod.PENDING, queue_mod.PAUSED)
+            )
+            if not self.items:
+                self.statusBar().showMessage("队列处理完毕")
+            elif all_finished and failed_count == 0:
+                self.statusBar().showMessage("任务队列全部完成")
+                if skipped_count > 0:
+                    self.append_log(
+                        f"✅ 任务队列全部完成（共 {len(self.items)} 个：已完成 {done_count}，已跳过 {skipped_count}）"
+                    )
+                else:
+                    self.append_log(f"✅ 任务队列全部完成（共 {done_count} 个）")
+            elif all_finished:
+                parts = []
+                if done_count:
+                    parts.append(f"已完成 {done_count}")
+                if skipped_count:
+                    parts.append(f"已跳过 {skipped_count}")
+                if failed_count:
+                    parts.append(f"失败 {failed_count}")
+                msg = f"队列处理完毕（{'，'.join(parts)}）"
+                self.statusBar().showMessage(msg)
+                self.append_log(f"📋 {msg}")
+            else:
+                parts = []
+                if done_count:
+                    parts.append(f"已完成 {done_count}")
+                if skipped_count:
+                    parts.append(f"已跳过 {skipped_count}")
+                if failed_count:
+                    parts.append(f"失败 {failed_count}")
+                if unfinished_count:
+                    parts.append(f"未完成 {unfinished_count}")
+                msg = f"队列已停下（{'，'.join(parts)}）" if parts else "队列处理完毕"
+                self.statusBar().showMessage(msg)
+                if parts:
+                    self.append_log(f"⏹ {msg}")
         # 停止后仍有未处理项：用刚归档的新样本刷新它们的预计耗时。
         # 全部完成时不要 bump，否则会把 _on_item_final 刚排的真实字数估算作废。
         from app import task_queue as queue_mod
@@ -2219,22 +2266,37 @@ class MainWindow(QMainWindow):
 
     def _mark_pools_idle(self) -> None:
         """队列停下/余额暂停时把 Colab 与本地配音池标为空闲，避免白占算力。"""
+        colab_was_busy = bool(getattr(self, "_colab_pool_busy", False))
+        local_was_busy = bool(getattr(self, "_local_pool_busy", False))
+        self._colab_pool_busy = False
+        self._local_pool_busy = False
         try:
             colab_mod = sys.modules.get("core.dubbing.colab_pool")
             if colab_mod is not None and colab_mod.has_colab_pool():
-                colab_mod.get_colab_pool().mark_idle(
-                    log=self.log_message.emit,
-                    async_release=True,
-                )
+                pool = colab_mod.get_colab_pool()
+                if colab_was_busy or (pool.has_active_slots() and pool.idle_remaining_seconds() <= 0):
+                    pool.mark_idle(
+                        log=self.log_message.emit,
+                        async_release=True,
+                    )
+                if not pool.has_active_slots():
+                    unmanaged = pool.unmanaged_remote_assignments()
+                    if unmanaged:
+                        self.append_log(
+                            f"💡 提示：当前账号下仍有 {len(unmanaged)} 个未由本次任务接管的远端 Colab 实例在运行，"
+                            "可在「Colab 算力」页查看或清理。"
+                        )
         except Exception:  # noqa: BLE001
             pass
         try:
             local_mod = sys.modules.get("core.dubbing.local_pool")
             if local_mod is not None and local_mod.has_local_pool():
-                local_mod.get_local_pool().mark_idle(
-                    log=self.log_message.emit,
-                    async_release=True,
-                )
+                pool = local_mod.get_local_pool()
+                if local_was_busy or (pool.warm_count() > 0 and pool.idle_remaining_seconds() <= 0):
+                    pool.mark_idle(
+                        log=self.log_message.emit,
+                        async_release=True,
+                    )
         except Exception:  # noqa: BLE001
             pass
 
@@ -2479,20 +2541,24 @@ class MainWindow(QMainWindow):
             self._reestimate_pending()
 
     def _mark_colab_busy_if_enabled(self) -> None:
+        mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
+        dubbing_on = bool(load_key_or("dubbing.enabled", False))
         try:
-            mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
-            if bool(load_key_or("dubbing.enabled", False)) and mode in ("hybrid", "colab_only"):
+            if (not getattr(self, "_colab_pool_busy", False)
+                    and dubbing_on and mode in ("hybrid", "colab_only")):
                 from core.dubbing.colab_pool import get_colab_pool
 
                 get_colab_pool().mark_busy()
+                self._colab_pool_busy = True
         except Exception:  # noqa: BLE001
             pass
         try:
-            mode = str(load_key_or("dubbing.execution_mode", "local") or "local").lower()
-            if bool(load_key_or("dubbing.enabled", False)) and mode in ("local", "hybrid"):
+            if (not getattr(self, "_local_pool_busy", False)
+                    and dubbing_on and mode in ("local", "hybrid")):
                 from core.dubbing.local_pool import get_local_pool
 
                 get_local_pool().mark_busy()
+                self._local_pool_busy = True
         except Exception:  # noqa: BLE001
             pass
 

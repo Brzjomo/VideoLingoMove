@@ -188,6 +188,10 @@ class ColabSettingsPanel(QWidget):
         self._last_eligible_gpus: List[str] = []
         self._last_ineligible_gpus: List[str] = []
         self._has_refreshed_specs = False
+        self._last_balance_key: Optional[tuple] = None
+        self._last_account_from_cache = False
+        self._last_account_fetched_at = 0.0
+        self._refresh_in_flight = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -375,8 +379,8 @@ class ColabSettingsPanel(QWidget):
         has_fresh_cache = self._restore_cached_account_info()
         self._sync_hints()
         self.refresh_runtime_table()
-        if self._signed_in and not has_fresh_cache:
-            QTimer.singleShot(0, self.refresh_account_async)
+        if self._signed_in and (not self._embedded or not has_fresh_cache):
+            QTimer.singleShot(0, self.refresh_on_show)
 
     # ------------------------------------------------------------------ UI helpers
 
@@ -505,18 +509,46 @@ class ColabSettingsPanel(QWidget):
             self.account_label.setText("未登录（点击右侧登录 Google 账号）")
             self.account_label.setStyleSheet("color: #666")
 
-    def _apply_account_info(self, info, *, from_cache: bool = False) -> None:
-        email = info.email or "Google 账号"
-        tier = info.subscription_tier
-        tier_suffix = f"（{tier}）" if tier and tier != "UNKNOWN" else ""
-        self.account_label.setText(f"已登录：{email}{tier_suffix}")
-        self.account_label.setStyleSheet("color: #2e7d32")
+    @staticmethod
+    def _balance_key(info) -> tuple:
+        return (
+            int(getattr(info, "active_assignments", 0) or 0),
+            getattr(info, "current_balance", None),
+            round(float(getattr(info, "consumption_rate_hourly", 0.0) or 0.0), 6),
+        )
+
+    def _render_balance_label(self, info, *, from_cache: bool = False) -> None:
         bal = f"{info.current_balance:.2f} 算力单元" if info.current_balance is not None else "未知"
         cache_tag = "（上次缓存，后台更新中）" if from_cache else ""
         self.balance_label.setText(
             f"{bal}  |  当前消耗速率：{info.consumption_rate_hourly:.2f}/小时  |  "
             f"远端活跃实例：{info.active_assignments} 个{cache_tag}"
         )
+
+    def _sync_balance_from_pool(self) -> None:
+        if not self._signed_in:
+            return
+        pool = get_colab_pool()
+        cached = pool.get_cached_account_info(model_variant=self._effective_variant())
+        if cached is None:
+            return
+        info, _updated_at = cached
+        new_key = self._balance_key(info)
+        if self._last_balance_key != new_key:
+            self._last_balance_key = new_key
+            self._render_balance_label(info, from_cache=self._last_account_from_cache)
+
+    def _apply_account_info(self, info, *, from_cache: bool = False) -> None:
+        email = info.email or "Google 账号"
+        tier = info.subscription_tier
+        tier_suffix = f"（{tier}）" if tier and tier != "UNKNOWN" else ""
+        self.account_label.setText(f"已登录：{email}{tier_suffix}")
+        self.account_label.setStyleSheet("color: #2e7d32")
+        self._last_balance_key = self._balance_key(info)
+        self._last_account_from_cache = from_cache
+        if not from_cache:
+            self._last_account_fetched_at = time.time()
+        self._render_balance_label(info, from_cache=from_cache)
         self._last_eligible_gpus = list(info.eligible_gpus)
         self._last_ineligible_gpus = list(info.ineligible_gpus)
         self._has_refreshed_specs = True
@@ -527,6 +559,7 @@ class ColabSettingsPanel(QWidget):
         self.monitor_status.setText(
             f"可用 GPU：{', '.join(info.eligible_gpus) or '无'}"
             + (f"（不可用：{', '.join(info.ineligible_gpus)}）" if info.ineligible_gpus else "")
+            + f"  |  远端活跃实例：{info.active_assignments} 个"
         )
         self.refresh_runtime_table()
 
@@ -575,12 +608,27 @@ class ColabSettingsPanel(QWidget):
         self._last_eligible_gpus = []
         self._last_ineligible_gpus = []
         self._has_refreshed_specs = False
+        self._last_balance_key = None
+        self._last_account_from_cache = False
+        self._last_account_fetched_at = 0.0
         self._populate_gpu_combo([], ineligible_gpus=[], configured=self.accelerator.currentData() or "auto")
         self.balance_label.setText("—")
         self._reload_local_auth_status()
+        self.refresh_runtime_table()
         self.monitor_status.setText("已退出 Google Colab 登录并清除本地令牌。")
 
+    def refresh_on_show(self) -> None:
+        if self._closing:
+            return
+        self.refresh_runtime_table()
+        if not self._signed_in or self._refresh_in_flight:
+            return
+        if self._last_account_fetched_at <= 0.0 or (time.time() - self._last_account_fetched_at) > 15.0:
+            self.refresh_account_async()
+
     def refresh_account_async(self) -> None:
+        if self._closing or self._refresh_in_flight:
+            return
         pool = get_colab_pool()
         pool.auth.configure(
             auth_mode=str(self.auth_mode.currentData() or "oauth2"),
@@ -590,20 +638,25 @@ class ColabSettingsPanel(QWidget):
         pool.client.set_proxy(self.proxy.text().strip())
         variant = self._effective_variant()
 
+        self._refresh_in_flight = True
         self.btn_refresh.setEnabled(False)
         if not self._has_refreshed_specs:
             self.balance_label.setText("正在查询 Google Colab 余额与算力规格…")
+        self.monitor_status.setText("正在刷新账号余额、算力规格与远端实例状态…")
 
         def ok(info) -> None:
+            self._refresh_in_flight = False
             if self._closing:
                 return
             self.btn_refresh.setEnabled(True)
             self._apply_account_info(info, from_cache=False)
 
         def err(msg: str) -> None:
+            self._refresh_in_flight = False
             if self._closing:
                 return
             self.btn_refresh.setEnabled(True)
+            self.refresh_runtime_table()
             if not self._has_refreshed_specs:
                 self.balance_label.setText(f"查询失败：{msg}")
             self.monitor_status.setText(f"查询余额/规格失败：{msg}")
@@ -640,6 +693,8 @@ class ColabSettingsPanel(QWidget):
                 pool.mark_idle(idle_minutes=float(self.idle_release_minutes.value()))
 
         def ok(snap: dict) -> None:
+            if self._closing:
+                return
             self.btn_warmup.setEnabled(True)
             self.refresh_runtime_table()
             fst = "pynini 已开启" if snap.get("fst_normalization") else "pynini 未开启"
@@ -648,6 +703,8 @@ class ColabSettingsPanel(QWidget):
             )
 
         def err(msg: str) -> None:
+            if self._closing:
+                return
             self.btn_warmup.setEnabled(True)
             self.refresh_runtime_table()
             self.monitor_status.setText(f"预热失败：{msg}")
@@ -660,11 +717,17 @@ class ColabSettingsPanel(QWidget):
         self.monitor_status.setText("正在释放全部本地管理的 Colab 实例…")
 
         def ok(count: int) -> None:
+            if self._closing:
+                return
             self.btn_release.setEnabled(True)
             self.refresh_runtime_table()
+            if self._signed_in:
+                self.refresh_account_async()
             self.monitor_status.setText(f"已立即释放 {count} 个 Colab 实例。")
 
         def err(msg: str) -> None:
+            if self._closing:
+                return
             self.btn_release.setEnabled(True)
             self.monitor_status.setText(f"释放失败：{msg}")
 
@@ -681,18 +744,23 @@ class ColabSettingsPanel(QWidget):
         self.monitor_status.setText("正在扫描账号下远端残留实例…")
 
         def work() -> int:
+            managed = pool.release_all(reason="清理残留")
             assignments = pool.client.list_assignments()
-            pool.release_all(reason="清理残留")
-            released = 0
+            remote_released = 0
             for item in assignments:
                 ep = str(item.get("endpoint") or "")
                 if ep:
-                    pool.client.unassign_runtime(ep)
-                    released += 1
+                    try:
+                        pool.client.unassign_runtime(ep)
+                        remote_released += 1
+                    except Exception:  # noqa: BLE001
+                        pass
             pool.clear_remote_assignments_cache()
-            return released
+            return managed + remote_released
 
         def ok(count: int) -> None:
+            if self._closing:
+                return
             self.btn_cleanup_remote.setEnabled(True)
             self.refresh_runtime_table()
             if self._signed_in:
@@ -702,6 +770,8 @@ class ColabSettingsPanel(QWidget):
             )
 
         def err(msg: str) -> None:
+            if self._closing:
+                return
             self.btn_cleanup_remote.setEnabled(True)
             self.monitor_status.setText(f"清理远端实例失败：{msg}")
 
@@ -758,6 +828,7 @@ class ColabSettingsPanel(QWidget):
                 if ep:
                     item.setToolTip(f"远端实例 endpoint: {ep}")
                 self.runtime_table.setItem(row, col, item)
+        self._sync_balance_from_pool()
 
     # ------------------------------------------------------------------ Config collect
 

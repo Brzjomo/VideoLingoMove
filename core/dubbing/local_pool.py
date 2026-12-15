@@ -627,6 +627,9 @@ class LocalRuntimePool:
             _close_quietly(p)
 
         if immediate_providers:
+            if log:
+                log(f"本地配音：队列已完成，正在立即释放 {len(immediate_providers)} 个热 worker…")
+
             def _bg_release() -> None:
                 _close_providers(immediate_providers)
                 if log:
@@ -763,6 +766,12 @@ class LocalRuntimePool:
         if released > 0:
             log(f"[本地配音池] 为 ASR 腾出显存：释放 {released} 个空闲 worker，保留 {self.warm_count()} 个热 worker")
         return released
+
+    def idle_remaining_seconds(self) -> float:
+        with self._lock:
+            if self._idle_deadline <= 0:
+                return 0.0
+            return max(0.0, self._idle_deadline - time.time())
 
     def release_all(
         self,

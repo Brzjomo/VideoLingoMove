@@ -154,7 +154,8 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 3. **手动与兜底释放**：
    - 在 **「Colab 算力…」** 界面可随时点击 **「立即释放全部实例」** 或 **「清理远端残留实例」**；
    - 关闭 VideoLingo 主窗口时会自动释放全部由本应用拉起的 Colab 实例；
-   - 长视频运行超过 1 小时时，客户端会在 Proxy Token 到期前自动续期，避免 401/404 断连。
+   - 长视频运行超过 1 小时时，客户端会在 Proxy Token 到期前自动续期，避免 401/404 断连；
+   - **远端实时对账与 UI 自动同步（v4.3.45）**：`ColabRuntimePool.fetch_account_info()` 每次刷新都会拉取实时 `/tun/m/assignments`，自动剔除远端已消失的失效本地 `slot`、取消过期空闲计时器，并以实时列表数量覆盖滞后的 `/tun/m/ccu-info` `assignmentsCount`（归零时消耗速率同步置 `0`）；切入设置页「Colab 算力（TTS）」或打开独立弹窗时自动触发 `refresh_on_show()`，且释放/清理/2 秒轮询均会同步刷新上方账号状态栏。
 
 ---
 

@@ -2201,6 +2201,168 @@ class TestColabRuntimeAdoption(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(len(unassigned), 3)
 
+    def test_fetch_account_info_reconciles_stale_slots_and_lagged_ccu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "colab_account_cache.json"
+            pool = colab_pool.ColabRuntimePool(account_cache_path=cache_path)
+            stale_rt = colab_api.ColabRuntime(
+                runtime_id="ep-stale",
+                endpoint="ep-stale",
+                nbh="n1",
+                accelerator="L4",
+                shape="standard",
+                variant="GPU",
+                proxy_url="https://example",
+                proxy_token="tok",
+                token_expires_at=time.time() + 3600,
+            )
+            stale_slot = colab_worker.ColabWorkerSlot("colab-1", pool.client, log=lambda _m: None)
+            stale_slot.runtime = stale_rt
+            stale_slot.status = "ready"
+
+            starting_slot = colab_worker.ColabWorkerSlot("colab-2", pool.client, log=lambda _m: None)
+            starting_slot.status = "starting"
+
+            timer = threading.Timer(60.0, lambda: None)
+            timer.daemon = True
+            timer.start()
+            with pool._lock:  # noqa: SLF001
+                pool._slots = [stale_slot, starting_slot]  # noqa: SLF001
+                pool._idle_timer = timer  # noqa: SLF001
+                pool._idle_deadline = time.time() + 60.0  # noqa: SLF001
+
+            # Lagged ccu-info says 1 active assignment & rate 2.73, while live list_assignments is empty
+            lagged_info = colab_api.ColabAccountInfo(
+                email="user@example.com",
+                subscription_tier="Colab Pro",
+                current_balance=90.0,
+                consumption_rate_hourly=2.73,
+                active_assignments=1,
+                eligible_gpus=["L4", "T4"],
+            )
+            try:
+                with (
+                    mock.patch.object(pool.client, "get_account_info", return_value=lagged_info),
+                    mock.patch.object(pool.client, "list_assignments", return_value=[]),
+                    mock.patch.object(pool.client, "close_kernel_channel") as close_ws,
+                ):
+                    info = pool.fetch_account_info(model_variant="0.5b")
+                self.assertEqual(info.active_assignments, 0)
+                self.assertEqual(info.consumption_rate_hourly, 0.0)
+                self.assertEqual(stale_slot.status, "released")
+                self.assertIsNone(stale_slot.runtime)
+                close_ws.assert_called_once_with(stale_rt)
+                # starting slot must not be evicted
+                self.assertEqual(len(pool._slots), 1)  # noqa: SLF001
+                self.assertIs(pool._slots[0], starting_slot)  # noqa: SLF001
+
+                # Now remove starting_slot too and verify idle timer & config signature clear
+                with pool._lock:  # noqa: SLF001
+                    pool._slots = [
+                        colab_worker.ColabWorkerSlot("colab-3", pool.client, log=lambda _m: None)
+                    ]  # noqa: SLF001
+                    pool._slots[0].runtime = stale_rt  # noqa: SLF001
+                    pool._slots[0].status = "ready"  # noqa: SLF001
+                    pool._config_signature = ("0.5b", "L4", "standard", "git")  # noqa: SLF001
+                with (
+                    mock.patch.object(pool.client, "get_account_info", return_value=lagged_info),
+                    mock.patch.object(pool.client, "list_assignments", return_value=[]),
+                    mock.patch.object(pool.client, "close_kernel_channel"),
+                ):
+                    pool.fetch_account_info(model_variant="0.5b")
+                self.assertEqual(pool._slots, [])  # noqa: SLF001
+                self.assertIsNone(pool._idle_timer)  # noqa: SLF001
+                self.assertEqual(pool.idle_remaining_seconds(), 0.0)
+                self.assertIsNone(pool._config_signature)  # noqa: SLF001
+            finally:
+                timer.cancel()
+
+    def test_release_all_and_async_mark_idle_zero_cached_account_assignments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "colab_account_cache.json"
+            pool = colab_pool.ColabRuntimePool(account_cache_path=cache_path)
+            initial_info = colab_api.ColabAccountInfo(
+                email="user@example.com",
+                subscription_tier="Colab Pro",
+                current_balance=88.0,
+                consumption_rate_hourly=2.73,
+                active_assignments=1,
+                eligible_gpus=["L4", "T4"],
+            )
+            remote_item = {
+                "endpoint": "ep-1",
+                "accelerator": "L4",
+                "runtimeProxyInfo": {"url": "https://ex", "token": "tok", "tokenExpiresInSeconds": 3600},
+            }
+            with (
+                mock.patch.object(pool.client, "get_account_info", return_value=initial_info),
+                mock.patch.object(pool.client, "list_assignments", return_value=[remote_item]),
+            ):
+                pool.fetch_account_info(model_variant="0.5b")
+
+            # release_all immediately zeros active_assignments and consumption_rate in memory & disk cache
+            slot = colab_worker.ColabWorkerSlot("colab-1", pool.client, log=lambda _m: None)
+            slot.runtime = colab_api.ColabRuntime(
+                runtime_id="ep-1",
+                endpoint="ep-1",
+                nbh="nbh",
+                accelerator="L4",
+                shape="standard",
+                variant="GPU",
+                proxy_url="https://ex",
+                proxy_token="tok",
+                token_expires_at=time.time() + 3600,
+            )
+            slot.status = "ready"
+            with pool._lock:  # noqa: SLF001
+                pool._slots = [slot]  # noqa: SLF001
+            with mock.patch.object(pool.client, "unassign_runtime"):
+                pool.release_all()
+            cached = pool.get_cached_account_info(model_variant="0.5b")
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached[0].active_assignments, 0)
+            self.assertEqual(cached[0].consumption_rate_hourly, 0.0)
+            disk_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_payload["active_assignments"], 0)
+            self.assertEqual(disk_payload["consumption_rate_hourly"], 0.0)
+
+            # async mark_idle(idle_minutes=0.0) also zeros cached active_assignments immediately
+            with (
+                mock.patch.object(pool.client, "get_account_info", return_value=initial_info),
+                mock.patch.object(pool.client, "list_assignments", return_value=[remote_item]),
+            ):
+                pool.fetch_account_info(model_variant="0.5b")
+            slot2 = colab_worker.ColabWorkerSlot("colab-1", pool.client, log=lambda _m: None)
+            slot2.runtime = colab_api.ColabRuntime(
+                runtime_id="ep-2",
+                endpoint="ep-2",
+                nbh="nbh",
+                accelerator="L4",
+                shape="standard",
+                variant="GPU",
+                proxy_url="https://ex",
+                proxy_token="tok",
+                token_expires_at=time.time() + 3600,
+            )
+            slot2.status = "ready"
+            with pool._lock:  # noqa: SLF001
+                pool._slots = [slot2]  # noqa: SLF001
+                pool._busy_count = 1  # noqa: SLF001
+            logs = []
+            done_event = threading.Event()
+
+            def fake_unassign(_rt, **_kw):
+                done_event.set()
+
+            with mock.patch.object(pool.client, "unassign_runtime", side_effect=fake_unassign):
+                pool.mark_idle(idle_minutes=0.0, log=logs.append, async_release=True)
+                self.assertTrue(done_event.wait(2.0))
+            cached2 = pool.get_cached_account_info(model_variant="0.5b")
+            self.assertIsNotNone(cached2)
+            self.assertEqual(cached2[0].active_assignments, 0)
+            self.assertEqual(cached2[0].consumption_rate_hourly, 0.0)
+            self.assertTrue(any("正在立即释放 1 个实例" in line for line in logs), logs)
+
 
 if __name__ == "__main__":
     unittest.main()

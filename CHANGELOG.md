@@ -1,5 +1,21 @@
 # 更新日志
 
+## v4.3.45 — 2026-12-15
+
+修复队列全部完成后日志缺少汇总与空闲释放提示（暂停/继续 `_busy_count` 泄漏）、设置页 Colab 实例列表刷新未对账远端、以及释放/清理后上方账号活跃实例数不同步的问题。
+
+- **主窗口完成日志与算力池 busy/idle 计数平衡**：
+  - `app/main.py`：`MainWindow.on_all_done()` 在队列全部完成、有失败、中途停止及重新配音结束时均向日志区与状态栏输出明确汇总；新增 `_colab_pool_busy` / `_local_pool_busy` 守卫避免手动「暂停 → 继续」重复递增 `_busy_count` 导致结束时跳过空闲释放；若池内无本地托管 slot 但仍有未接管远端实例，日志提示可前往「Colab 算力」页查看或清理。
+  - `core/dubbing/local_pool.py`：新增 `LocalRuntimePool.idle_remaining_seconds()`，并在 `mark_idle(idle_minutes=0, async_release=True)` 启动后台释放线程前先输出释放提示。
+  - `core/dubbing/timeline.py`：`_synthesize_distributed()` 中使用 `try ... finally` 与标记变量保护 `local_pool.mark_busy()` / `pool.mark_busy()` 与 `mark_idle()` 的配对。
+- **Colab 远端实时对账与账号状态同步**：
+  - `core/dubbing/colab_pool.py`：`fetch_account_info()` 每次刷新均拉取实时 `list_assignments()`，自动清理远端已失效的本地 `self._slots`（保留 `starting` 状态）、取消失效空闲定时器，并以实时列表数量覆盖滞后的 `ccu-info` 活跃实例数（归零时同步将消耗速率置 `0.0`）；`release_all()`、`mark_idle()`（立即释放分支）、`clear_remote_assignments_cache()` 与 `acquire_workers()` 同步更新内存与磁盘账号缓存。
+  - `app/colab_settings.py` 与 `app/settings.py`：`ColabSettingsPanel` 改用不可变标量元组比对账号状态并在 `refresh_runtime_table()`、手动释放、清理残留与 2 秒轮询时自动同步上方 `balance_label`；新增 `refresh_on_show()`，在设置窗切入「Colab 算力（TTS）」页或打开独立管理弹窗时自动刷新。
+- **回归测试与文档**：
+  - 扩展 `tests/test_colab_tts.py`、`tests/test_local_tts_pool.py`、`tests/qt_smoke_cases.py` 覆盖远端对账、缓存归零、暂停续跑池计数平衡与队列完成日志；同步更新 `devdocs/05-guides/14-colab-tts-guide.md` 与 `devdocs/04-interfaces/04-原生队列与入队规则.md`。
+
+---
+
 ## v4.3.44 — 2026-12-15
 
 新增 LLM 账户余额不足（HTTP 402 / 配额耗尽）检测、零重试快速熔断、队列自动暂停与「仅做 ASR 缓存续跑」机制，避免余额不足时反复报错、浪费重试或把任务误标为「失败」。

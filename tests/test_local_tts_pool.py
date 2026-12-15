@@ -1060,13 +1060,26 @@ class TestLocalRuntimePool(unittest.TestCase):
         async_p = [SlowFakeProvider(f"async-{i}") for i in range(2)]
         pool.mark_busy()
         pool.checkin(("sig",), async_p)
+        logs = []
         t0 = time.perf_counter()
-        pool.mark_idle(idle_minutes=0.0, async_release=True)
+        pool.mark_idle(idle_minutes=0.0, log=logs.append, async_release=True)
         self.assertLess(time.perf_counter() - t0, 0.15)
+        self.assertEqual(pool.idle_remaining_seconds(), 0.0)
+        self.assertTrue(any("正在立即释放 2 个热 worker" in line for line in logs), logs)
         deadline = time.perf_counter() + 2.0
         while any(p.alive for p in async_p) and time.perf_counter() < deadline:
             time.sleep(0.02)
         self.assertTrue(all(not p.alive for p in async_p))
+        self.assertTrue(any("已释放 2 个本地配音 worker" in line for line in logs), logs)
+
+        # idle_remaining_seconds reflects scheduled idle timer
+        warm_p = SlowFakeProvider("warm-0")
+        pool.mark_busy()
+        pool.checkin(("sig",), [warm_p])
+        pool.mark_idle(idle_minutes=5.0, log=lambda _m: None)
+        self.assertGreater(pool.idle_remaining_seconds(), 200.0)
+        pool.release_all()
+        self.assertEqual(pool.idle_remaining_seconds(), 0.0)
 
 
 if __name__ == "__main__":
