@@ -34,6 +34,8 @@ class TTSJob:
     worker_label: str = ""
     error: str = ""
     group_number: int = 0
+    infra_retries: int = 0
+    max_infra_retries: int = 12
 
 
 class TTSScheduler:
@@ -99,6 +101,30 @@ class TTSScheduler:
                 job.assigned_worker = ""
                 job.attempts = max(0, job.attempts - 1)
                 self._cond.notify_all()
+
+    def requeue_on_infra_error(self, worker_id: str, job_index: int, error: str) -> bool:
+        """Requeue an IN_FLIGHT job after a GPU/worker infrastructure fault without burning sentence attempts."""
+        with self._cond:
+            job = self.jobs[job_index]
+            if job.assigned_worker != worker_id or job.status != "IN_FLIGHT":
+                return False
+            job.attempts = max(0, job.attempts - 1)
+            job.infra_retries += 1
+            job.failed_workers.add(worker_id)
+            job.assigned_worker = ""
+            job.error = str(error)
+            if job.infra_retries <= job.max_infra_retries:
+                job.status = "PENDING"
+                self._cond.notify_all()
+                return True
+            job.status = "FAILED"
+            self._aborted = True
+            if self._fatal_error is None:
+                self._fatal_error = RuntimeError(
+                    f"第 {job.index + 1} 组配音失败（多次 GPU/算力异常重试后仍失败）：{error}"
+                )
+            self._cond.notify_all()
+            return False
 
     def set_prefer_numeric_remote(self, enabled: bool) -> None:
         """Update numeric-remote scheduling preference dynamically."""

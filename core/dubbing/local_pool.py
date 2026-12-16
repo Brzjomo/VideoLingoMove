@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import math
 import os
 import threading
 import time
@@ -27,6 +28,29 @@ _OOM_MARKERS = (
     "out of memory",
     "cudaerrormemoryallocation",
     "cublas_status_alloc_failed",
+)
+
+_FATAL_CUDA_MARKERS = (
+    "illegal memory access",
+    "device-side assert",
+    "unspecified launch failure",
+    "an illegal instruction was encountered",
+    "misaligned address",
+    "hardware stack error",
+    "launch timeout",
+    "ecc uncorrectable",
+    "cuda error:",
+    "cudaerrorillegaladdress",
+    "cudaerrordeviceassert",
+    "cudaerrorlaunchfailure",
+    "cudaerrorillegalinstruction",
+    "cudaerrorlaunchtimeout",
+    "cudaerrorunknown",
+    "cudnn_status_internal_error",
+    "cudnn_status_execution_failed",
+    "cublas_status_execution_failed",
+    "cublas_status_internal_error",
+    "driver shutting down",
 )
 
 
@@ -102,6 +126,19 @@ def is_cuda_oom_error(message: str) -> bool:
     """Return True when an error string indicates CUDA out-of-memory."""
     lower = str(message or "").lower()
     return any(marker in lower for marker in _OOM_MARKERS)
+
+
+def is_cuda_fatal_error(message: str) -> bool:
+    """Return True when an error string indicates an unrecoverable CUDA context error."""
+    lower = str(message or "").lower()
+    if is_cuda_oom_error(lower):
+        return False
+    return any(marker in lower for marker in _FATAL_CUDA_MARKERS)
+
+
+def is_gpu_error(message: str) -> bool:
+    """Return True for either CUDA OOM or unrecoverable CUDA context errors."""
+    return is_cuda_oom_error(message) or is_cuda_fatal_error(message)
 
 
 @dataclass(frozen=True)
@@ -308,6 +345,8 @@ class LocalAutoscaler:
         self._last_scale_at = -1e9
         self._oom_cooldown_until = -1e9
         self._scale_up_check: Optional[Tuple[int, float, float]] = None
+        self._fault_capped: bool = False
+        self._standby_ready_streak: int = 0
 
     def update_measured_worker_vram(self, delta_mb: float) -> None:
         """Refine per-worker VRAM estimate from an observed boot delta."""
@@ -318,15 +357,98 @@ class LocalAutoscaler:
         ema = 0.5 * self.per_worker_vram_mb + 0.5 * observed
         self.per_worker_vram_mb = max(2800.0, min(12000.0, max(ema, observed * 0.95)))
 
-    def record_oom(self, active_workers: int, now: Optional[float] = None) -> int:
-        """Lower effective worker cap after CUDA OOM and suppress scale-up during cooldown."""
+    def recovery_vram_reserve_mb(self, vram_total_mb: float) -> float:
+        """Return safe free-VRAM headroom required before recovering workers after GPU pressure."""
+        total = float(vram_total_mb or 0.0)
+        if total <= 0.0:
+            return max(self.vram_reserve_mb, 1024.0)
+        return min(
+            max(self.vram_reserve_mb, 1024.0),
+            max(self.vram_reserve_mb, total * 0.10),
+        )
+
+    def record_gpu_fault(
+        self,
+        active_workers: int,
+        *,
+        kind: str = "oom",
+        now: Optional[float] = None,
+    ) -> int:
+        """Temporarily lower worker cap after a GPU fault and suppress scale-up during cooldown."""
+        _ = kind  # Reserved for future per-kind differentiation
         cur_now = time.monotonic() if now is None else float(now)
         new_cap = max(self.min_workers, int(active_workers) - 1)
         self.effective_max_workers = max(self.min_workers, min(self.effective_max_workers, new_cap))
+        self._fault_capped = True
         self._oom_cooldown_until = cur_now + self.oom_cooldown_s
         self._up_streak = 0
         self._scale_up_check = None
+        self._standby_ready_streak = 0
         return self.effective_max_workers
+
+    def record_oom(self, active_workers: int, now: Optional[float] = None) -> int:
+        """Lower effective worker cap after CUDA OOM and suppress scale-up during cooldown."""
+        return self.record_gpu_fault(active_workers, kind="oom", now=now)
+
+    def compute_shed_count(
+        self,
+        snapshot: Optional[ResourceSnapshot],
+        remaining_workers: int,
+        *,
+        allow_zero: bool = False,
+    ) -> int:
+        """Estimate how many remaining local workers should retire to restore safe VRAM headroom."""
+        if snapshot is None or remaining_workers <= 0:
+            return 0
+        target_free = max(
+            self.vram_reserve_mb,
+            self.recovery_vram_reserve_mb(snapshot.vram_total_mb),
+        )
+        if snapshot.vram_free_mb >= target_free:
+            return 0
+        deficit = target_free - snapshot.vram_free_mb
+        shed = max(1, math.ceil(deficit / max(1500.0, self.per_worker_vram_mb)))
+        max_shed = int(remaining_workers) if allow_zero else max(0, int(remaining_workers) - 1)
+        return min(max_shed, shed)
+
+    def evaluate_standby_recovery(
+        self,
+        snapshot: Optional[ResourceSnapshot],
+        *,
+        now: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Determine whether GPU resources are free enough to resume from 0-worker standby."""
+        _ = now
+        if snapshot is None:
+            return False, ""
+        reserve = self.recovery_vram_reserve_mb(snapshot.vram_total_mb)
+        need_mb = self.per_worker_vram_mb + reserve
+        vram_ok = snapshot.vram_free_mb >= need_mb
+        ram_ok = snapshot.ram_avail_mb <= 0.0 or snapshot.ram_avail_mb >= (2500.0 + 3072.0)
+        temp_ok = snapshot.temp_c < 80.0
+        if vram_ok and ram_ok and temp_ok:
+            self._standby_ready_streak += 1
+            if self._standby_ready_streak >= self.hysteresis:
+                self._standby_ready_streak = 0
+                return True, (
+                    f"GPU 资源已空闲（空闲显存 {snapshot.vram_free_mb / 1024.0:.1f}/"
+                    f"{snapshot.vram_total_mb / 1024.0:.1f} GB，温度 {snapshot.temp_c:.0f}°C），"
+                    "恢复本地配音 worker"
+                )
+            return False, (
+                f"GPU 显存已回升（{snapshot.vram_free_mb / 1024.0:.1f} GB），确认稳定中…"
+            )
+        self._standby_ready_streak = 0
+        reasons: List[str] = []
+        if not vram_ok:
+            reasons.append(
+                f"空闲显存 {snapshot.vram_free_mb / 1024.0:.1f} GB < 所需 {need_mb / 1024.0:.1f} GB"
+            )
+        if not ram_ok:
+            reasons.append(f"可用内存 {snapshot.ram_avail_mb / 1024.0:.1f} GB 偏紧")
+        if not temp_ok:
+            reasons.append(f"GPU 温度 {snapshot.temp_c:.0f}°C 过高")
+        return False, "，".join(reasons)
 
     def evaluate(
         self,
@@ -355,10 +477,15 @@ class LocalAutoscaler:
                 self._down_streak = 0
                 self._up_streak = 0
                 self._last_scale_at = cur_now
+                deficit = max(0.0, self.vram_reserve_mb - snapshot.vram_free_mb)
+                drop = min(
+                    active_workers - self.min_workers,
+                    max(1, math.ceil(deficit / max(1500.0, self.per_worker_vram_mb))),
+                )
                 return ScaleDecision(
                     "scale_down",
-                    1,
-                    f"显存余量告急（仅剩 {snapshot.vram_free_mb:.0f} MB），立即释放 1 个本地 worker",
+                    drop,
+                    f"显存余量告急（仅剩 {snapshot.vram_free_mb:.0f} MB），立即释放 {drop} 个本地 worker",
                 )
             if snapshot.temp_c >= 87.0:
                 self._down_streak = 0
@@ -427,7 +554,18 @@ class LocalAutoscaler:
                     )
                 self._scale_up_check = None
 
-        # 5. Headroom scale-up
+        # 5. Headroom scale-up (also gradually relax fault cap once cooldown passes and GPU is clear)
+        if (
+            self._fault_capped
+            and cur_now >= self._oom_cooldown_until
+            and snapshot is not None
+            and snapshot.temp_c < 75.0
+            and snapshot.vram_free_mb >= (self.per_worker_vram_mb + self.recovery_vram_reserve_mb(snapshot.vram_total_mb))
+        ):
+            self.effective_max_workers = min(self.max_workers, self.effective_max_workers + 1)
+            if self.effective_max_workers >= self.max_workers:
+                self._fault_capped = False
+
         can_consider_up = (
             snapshot is not None
             and booting_workers == 0
@@ -485,6 +623,20 @@ def _is_provider_alive(provider: Any) -> bool:
         except Exception:  # noqa: BLE001
             return False
     return False
+
+
+def _is_provider_healthy(provider: Any) -> bool:
+    if not _is_provider_alive(provider):
+        return False
+    if getattr(provider, "_poisoned", False) or getattr(provider, "_crashed", False):
+        return False
+    is_healthy_fn = getattr(provider, "is_healthy", None)
+    if callable(is_healthy_fn):
+        try:
+            return bool(is_healthy_fn())
+        except Exception:  # noqa: BLE001
+            return False
+    return True
 
 
 def _close_quietly(provider: Any, *, fast: bool = False) -> None:
@@ -599,7 +751,7 @@ class LocalRuntimePool:
                 return
             alive: List[Any] = []
             for p in self._idle_providers:
-                if _is_provider_alive(p):
+                if _is_provider_healthy(p):
                     alive.append(p)
                 else:
                     stale_to_close.append(p)
@@ -624,7 +776,7 @@ class LocalRuntimePool:
                 kept_count = len(alive)
 
         for p in stale_to_close:
-            _close_quietly(p)
+            _close_quietly(p, fast=True)
 
         if immediate_providers:
             if log:
@@ -660,7 +812,7 @@ class LocalRuntimePool:
                 self._signature = signature
             alive: List[Any] = []
             for p in self._idle_providers:
-                if _is_provider_alive(p):
+                if _is_provider_healthy(p):
                     alive.append(p)
                 else:
                     to_close.append(p)
@@ -670,7 +822,7 @@ class LocalRuntimePool:
             for p in checked_out:
                 self._active_providers[id(p)] = p
         for p in to_close:
-            _close_quietly(p)
+            _close_quietly(p, fast=True)
         return checked_out
 
     def checkin(
@@ -693,7 +845,7 @@ class LocalRuntimePool:
                 existing_ids = {id(p) for p in self._idle_providers}
                 alive_existing: List[Any] = []
                 for p in self._idle_providers:
-                    if _is_provider_alive(p):
+                    if _is_provider_healthy(p):
                         alive_existing.append(p)
                     else:
                         to_close.append(p)
@@ -701,7 +853,7 @@ class LocalRuntimePool:
                 for p in provider_list:
                     if id(p) in existing_ids:
                         continue
-                    if not _is_provider_alive(p):
+                    if not _is_provider_healthy(p):
                         to_close.append(p)
                         continue
                     if max_keep is not None and len(self._idle_providers) >= max(0, int(max_keep)):
@@ -711,12 +863,12 @@ class LocalRuntimePool:
                     existing_ids.add(id(p))
                     kept += 1
         for p in to_close:
-            _close_quietly(p)
+            _close_quietly(p, fast=True)
         return kept
 
     def warm_count(self) -> int:
         with self._lock:
-            return sum(1 for p in self._idle_providers if _is_provider_alive(p))
+            return sum(1 for p in self._idle_providers if _is_provider_healthy(p))
 
     def ensure_vram_headroom(
         self,

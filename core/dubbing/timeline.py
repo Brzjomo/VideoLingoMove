@@ -33,7 +33,9 @@ from .local_pool import (
     compute_vram_reserve_mb,
     estimate_worker_vram_mb,
     get_local_pool,
+    is_cuda_fatal_error,
     is_cuda_oom_error,
+    is_gpu_error,
     parse_local_workers,
     probe_gpu_metrics,
     recommend_local_workers,
@@ -1033,6 +1035,7 @@ def _synthesize_distributed(
     local_pool: Optional[LocalRuntimePool] = None,
     local_pool_signature: Optional[tuple] = None,
     low_vram_reserve: bool = False,
+    max_clean_gpu_recovery_attempts: int = 4,
 ) -> tuple[int, Dict[str, int]]:
     """Run local and/or Colab TTS workers concurrently over a pull-based TTSScheduler."""
     log_lock = threading.Lock()
@@ -1181,7 +1184,166 @@ def _synthesize_distributed(
     local_workers: Dict[str, Dict[str, Any]] = {}
     next_local_slot = {"value": 1}
     stop_scaler_event = threading.Event()
+    local_standby_event = threading.Event()
+    scaler_wake_event = threading.Event()
+    recovery_state: Dict[str, Any] = {
+        "consecutive_clean_faults": 0,
+        "disable_cuda_graph": False,
+        "recovered_once": False,
+    }
     scaler_thread: Optional[threading.Thread] = None
+
+    def _force_close_provider(target_provider: Any) -> None:
+        if target_provider is None:
+            return
+        if hasattr(target_provider, "_poisoned"):
+            target_provider._poisoned = True
+        try:
+            target_provider.close(timeout=1.0, force=True)
+        except TypeError:
+            try:
+                target_provider.close()
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _handle_local_gpu_fault(
+        *,
+        wid: str,
+        label: str,
+        provider: Any,
+        entry: Optional[Dict[str, Any]],
+        exc: Exception,
+        job_index: Optional[int],
+        job_output_path: Optional[Path],
+    ) -> None:
+        if job_output_path is not None:
+            try:
+                job_output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _force_close_provider(provider)
+        if local_pool is not None:
+            local_pool.unregister_active(provider)
+
+        err_msg = str(exc)
+        fatal_cuda = is_cuda_fatal_error(err_msg)
+
+        if job_index is not None:
+            scheduler.requeue_on_infra_error(wid, job_index, err_msg)
+
+        with local_workers_lock:
+            if entry is not None:
+                entry["state"] = "DEAD"
+            remaining_local = sum(
+                1 for e in local_workers.values()
+                if e.get("state") in ("STARTING", "READY", "BUSY")
+                and not e["retire_event"].is_set()
+            )
+            local_boot_cond.notify_all()
+        scheduler.set_worker_state(wid, "DEAD")
+
+        new_cap = autoscaler.record_gpu_fault(
+            remaining_local + 1,
+            kind=("cuda_fatal" if fatal_cuda else "oom"),
+        )
+        kind_label = "CUDA 上下文异常" if fatal_cuda else "显存不足（OOM）"
+        has_more_jobs = scheduler.has_unfinished_jobs()
+
+        if remaining_local > 0:
+            emit_log(
+                f"[{label}] 触发{kind_label}，已立即销毁该 worker 并释放显存"
+                f"（本地并发上限暂降至 {new_cap}），任务已无损重派"
+            )
+            should_probe_shed = (
+                local_workers_mode == "auto"
+                or local_dynamic_scale
+                or resource_probe is not None
+                or fatal_cuda
+            )
+            if should_probe_shed:
+                snap = probe_fn()
+                if snap is not None:
+                    allow_zero = bool(
+                        use_local_factory
+                        and snap.vram_free_mb < max(autoscaler.vram_critical_mb, 512.0)
+                    )
+                    shed = autoscaler.compute_shed_count(
+                        snap, remaining_local, allow_zero=allow_zero
+                    )
+                    for _ in range(shed):
+                        if not retire_one_local_worker(
+                            f"突发 GPU 压力（空闲显存 {snap.vram_free_mb / 1024.0:.1f} GB），主动释放本地 worker",
+                            allow_zero=allow_zero,
+                        ):
+                            break
+            with local_workers_lock:
+                still_alive = any(
+                    e.get("state") in ("STARTING", "READY", "BUSY")
+                    and not e["retire_event"].is_set()
+                    for e in local_workers.values()
+                )
+            if not still_alive and use_local_factory and has_more_jobs:
+                local_standby_event.set()
+                scaler_wake_event.set()
+            return
+
+        # No local worker remains active.
+        if not use_local_factory:
+            emit_log(f"[{label}] {kind_label}：{err_msg}")
+            if not scheduler.any_local_alive() and not scheduler.any_remote_alive():
+                scheduler.abort(RuntimeError(f"本地配音引擎失败：{err_msg}"))
+            return
+
+        if not has_more_jobs:
+            return
+
+        snap_now = probe_fn()
+        need_mb = (
+            autoscaler.per_worker_vram_mb + autoscaler.recovery_vram_reserve_mb(snap_now.vram_total_mb)
+            if snap_now is not None
+            else 0.0
+        )
+        vram_tight = snap_now is not None and snap_now.vram_free_mb < need_mb
+        with local_workers_lock:
+            if not vram_tight:
+                recovery_state["consecutive_clean_faults"] += 1
+                clean_faults = int(recovery_state["consecutive_clean_faults"])
+                if fatal_cuda and clean_faults >= 2 and not recovery_state["disable_cuda_graph"]:
+                    recovery_state["disable_cuda_graph"] = True
+                    emit_log(
+                        "[本地调度] 连续发生 CUDA 上下文异常，后续恢复将临时关闭 CUDA Graph 以提升稳定性"
+                    )
+            else:
+                clean_faults = 0
+
+        if not vram_tight and clean_faults > max(1, int(max_clean_gpu_recovery_attempts)):
+            if not scheduler.any_remote_alive():
+                scheduler.abort(RuntimeError(f"本地 GPU 连续异常且无法恢复：{err_msg}"))
+            else:
+                emit_log(
+                    f"[{label}] 本地 GPU 连续异常 {clean_faults} 次，暂时停用本地算力，交由 Colab 完成剩余任务"
+                )
+            return
+
+        local_standby_event.set()
+        scaler_wake_event.set()
+        if scheduler.any_remote_alive():
+            emit_log(
+                f"[{label}] 触发{kind_label}，已释放全部本地 worker 腾出 GPU 资源；"
+                "当前由 Colab 继续合成，待 GPU 资源空闲后自动恢复本地 worker"
+            )
+        elif vram_tight and snap_now is not None:
+            emit_log(
+                f"[{label}] 检测到 GPU 资源紧张（空闲显存 {snap_now.vram_free_mb / 1024.0:.1f}/"
+                f"{snap_now.vram_total_mb / 1024.0:.1f} GB），已主动让出全部本地 worker，"
+                "待资源空闲后自动恢复并重跑任务"
+            )
+        else:
+            emit_log(
+                f"[{label}] 触发{kind_label}，已清理坏上下文并释放显存，正在自动重建本地 worker 重试"
+            )
 
     def _run_one_local_worker(
         wid: str,
@@ -1190,6 +1352,9 @@ def _synthesize_distributed(
         entry: Optional[Dict[str, Any]] = None,
     ) -> None:
         label = _format_worker_label(wid)
+        worker_gpu_faulted = False
+        if use_local_factory and hasattr(provider, "defer_cuda_error_recovery"):
+            provider.defer_cuda_error_recovery = True
         if local_pool is not None:
             local_pool.register_active(provider)
         try:
@@ -1274,10 +1439,28 @@ def _synthesize_distributed(
                                 retryable=False,
                             )
                             break
+                    try:
+                        valid_file = (
+                            duration > 0
+                            and job.output_path.is_file()
+                            and job.output_path.stat().st_size > 0
+                        )
+                    except OSError:
+                        valid_file = False
+                    if not valid_file:
+                        try:
+                            job.output_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise TTSError("生成的配音音频为空或损坏")
                     t1 = time.monotonic()
                     job.duration = float(duration)
                     on_job_done(job)
                     scheduler.report_success(wid, job.index, duration)
+                    with local_workers_lock:
+                        recovery_state["consecutive_clean_faults"] = 0
+                    if not scheduler.has_unfinished_jobs():
+                        scaler_wake_event.set()
                     log_job_completed(wid, job, duration, elapsed=max(0.0, t1 - t0))
                     jchars = job_chars_list[job.index] if job.index < len(job_chars_list) else _clean_char_count(job.text)
                     with telem_lock:
@@ -1291,29 +1474,17 @@ def _synthesize_distributed(
                     scheduler.abort(exc)
                     break
                 except Exception as exc:  # noqa: BLE001
-                    if is_cuda_oom_error(str(exc)):
-                        with local_workers_lock:
-                            cur_active = max(
-                                1,
-                                sum(
-                                    1 for e in local_workers.values()
-                                    if e.get("state") in ("STARTING", "READY", "BUSY")
-                                ),
-                            )
-                        new_cap = autoscaler.record_oom(cur_active)
-                        with local_workers_lock:
-                            if entry is not None:
-                                entry["state"] = "RETIRED"
-                        scheduler.set_worker_state(wid, "RETIRED")
-                        has_fallback = scheduler.any_local_alive() or scheduler.any_remote_alive()
-                        if has_fallback:
-                            emit_log(
-                                f"[{label}] 触发显存不足（OOM），已释放该 worker 并把本地并发上限降至 {new_cap}，任务重派"
-                            )
-                            scheduler.report_failure(wid, job.index, str(exc), retryable=True)
-                        else:
-                            emit_log(f"[{label}] 显存不足（OOM）：{exc}")
-                            scheduler.report_failure(wid, job.index, str(exc), retryable=False)
+                    if is_gpu_error(str(exc)):
+                        worker_gpu_faulted = True
+                        _handle_local_gpu_fault(
+                            wid=wid,
+                            label=label,
+                            provider=provider,
+                            entry=entry,
+                            exc=exc,
+                            job_index=job.index,
+                            job_output_path=job.output_path,
+                        )
                         break
                     emit_log(f"[{label}] 第 {job.index + 1} 组失败：{exc}")
                     retryable = isinstance(exc, TTSError)
@@ -1334,44 +1505,49 @@ def _synthesize_distributed(
         except StopTask as exc:
             scheduler.abort(exc)
         except Exception as exc:  # noqa: BLE001
-            if is_cuda_oom_error(str(exc)):
+            if is_gpu_error(str(exc)):
+                worker_gpu_faulted = True
+                _handle_local_gpu_fault(
+                    wid=wid,
+                    label=label,
+                    provider=provider,
+                    entry=entry,
+                    exc=exc,
+                    job_index=None,
+                    job_output_path=None,
+                )
+            else:
+                emit_log(f"[{label}] 本地配音引擎异常：{exc}")
                 with local_workers_lock:
-                    cur_active = max(
-                        1,
-                        sum(
-                            1 for e in local_workers.values()
-                            if e.get("state") in ("STARTING", "READY", "BUSY")
-                        ),
-                    )
-                autoscaler.record_oom(cur_active)
-            emit_log(f"[{label}] 本地配音引擎异常：{exc}")
-            with local_workers_lock:
-                if entry is not None:
-                    entry["state"] = "DEAD"
-                local_boot_cond.notify_all()
-            scheduler.set_worker_state(wid, "DEAD")
-            if not scheduler.any_local_alive() and not scheduler.any_remote_alive():
-                scheduler.abort(RuntimeError(f"本地配音引擎失败：{exc}"))
+                    if entry is not None:
+                        entry["state"] = "DEAD"
+                    local_boot_cond.notify_all()
+                scheduler.set_worker_state(wid, "DEAD")
+                if not scheduler.any_local_alive() and not scheduler.any_remote_alive():
+                    scheduler.abort(RuntimeError(f"本地配音引擎失败：{exc}"))
         finally:
+            sig_matches = (
+                local_pool_signature is None
+                or len(local_pool_signature) < 5
+                or bool(getattr(provider, "cuda_graph", local_pool_signature[4])) == bool(local_pool_signature[4])
+            )
             park_warm = (
                 local_pool is not None
                 and local_pool_signature is not None
+                and sig_matches
                 and not retire_event.is_set()
+                and not worker_gpu_faulted
                 and (entry is None or entry.get("state") != "DEAD")
+                and not getattr(provider, "_poisoned", False)
+                and not getattr(provider, "_crashed", False)
                 and not isinstance(scheduler.fatal_error, StopTask)
             )
             if park_warm:
                 kept = local_pool.checkin(local_pool_signature, [provider])
                 if kept == 0:
-                    try:
-                        provider.close()
-                    except Exception:
-                        pass
+                    _force_close_provider(provider)
             else:
-                try:
-                    provider.close()
-                except Exception:
-                    pass
+                _force_close_provider(provider)
             if local_pool is not None:
                 local_pool.unregister_active(provider)
             scheduler.notify_all()
@@ -1402,6 +1578,8 @@ def _synthesize_distributed(
                     provider.log = emit_log
             else:
                 provider = local_worker_factory(wid)
+                if recovery_state["disable_cuda_graph"] and hasattr(provider, "cuda_graph"):
+                    provider.cuda_graph = False
             entry: Dict[str, Any] = {
                 "slot": slot_num,
                 "provider": provider,
@@ -1410,6 +1588,7 @@ def _synthesize_distributed(
                 "state": "STARTING",
             }
             local_workers[wid] = entry
+        scheduler.clear_worker_failures(wid)
         scheduler.register_worker(wid, "local", "STARTING")
         thread = threading.Thread(
             target=_run_one_local_worker,
@@ -1424,9 +1603,10 @@ def _synthesize_distributed(
         thread.start()
         return thread
 
-    def retire_one_local_worker(reason: str) -> bool:
+    def retire_one_local_worker(reason: str, *, allow_zero: bool = False) -> bool:
         chosen_wid = ""
         chosen_slot = 0
+        min_keep = 0 if allow_zero else 1
         with local_workers_lock:
             candidates = [
                 (wid, e)
@@ -1434,7 +1614,7 @@ def _synthesize_distributed(
                 if e.get("state") in ("STARTING", "READY", "BUSY")
                 and not e["retire_event"].is_set()
             ]
-            if len(candidates) <= 1:
+            if len(candidates) <= min_keep:
                 return False
             candidates.sort(
                 key=lambda item: (
@@ -1514,7 +1694,11 @@ def _synthesize_distributed(
             for slot_idx in range(start_slot, initial_target + 1):
                 # Stagger startup: wait until previous local worker finishes loading weights
                 with local_boot_cond:
-                    while not stop_scaler_event.is_set() and scheduler.has_unfinished_jobs():
+                    while (
+                        not stop_scaler_event.is_set()
+                        and not local_standby_event.is_set()
+                        and scheduler.has_unfinished_jobs()
+                    ):
                         any_booting = any(
                             e.get("state") == "STARTING" for e in local_workers.values()
                         )
@@ -1525,7 +1709,7 @@ def _synthesize_distributed(
                         if not any_alive or not any_booting:
                             break
                         local_boot_cond.wait(timeout=0.05)
-                if stop_scaler_event.is_set() or not scheduler.has_unfinished_jobs():
+                if stop_scaler_event.is_set() or local_standby_event.is_set() or not scheduler.has_unfinished_jobs():
                     break
                 with local_workers_lock:
                     alive_now = sum(
@@ -1553,18 +1737,45 @@ def _synthesize_distributed(
                             break
                 spawn_local_worker()
 
-            if not (local_workers_mode == "auto" and local_dynamic_scale):
-                return
-
+            last_standby_log_at = -1e9
             while not stop_scaler_event.is_set() and scheduler.has_unfinished_jobs():
-                deadline = time.monotonic() + max(0.05, float(autoscale_interval))
-                while not stop_scaler_event.is_set() and scheduler.has_unfinished_jobs():
+                with local_workers_lock:
+                    need_fixed_topup = (
+                        local_workers_mode != "auto"
+                        and recovery_state["recovered_once"]
+                        and sum(
+                            1 for e in local_workers.values()
+                            if e.get("state") in ("STARTING", "READY", "BUSY")
+                            and not e["retire_event"].is_set()
+                        ) < min(max(1, int(local_workers_target or 1)), autoscaler.effective_max_workers)
+                    )
+                if not (
+                    (local_workers_mode == "auto" and local_dynamic_scale)
+                    or local_standby_event.is_set()
+                    or need_fixed_topup
+                ):
+                    scaler_wake_event.wait(timeout=0.5)
+                    scaler_wake_event.clear()
+                    continue
+
+                if local_standby_event.is_set():
+                    wait_seconds = min(max(0.05, float(autoscale_interval)), 5.0)
+                else:
+                    wait_seconds = max(0.05, float(autoscale_interval))
+                deadline = time.monotonic() + wait_seconds
+                while (
+                    not stop_scaler_event.is_set()
+                    and not scaler_wake_event.is_set()
+                    and scheduler.has_unfinished_jobs()
+                ):
                     remaining_wait = deadline - time.monotonic()
                     if remaining_wait <= 0:
                         break
-                    stop_scaler_event.wait(min(0.25, remaining_wait))
+                    scaler_wake_event.wait(min(0.25, remaining_wait))
+                scaler_wake_event.clear()
                 if stop_scaler_event.is_set() or not scheduler.has_unfinished_jobs():
                     break
+
                 with local_workers_lock:
                     active_cnt = sum(
                         1 for e in local_workers.values()
@@ -1575,8 +1786,76 @@ def _synthesize_distributed(
                         1 for e in local_workers.values()
                         if e.get("state") == "STARTING"
                     )
+
                 if active_cnt <= 0:
-                    break
+                    if not local_standby_event.is_set():
+                        break
+                    snap = probe_fn()
+                    if snap is not None and snap.vram_free_mb < (
+                        autoscaler.per_worker_vram_mb + autoscaler.recovery_vram_reserve_mb(snap.vram_total_mb)
+                    ):
+                        try:
+                            reclaimed = detect_and_reclaim_main_process_vram(
+                                threshold_mb=256.0,
+                                log=emit_log,
+                                reason="GPU 待机恢复前主进程显存回收",
+                            )
+                        except Exception:  # noqa: BLE001
+                            reclaimed = 0.0
+                        if reclaimed > 0.0:
+                            snap = probe_fn()
+                    if snap is not None:
+                        ok, msg = autoscaler.evaluate_standby_recovery(snap)
+                        if ok:
+                            local_standby_event.clear()
+                            with local_workers_lock:
+                                recovery_state["recovered_once"] = True
+                            emit_log(f"[本地调度] {msg}")
+                            spawn_local_worker()
+                        elif msg and (time.monotonic() - last_standby_log_at) >= 30.0:
+                            last_standby_log_at = time.monotonic()
+                            emit_log(f"[本地调度] 等待 GPU 资源空闲恢复（{msg}）…")
+                    else:
+                        with local_workers_lock:
+                            clean_faults = int(recovery_state["consecutive_clean_faults"])
+                        if clean_faults <= max(1, int(max_clean_gpu_recovery_attempts)):
+                            local_standby_event.clear()
+                            with local_workers_lock:
+                                recovery_state["recovered_once"] = True
+                            emit_log("[本地调度] 尝试重建本地配音 worker 恢复合成…")
+                            spawn_local_worker()
+                        elif not scheduler.any_remote_alive():
+                            scheduler.abort(RuntimeError("本地 GPU 连续异常且无法恢复"))
+                            break
+                    continue
+
+                if local_workers_mode != "auto":
+                    if (
+                        recovery_state["recovered_once"]
+                        and booting_cnt == 0
+                        and active_cnt < min(max(1, int(local_workers_target or 1)), autoscaler.effective_max_workers)
+                    ):
+                        snap = probe_fn()
+                        if snap is not None:
+                            need_mb = autoscaler.per_worker_vram_mb + autoscaler.recovery_vram_reserve_mb(
+                                snap.vram_total_mb
+                            )
+                            if snap.vram_free_mb >= need_mb and snap.temp_c < 75.0:
+                                emit_log(
+                                    f"[本地调度] GPU 资源充足（空闲显存 {snap.vram_free_mb / 1024.0:.1f} GB），"
+                                    f"恢复并发拉起第 {active_cnt + 1} 个本地 worker"
+                                )
+                                spawn_local_worker()
+                        else:
+                            with local_workers_lock:
+                                clean_faults = int(recovery_state["consecutive_clean_faults"])
+                            if clean_faults == 0:
+                                spawn_local_worker()
+                    continue
+
+                if not local_dynamic_scale:
+                    continue
+
                 _, local_pending = scheduler.pending_stats()
                 _, _, _, local_rate = local_tracker.snapshot()
                 snap = probe_fn()
@@ -1602,7 +1881,9 @@ def _synthesize_distributed(
                     emit_log(f"[本地调度] {decision.reason}")
                     spawn_local_worker()
                 elif decision.action == "scale_down":
-                    retire_one_local_worker(decision.reason)
+                    for _ in range(max(1, int(decision.delta or 1))):
+                        if not retire_one_local_worker(decision.reason):
+                            break
         except Exception as exc:  # noqa: BLE001
             emit_log(f"[本地调度] 动态扩缩容线程异常：{exc}")
 
@@ -1938,9 +2219,8 @@ def _synthesize_distributed(
             else:
                 first_id = "local" if (local_workers_mode == "fixed" and local_workers_target <= 1) else "local-1"
                 spawn_local_worker(forced_id=first_id)
-            if local_workers_mode == "auto" or local_workers_target > 1:
-                scaler_thread = threading.Thread(target=run_local_scaler, name="tts-local-scaler", daemon=True)
-                scaler_thread.start()
+            scaler_thread = threading.Thread(target=run_local_scaler, name="tts-local-scaler", daemon=True)
+            scaler_thread.start()
         elif use_legacy_local:
             assert local_provider is not None
             legacy_retire = threading.Event()
@@ -1986,6 +2266,7 @@ def _synthesize_distributed(
             pending[0].join(timeout=0.2)
     finally:
         stop_scaler_event.set()
+        scaler_wake_event.set()
         with local_boot_cond:
             local_boot_cond.notify_all()
         if scaler_thread is not None and scaler_thread.is_alive():
@@ -2315,20 +2596,101 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
                 if not cached:
                     assert provider is not None
                     synth_t0 = time.monotonic()
-                    duration = provider.synthesize_with_retry(
-                        text, Path(voice["audio"]) if voice.get("audio") else None,
-                        reference_text, raw, task=voice.get("task", "TTS"),
-                        ip=voice.get("ip") or None)
-                    if duration > max(10.0, window * 3.0):
-                        log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
-                        duration = provider.synthesize_with_retry(
-                            text, Path(voice["audio"]) if voice.get("audio") else None,
-                            reference_text, raw, task=voice.get("task", "TTS"),
-                            ip=voice.get("ip") or None)
-                        if duration > max(10.0, window * 3.0):
-                            raise RuntimeError(
-                                f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
+                    single_gpu_faults = 0
+                    single_disable_cg = False
+                    single_vram_est = estimate_worker_vram_mb(model, local_variant)
+                    while True:
+                        eu.check_cancel()
+                        try:
+                            duration = provider.synthesize_with_retry(
+                                text, Path(voice["audio"]) if voice.get("audio") else None,
+                                reference_text, raw, task=voice.get("task", "TTS"),
+                                ip=voice.get("ip") or None)
+                            if duration > max(10.0, window * 3.0):
+                                log(f"配音 {index + 1} 时长异常（{duration:.1f}s），重试一次")
+                                duration = provider.synthesize_with_retry(
+                                    text, Path(voice["audio"]) if voice.get("audio") else None,
+                                    reference_text, raw, task=voice.get("task", "TTS"),
+                                    ip=voice.get("ip") or None)
+                                if duration > max(10.0, window * 3.0):
+                                    raise RuntimeError(
+                                        f"配音时长异常：第 {index + 1} 组 {duration:.1f}s（字幕窗口 {window:.1f}s）"
+                                    )
+                            try:
+                                valid_file = duration > 0 and raw.is_file() and raw.stat().st_size > 0
+                            except OSError:
+                                valid_file = False
+                            if not valid_file:
+                                try:
+                                    raw.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                raise TTSError("生成的配音音频为空或损坏")
+                            break
+                        except TTSError as gpu_exc:
+                            if not is_gpu_error(str(gpu_exc)):
+                                raise
+                            try:
+                                raw.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            if hasattr(provider, "_poisoned"):
+                                provider._poisoned = True
+                            try:
+                                provider.close(timeout=1.0, force=True)
+                            except TypeError:
+                                provider.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            if local_pool_obj is not None:
+                                local_pool_obj.unregister_active(provider)
+
+                            snap = probe_gpu_metrics(device)
+                            reserve_mb = compute_vram_reserve_mb(
+                                snap.vram_total_mb if snap is not None else 0.0,
+                                low_reserve=low_vram_reserve,
                             )
+                            need_mb = single_vram_est + reserve_mb
+                            vram_tight = snap is not None and snap.vram_free_mb < need_mb
+                            if vram_tight:
+                                log(
+                                    f"[本地] 检测到 GPU 资源紧张（空闲显存 "
+                                    f"{snap.vram_free_mb / 1024.0:.1f}/{snap.vram_total_mb / 1024.0:.1f} GB），"
+                                    "已释放配音进程，等待资源空闲后自动恢复并重试当前句…"
+                                )
+                                ready_streak = 0
+                                while ready_streak < 2:
+                                    eu.check_cancel()
+                                    for _ in range(12):
+                                        eu.check_cancel()
+                                        time.sleep(0.25)
+                                    snap_wait = probe_gpu_metrics(device)
+                                    if snap_wait is None:
+                                        break
+                                    reserve_wait = compute_vram_reserve_mb(
+                                        snap_wait.vram_total_mb, low_reserve=low_vram_reserve
+                                    )
+                                    if snap_wait.vram_free_mb >= (single_vram_est + reserve_wait) and snap_wait.temp_c < 80.0:
+                                        ready_streak += 1
+                                    else:
+                                        ready_streak = 0
+                            else:
+                                single_gpu_faults += 1
+                                if is_cuda_fatal_error(str(gpu_exc)) and single_gpu_faults >= 2:
+                                    single_disable_cg = True
+                                if single_gpu_faults > 4:
+                                    raise
+                                log(
+                                    f"[本地] 触发 GPU 异常（{single_gpu_faults}/4），"
+                                    "已销毁坏上下文并重启配音引擎重试当前句"
+                                )
+                            provider = make_local_provider("local")
+                            if single_disable_cg and hasattr(provider, "cuda_graph"):
+                                provider.cuda_graph = False
+                            if local_pool_obj is not None:
+                                local_pool_obj.register_active(provider)
+                            provider.start()
+                            detected_sample_rate = getattr(provider, "sample_rate", 44100) or 44100
                     synth_t1 = time.monotonic()
                     jchars = _clean_char_count(text)
                     telemetry["local_synth_seconds"] = round(
@@ -2568,11 +2930,20 @@ def run_dubbing(media: Path, log: Callable[[str], None] = print,
     finally:
         flush_cache()
         if provider is not None:
-            if single_worker_ok and local_pool_obj is not None:
+            healthy = getattr(provider, "is_healthy", lambda: True)()
+            sig_matches = bool(
+                getattr(provider, "cuda_graph", local_pool_sig[4])
+            ) == bool(local_pool_sig[4])
+            if single_worker_ok and healthy and sig_matches and local_pool_obj is not None:
                 if local_pool_obj.checkin(local_pool_sig, [provider]) == 0:
                     provider.close()
             else:
-                provider.close()
+                try:
+                    provider.close(timeout=1.0, force=True)
+                except TypeError:
+                    provider.close()
+                except Exception:  # noqa: BLE001
+                    pass
             if local_pool_obj is not None:
                 local_pool_obj.unregister_active(provider)
         if single_pool_busy and local_pool_obj is not None:

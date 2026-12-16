@@ -2,7 +2,7 @@
 title: 配音（Ming-3.0-tts）设计方案
 layer: 05-guides
 status: implemented-experimental
-last_verified: 2026-12-14
+last_verified: 2026-12-16
 ---
 
 # 配音（Ming-3.0-tts）设计方案
@@ -561,3 +561,12 @@ TTS 会一路合成到整段结束；点停止则引擎线程继续跑，最后�
 2. **极低显存预留模式（`dubbing.low_vram_reserve`，默认 `false`）**：
    - 配置入口位于「配音（TTS）→ 基础与运行环境 → 本地并发」下的「极低显存预留」复选框（`app/dubbing_settings.py`）与 `config.example.yaml`。
    - 开启后，`compute_vram_reserve_mb(..., low_reserve=True)` 将预留由默认的 `1.5–2.0 GB` 降至 `256 MB`（约 `0.25 GB`）；`LocalAutoscaler(low_vram_reserve=True)` 将持续降容门槛从 `1536 MB` 降至 `256 MB`、紧急降容门槛从 `1024 MB` 降至 `128 MB`（防止刚扩容出的 worker 立刻被降容回收，若仍触发 OOM 则由既有 OOM 降上限重派兜底）；同步放宽 Qwen ASR 批处理预留（`384 MB`）与 `step2_asr` 转录前 `ensure_vram_headroom` 门槛。
+
+## 二十二、CUDA 致命错误隔离、GPU 突发让出与空闲自动恢复（v4.3.46）
+
+- **事故根因**：后台高显存/算力抢占导致个别 worker 触发粘性 `CUDA error: an illegal memory access was encountered` 后，旧逻辑仅将该错误当成普通 `TTSError` 返回 JSON 错误，子进程未退出且仍被 `LocalRuntimePool.checkin()` 归还热池，进而污染后续所有视频。
+- **四层防护**：
+  1. **worker 自退（`ming_worker.py`）**：识别不可恢复 CUDA 上下文异常后删除半成品 WAV、回报 `fatal_cuda: true` 并立即退出子进程释放显存；OOM 时清理 CUDA 缓存。
+  2. **毒化强杀（`ming.py`）**：`MingProvider` 新增 `_poisoned`、`is_healthy()` 与 `defer_cuda_error_recovery`，致命 CUDA 错误立即强杀进程并由调度器统筹恢复。
+  3. **热池健康守卫（`local_pool.py`）**：`LocalRuntimePool` 统一通过 `_is_provider_healthy()` 校验 `checkin` / `checkout` / `warm_count` / `mark_idle`，毒化或崩溃实例绝不入池/出池。
+  4. **无损重派与突发让出恢复（`scheduler.py` / `timeline.py` / `LocalAutoscaler`）**：GPU 故障通过 `requeue_on_infra_error()` 无损重派（不扣减 `attempts`）；突发低显存按缺口多实例缩容甚至退至 0 本地 worker 待机（混合模式下由 Colab 继续），待 `nvidia-smi` 空闲恢复后自动重建并回升并发；显存充裕下连续致命异常时临时降级关闭 CUDA Graph（仅内存级生效、作用域限当前视频且不回流热池，下一视频或重启自动恢复 `config.yaml` 原设置）。

@@ -14,6 +14,8 @@ from typing import Callable, Optional
 
 from core.subprocess_utils import popen_hidden, run_hidden
 
+from .local_pool import is_cuda_fatal_error, is_cuda_oom_error
+
 
 class TTSError(RuntimeError):
     pass
@@ -61,6 +63,17 @@ class MingProvider:
         self._stderr_path: Optional[Path] = None
         self._stderr_file = None
         self._crashed = False
+        self._poisoned = False
+        self.defer_cuda_error_recovery = False
+
+    def is_healthy(self) -> bool:
+        """Return True only when worker subprocess is alive and CUDA context is not poisoned."""
+        return (
+            self.process is not None
+            and self.process.poll() is None
+            and not self._poisoned
+            and not self._crashed
+        )
 
     @property
     def worker_script(self) -> Path:
@@ -231,6 +244,7 @@ class MingProvider:
             # 上一轮 worker 已经死了：回收句柄，避免句柄/handle 泄漏
             self._kill_process()
         self._crashed = False
+        self._poisoned = False
         self.cuda_graph_active = False
         self._wait_for_runtime()
         if not self.worker_script.is_file():
@@ -339,7 +353,16 @@ class MingProvider:
         except json.JSONDecodeError:
             raise TTSError(f"配音引擎返回异常：{line[:500]}")
         if data.get("error"):
-            raise TTSError(str(data["error"]))
+            err_text = str(data["error"])
+            fatal_cuda = bool(data.get("fatal_cuda")) or is_cuda_fatal_error(err_text)
+            cuda_oom = bool(data.get("cuda_oom")) or is_cuda_oom_error(err_text)
+            if fatal_cuda:
+                self._poisoned = True
+                self._crashed = True
+                self.close(timeout=1.0, force=True)
+            elif cuda_oom and self.defer_cuda_error_recovery:
+                self._poisoned = True
+            raise TTSError(err_text)
         return float(data["duration"])
 
     def synthesize_with_retry(self, text: str, reference_wav: Optional[Path],
@@ -358,6 +381,10 @@ class MingProvider:
                                        output_wav, task=task, ip=ip)
             except TTSError as error:
                 last_error = error
+                if self.defer_cuda_error_recovery and (
+                    is_cuda_oom_error(str(error)) or is_cuda_fatal_error(str(error))
+                ):
+                    raise
                 crashed = self._crashed
                 if attempt >= attempts or not crashed:
                     raise

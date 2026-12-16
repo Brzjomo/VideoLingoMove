@@ -1082,5 +1082,498 @@ class TestLocalRuntimePool(unittest.TestCase):
         self.assertEqual(pool.idle_remaining_seconds(), 0.0)
 
 
+class TestCudaFaultRecoveryAndShedding(unittest.TestCase):
+    def test_cuda_error_classification_helpers(self):
+        self.assertTrue(local_pool.is_cuda_oom_error("CUDA out of memory. Tried to allocate 200 MiB"))
+        self.assertFalse(local_pool.is_cuda_fatal_error("CUDA out of memory. Tried to allocate 200 MiB"))
+        self.assertTrue(local_pool.is_gpu_error("CUDA out of memory"))
+
+        for msg in (
+            "RuntimeError: CUDA error: an illegal memory access was encountered",
+            "CUDA error: device-side assert triggered",
+            "RuntimeError: CUDA error: unspecified launch failure",
+            "CUDNN_STATUS_EXECUTION_FAILED",
+            "CUBLAS_STATUS_INTERNAL_ERROR",
+        ):
+            self.assertTrue(local_pool.is_cuda_fatal_error(msg), msg)
+            self.assertFalse(local_pool.is_cuda_oom_error(msg), msg)
+            self.assertTrue(local_pool.is_gpu_error(msg), msg)
+
+        self.assertFalse(local_pool.is_gpu_error("ValueError: text/output required"))
+
+    def test_pool_rejects_poisoned_or_unhealthy_providers(self):
+        pool = local_pool.LocalRuntimePool()
+        sig = ("repo", "python", "model", "cuda:0", True)
+
+        class HealthAwareProvider:
+            def __init__(self, wid: str, *, poisoned: bool = False, healthy: bool = True):
+                self.wid = wid
+                self._poisoned = poisoned
+                self._healthy = healthy
+                self.alive = True
+                self.closed = False
+
+            def is_alive(self) -> bool:
+                return self.alive
+
+            def is_healthy(self) -> bool:
+                return self.alive and not self._poisoned and self._healthy
+
+            def close(self, *, timeout: float = 5.0, force: bool = False) -> None:
+                self.alive = False
+                self.closed = True
+
+        healthy_p = HealthAwareProvider("ok")
+        poisoned_p = HealthAwareProvider("poisoned", poisoned=True)
+        unhealthy_p = HealthAwareProvider("unhealthy", healthy=False)
+        kept = pool.checkin(sig, [poisoned_p, healthy_p, unhealthy_p])
+        self.assertEqual(kept, 1)
+        self.assertTrue(poisoned_p.closed)
+        self.assertTrue(unhealthy_p.closed)
+        self.assertFalse(healthy_p.closed)
+
+        # Even if an already-parked provider gets poisoned later, checkout drops and closes it
+        healthy_p._poisoned = True  # noqa: SLF001
+        self.assertEqual(pool.warm_count(), 0)
+        self.assertEqual(pool.checkout(sig), [])
+        self.assertTrue(healthy_p.closed)
+
+    def test_autoscaler_multi_drop_shedding_and_cooldown_cap_recovery(self):
+        scaler = local_pool.LocalAutoscaler(
+            per_worker_vram_mb=3600.0,
+            min_workers=1,
+            max_workers=5,
+            scale_up_cooldown_s=10.0,
+            scale_down_cooldown_s=10.0,
+            critical_down_cooldown_s=5.0,
+            oom_cooldown_s=30.0,
+            hysteresis=2,
+            low_vram_reserve=False,
+        )
+        # Critical low VRAM with 5 active workers -> sheds multiple workers at once
+        crit = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=100.0)
+        d_crit = scaler.evaluate(crit, active_workers=5, booting_workers=0, pending_local_jobs=20, now=100.0)
+        self.assertEqual(d_crit.action, "scale_down")
+        self.assertEqual(d_crit.delta, 1)  # (2048 - 100) / 3600 = 1
+        scaler2 = local_pool.LocalAutoscaler(
+            per_worker_vram_mb=2000.0,
+            min_workers=1,
+            max_workers=5,
+            critical_down_cooldown_s=0.0,
+            low_vram_reserve=False,
+        )
+        d_crit2 = scaler2.evaluate(crit, active_workers=5, booting_workers=0, pending_local_jobs=20, now=100.0)
+        self.assertEqual(d_crit2.action, "scale_down")
+        self.assertEqual(d_crit2.delta, 1)
+        # Large reserve deficit (say reserve=2048 vs free=-? no, e.g. 1600 per worker with 8192 total -> reserve 1536, or compute_shed_count)
+        self.assertEqual(scaler.compute_shed_count(crit, remaining_workers=4, allow_zero=True), 1)
+        tight_many = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=200.0)
+        scaler_small_cost = local_pool.LocalAutoscaler(per_worker_vram_mb=1500.0, min_workers=1, max_workers=5)
+        self.assertEqual(scaler_small_cost.compute_shed_count(tight_many, remaining_workers=3, allow_zero=True), 2)
+
+        # Record GPU fault drops cap to 2, then after oom_cooldown_s with free VRAM it relaxes back up
+        self.assertEqual(scaler.record_gpu_fault(active_workers=3, kind="cuda_fatal", now=200.0), 2)
+        self.assertEqual(scaler.effective_max_workers, 2)
+        clear_snap = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=10000.0, power_draw_w=80.0, power_limit_w=320.0)
+        scaler.evaluate(clear_snap, active_workers=2, booting_workers=0, pending_local_jobs=20, now=235.0)
+        self.assertEqual(scaler.effective_max_workers, 3)
+
+        # Standby recovery requires hysteresis consecutive healthy snapshots
+        ok1, _ = scaler.evaluate_standby_recovery(tight_many)
+        self.assertFalse(ok1)
+        ok2, _ = scaler.evaluate_standby_recovery(clear_snap)
+        self.assertFalse(ok2)
+        ok3, reason = scaler.evaluate_standby_recovery(clear_snap)
+        self.assertTrue(ok3)
+        self.assertIn("恢复本地配音 worker", reason)
+
+    def test_scheduler_requeue_on_infra_error_preserves_attempts_and_bounds_retries(self):
+        jobs = [scheduler.TTSJob(0, "测试句子", 2.0, "k0", Path("0.wav"), prefer_remote=False, max_infra_retries=2)]
+        sched = scheduler.TTSScheduler(jobs, prefer_numeric_remote=False)
+        sched.register_worker("local-1", "local", "READY")
+        job = sched.claim_next("local-1", "local")
+        self.assertIsNotNone(job)
+        self.assertEqual(job.attempts, 1)
+
+        self.assertTrue(sched.requeue_on_infra_error("local-1", 0, "CUDA illegal memory access"))
+        self.assertEqual(job.status, "PENDING")
+        self.assertEqual(job.attempts, 0)
+        self.assertEqual(job.infra_retries, 1)
+
+        sched.register_worker("local-2", "local", "READY")
+        job2 = sched.claim_next("local-2", "local")
+        self.assertIs(job2, job)
+        self.assertTrue(sched.requeue_on_infra_error("local-2", 0, "CUDA OOM"))
+        self.assertEqual(job.infra_retries, 2)
+
+        sched.register_worker("local-3", "local", "READY")
+        self.assertIsNotNone(sched.claim_next("local-3", "local"))
+        self.assertFalse(sched.requeue_on_infra_error("local-3", 0, "CUDA still broken"))
+        self.assertEqual(job.status, "FAILED")
+        self.assertIsNotNone(sched.fatal_error)
+
+    def test_poisoned_warm_workers_evicted_and_fresh_workers_finish_all_jobs(self):
+        """Simulate the exact incident: 3 warm workers fail with illegal memory access, must be destroyed and replaced."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = local_pool.LocalRuntimePool()
+            sig = ("repo", "python", "model-0.5b", "cuda:0", True)
+            lock = threading.Lock()
+            closed = []
+            created = []
+
+            class WarmFaultyOrHealthyWorker:
+                sample_rate = 44100
+
+                def __init__(self, wid: str, *, poisoned_boot: bool = False):
+                    self.worker_id = wid
+                    self.log = print
+                    self.cuda_graph = True
+                    self.defer_cuda_error_recovery = False
+                    self._poisoned = False
+                    self._crashed = False
+                    self._alive = True
+                    self._poisoned_boot = poisoned_boot
+
+                def is_alive(self) -> bool:
+                    return self._alive
+
+                def is_healthy(self) -> bool:
+                    return self._alive and not self._poisoned and not self._crashed
+
+                def start(self):
+                    self._alive = True
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    if self._poisoned_boot:
+                        self._poisoned = True
+                        raise timeline.TTSError("RuntimeError: CUDA error: an illegal memory access was encountered")
+                    time.sleep(0.02)
+                    Path(output_path).write_bytes(b"RIFF-ok")
+                    return 1.2
+
+                def close(self, *, timeout: float = 5.0, force: bool = False):
+                    self._alive = False
+                    with lock:
+                        closed.append(self.worker_id)
+
+            warm_poisoned = [WarmFaultyOrHealthyWorker(f"local-{i}", poisoned_boot=True) for i in (14, 18, 19)]
+            self.assertEqual(pool.checkin(sig, warm_poisoned), 3)
+
+            def factory(wid: str):
+                with lock:
+                    created.append(wid)
+                return WarmFaultyOrHealthyWorker(wid, poisoned_boot=False)
+
+            jobs = [
+                scheduler.TTSJob(i, f"第{i}句字幕文本。", 2.0, f"k{i}", root / f"j{i}.wav", prefer_remote=False)
+                for i in range(12)
+            ]
+            logs = []
+            clear_snap = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=12000.0, temp_c=40.0)
+            pool.mark_busy()
+            with mock.patch.object(timeline, "LocalAutoscaler", side_effect=_fast_scaler):
+                sr, stats = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=None,
+                    colab_count=0,
+                    colab_variant="0.5b",
+                    colab_accelerator="auto",
+                    colab_shape="standard",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=False,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _j: None,
+                    log=logs.append,
+                    local_worker_factory=factory,
+                    local_workers_mode="auto",
+                    local_workers_target=1,
+                    local_dynamic_scale=True,
+                    resource_probe=lambda: clear_snap,
+                    autoscale_interval=0.05,
+                    local_pool=pool,
+                    local_pool_signature=sig,
+                )
+
+            self.assertEqual(sr, 44100)
+            self.assertEqual(sum(stats.values()), 12)
+            for j in jobs:
+                self.assertEqual(j.output_path.read_bytes(), b"RIFF-ok")
+            for wid in ("local-14", "local-18", "local-19"):
+                self.assertIn(wid, closed)
+                self.assertNotIn(wid, stats)
+            self.assertGreaterEqual(len(created), 1)
+            self.assertGreaterEqual(pool.warm_count(), 1)
+            # Only healthy fresh workers remain in the warm pool
+            checked_out = pool.checkout(sig)
+            self.assertTrue(all(not w._poisoned_boot and w.is_healthy() for w in checked_out))  # noqa: SLF001
+            pool.release_all()
+
+    def test_gpu_pressure_yields_all_local_workers_then_recovers_when_clear(self):
+        """External GPU spike triggers fault -> yields to 0 local workers -> recovers & completes when VRAM frees."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = threading.Lock()
+            pressure_active = {"on": False}
+            cleared_event = threading.Event()
+            seen_events = []
+
+            class AdaptiveWorker:
+                sample_rate = 44100
+
+                def __init__(self, wid: str):
+                    self.worker_id = wid
+                    self.cuda_graph = True
+                    self.defer_cuda_error_recovery = False
+                    self._poisoned = False
+                    self._crashed = False
+                    self.calls = 0
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    self.calls += 1
+                    if self.worker_id in ("local", "local-1") and self.calls == 2:
+                        # Trigger external GPU contention right before failing
+                        pressure_active["on"] = True
+                        raise timeline.TTSError("CUDA out of memory")
+                    if pressure_active["on"] and not cleared_event.is_set():
+                        raise timeline.TTSError("CUDA out of memory")
+                    time.sleep(0.02)
+                    Path(output_path).write_bytes(b"RIFF-recovered")
+                    return 1.0
+
+                def close(self, *, timeout: float = 5.0, force: bool = False):
+                    with lock:
+                        seen_events.append(f"close:{self.worker_id}")
+
+            probe_state = {"standby_probes": 0}
+
+            def fake_probe():
+                if pressure_active["on"] and not cleared_event.is_set():
+                    probe_state["standby_probes"] += 1
+                    if probe_state["standby_probes"] >= 3:
+                        pressure_active["on"] = False
+                        cleared_event.set()
+                        return _make_snapshot(vram_total_mb=20480.0, vram_free_mb=15000.0, temp_c=42.0)
+                    return _make_snapshot(vram_total_mb=20480.0, vram_free_mb=400.0, temp_c=60.0)
+                return _make_snapshot(vram_total_mb=20480.0, vram_free_mb=15000.0, temp_c=42.0)
+
+            jobs = [
+                scheduler.TTSJob(i, f"资源让出与恢复第{i}句。", 2.0, f"k{i}", root / f"j{i}.wav", prefer_remote=False)
+                for i in range(6)
+            ]
+            logs = []
+            with mock.patch.object(timeline, "LocalAutoscaler", side_effect=_fast_scaler):
+                sr, stats = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=None,
+                    colab_count=0,
+                    colab_variant="0.5b",
+                    colab_accelerator="auto",
+                    colab_shape="standard",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=False,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _j: None,
+                    log=logs.append,
+                    local_worker_factory=lambda wid: AdaptiveWorker(wid),
+                    local_workers_mode="fixed",
+                    local_workers_target=1,
+                    local_dynamic_scale=False,
+                    resource_probe=fake_probe,
+                    autoscale_interval=0.05,
+                )
+
+            self.assertEqual(sr, 44100)
+            self.assertEqual(sum(stats.values()), 6)
+            self.assertTrue(cleared_event.is_set())
+            self.assertTrue(any("主动让出全部本地 worker" in m for m in logs), logs)
+            self.assertTrue(any("恢复本地配音 worker" in m for m in logs), logs)
+
+    def test_hybrid_mode_local_yields_to_colab_and_recovers_when_vram_frees(self):
+        """In hybrid mode, local failure yields GPU while Colab continues, then local resumes when VRAM clears."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            colab_started = threading.Event()
+            vram_freed = threading.Event()
+            local_created = []
+
+            class HybridLocalWorker:
+                sample_rate = 44100
+
+                def __init__(self, wid: str):
+                    self.worker_id = wid
+                    self.cuda_graph = True
+                    self.defer_cuda_error_recovery = False
+                    self._poisoned = False
+
+                def start(self):
+                    return None
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    if self.worker_id in ("local", "local-1"):
+                        colab_started.wait(timeout=2.0)
+                        raise timeline.TTSError("RuntimeError: CUDA error: an illegal memory access was encountered")
+                    time.sleep(0.02)
+                    Path(output_path).write_bytes(b"RIFF-local")
+                    return 1.0
+
+                def close(self, *, timeout: float = 5.0, force: bool = False):
+                    return None
+
+            class FakeColabSlot:
+                slot_id = "colab-1"
+                sample_rate = 44100
+                status = "ready"
+
+                def __init__(self):
+                    self.count = 0
+
+                def synthesize(self, text, voice, output_path, cancel_check=None):
+                    colab_started.set()
+                    time.sleep(0.04)
+                    self.count += 1
+                    Path(output_path).write_bytes(b"RIFF-colab")
+                    if self.count >= 2:
+                        vram_freed.set()
+                    return 1.0
+
+            class FakePool:
+                def mark_busy(self):
+                    return None
+
+                def mark_idle(self, log=print):
+                    return None
+
+                def acquire_workers(self, **kwargs):
+                    on_ready = kwargs.get("on_worker_ready")
+                    slot = FakeColabSlot()
+                    if on_ready is not None:
+                        on_ready(slot)
+                    return [slot]
+
+            def fake_probe():
+                if not vram_freed.is_set():
+                    return _make_snapshot(vram_total_mb=20480.0, vram_free_mb=300.0, temp_c=50.0)
+                return _make_snapshot(vram_total_mb=20480.0, vram_free_mb=14000.0, temp_c=40.0)
+
+            jobs = [
+                scheduler.TTSJob(i, f"混合恢复第{i}句。", 2.0, f"k{i}", root / f"h{i}.wav", prefer_remote=(i == 0))
+                for i in range(6)
+            ]
+            logs = []
+            with (
+                mock.patch.object(colab_pool, "get_colab_pool", return_value=FakePool()),
+                mock.patch.object(timeline, "LocalAutoscaler", side_effect=_fast_scaler),
+            ):
+                sr, stats = timeline._synthesize_distributed(  # noqa: SLF001
+                    jobs=jobs,
+                    voice={"task": "IP", "ip": "灵小川", "text": ""},
+                    reference_text="",
+                    use_local=True,
+                    local_provider=None,
+                    colab_count=1,
+                    colab_variant="0.5b",
+                    colab_accelerator="auto",
+                    colab_shape="standard",
+                    colab_git_url="https://example.invalid/ming.git",
+                    colab_startup_timeout=10.0,
+                    colab_request_timeout=10.0,
+                    prefer_numeric_remote=True,
+                    total_groups=len(jobs),
+                    initial_done=0,
+                    on_job_done=lambda _j: None,
+                    log=logs.append,
+                    local_worker_factory=lambda wid: (local_created.append(wid) or HybridLocalWorker(wid)),
+                    local_workers_mode="fixed",
+                    local_workers_target=1,
+                    local_dynamic_scale=False,
+                    resource_probe=fake_probe,
+                    autoscale_interval=0.05,
+                )
+
+            self.assertEqual(sr, 44100)
+            self.assertEqual(sum(stats.values()), 6)
+            self.assertGreaterEqual(stats.get("colab-1", 0), 2)
+            self.assertGreaterEqual(len(local_created), 2)
+            self.assertTrue(any("当前由 Colab 继续合成" in m for m in logs), logs)
+
+    def test_persistent_clean_gpu_fault_disables_cuda_graph_then_aborts_cleanly(self):
+        """When VRAM is free but CUDA keeps failing, downgrade CUDA Graph after 2 failures and abort cleanly at limit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cg_history = []
+
+            class AlwaysFatalWorker:
+                sample_rate = 44100
+
+                def __init__(self, wid: str):
+                    self.worker_id = wid
+                    self.cuda_graph = True
+                    self.defer_cuda_error_recovery = False
+                    self._poisoned = False
+
+                def start(self):
+                    cg_history.append(self.cuda_graph)
+
+                def synthesize_with_retry(self, text, audio, ref_text, output_path, **kwargs):
+                    raise timeline.TTSError("RuntimeError: CUDA error: an illegal memory access was encountered")
+
+                def close(self, *, timeout: float = 5.0, force: bool = False):
+                    return None
+
+            jobs = [
+                scheduler.TTSJob(0, "持续故障测试。", 2.0, "k0", root / "f0.wav", prefer_remote=False)
+            ]
+            logs = []
+            clear_snap = _make_snapshot(vram_total_mb=20480.0, vram_free_mb=15000.0, temp_c=40.0)
+            with mock.patch.object(timeline, "LocalAutoscaler", side_effect=_fast_scaler):
+                with self.assertRaises(RuntimeError) as ctx:
+                    timeline._synthesize_distributed(  # noqa: SLF001
+                        jobs=jobs,
+                        voice={"task": "IP", "ip": "灵小川", "text": ""},
+                        reference_text="",
+                        use_local=True,
+                        local_provider=None,
+                        colab_count=0,
+                        colab_variant="0.5b",
+                        colab_accelerator="auto",
+                        colab_shape="standard",
+                        colab_git_url="https://example.invalid/ming.git",
+                        colab_startup_timeout=10.0,
+                        colab_request_timeout=10.0,
+                        prefer_numeric_remote=False,
+                        total_groups=1,
+                        initial_done=0,
+                        on_job_done=lambda _j: None,
+                        log=logs.append,
+                        local_worker_factory=lambda wid: AlwaysFatalWorker(wid),
+                        local_workers_mode="fixed",
+                        local_workers_target=1,
+                        local_dynamic_scale=False,
+                        resource_probe=lambda: clear_snap,
+                        autoscale_interval=0.05,
+                        max_clean_gpu_recovery_attempts=3,
+                    )
+
+            self.assertIn("本地 GPU 连续异常且无法恢复", str(ctx.exception))
+            self.assertEqual(cg_history, [True, True, False, False])
+            self.assertTrue(any("临时关闭 CUDA Graph" in m for m in logs), logs)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -779,6 +779,138 @@ for line in sys.stdin:
             finally:
                 os.chdir(original)
 
+    def test_fatal_cuda_error_poisons_and_kills_worker_and_restarts(self):
+        import os
+        import tempfile
+
+        fatal_once_worker = r'''
+import json
+import sys
+
+print(json.dumps({"ready": True, "sample_rate": 8000}), flush=True)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    job = json.loads(line)
+    if job.get("action") == "quit":
+        break
+    if job["text"] == "触发非法访存":
+        print("RuntimeError: CUDA error: an illegal memory access was encountered", file=sys.stderr, flush=True)
+        print(json.dumps({
+            "id": job.get("id"),
+            "error": "RuntimeError: CUDA error: an illegal memory access was encountered",
+            "fatal_cuda": True,
+            "cuda_oom": False,
+        }), flush=True)
+        sys.exit(2)
+    with open(job["output"], "wb") as handle:
+        handle.write(b"RIFF")
+    print(json.dumps({"id": job.get("id"), "duration": 0.6}), flush=True)
+'''
+        original = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "fatal_worker.py"
+            script.write_text(fatal_once_worker, encoding="utf-8")
+            try:
+                os.chdir(tmp)
+                # 1) Direct synthesize(): marks _poisoned, kills subprocess, sets _crashed
+                provider = self._provider(script, retry_attempts=2, retry_delay=0, log=lambda _m: None)
+                provider.start()
+                self.assertTrue(provider.is_healthy())
+                with self.assertRaises(Exception):
+                    provider.synthesize("触发非法访存", None, "", root / "bad.wav")
+                self.assertTrue(provider._poisoned)  # noqa: SLF001
+                self.assertFalse(provider.is_healthy())
+                self.assertIsNone(provider.process)
+
+                # 2) defer_cuda_error_recovery=True raises immediately without retrying
+                provider.defer_cuda_error_recovery = True
+                with self.assertRaises(Exception) as ctx:
+                    provider.synthesize_with_retry("触发非法访存", None, "", root / "bad2.wav")
+                self.assertIn("illegal memory access", str(ctx.exception))
+                self.assertFalse(provider.is_healthy())
+
+                # 3) defer_cuda_error_recovery=False restarts cleanly and succeeds on healthy sentence
+                provider.defer_cuda_error_recovery = False
+                dur = provider.synthesize_with_retry("正常句子", None, "", root / "ok.wav")
+                self.assertAlmostEqual(dur, 0.6)
+                self.assertTrue(provider.is_healthy())
+                provider.close()
+            finally:
+                os.chdir(original)
+
+    def test_ming_worker_fatal_cuda_exits_and_removes_partial_output(self):
+        import json
+        import subprocess
+        import tempfile
+
+        from core.dubbing import ming_worker
+
+        self.assertTrue(ming_worker._is_fatal_cuda_error("CUDA error: an illegal memory access was encountered"))  # noqa: SLF001
+        self.assertFalse(ming_worker._is_fatal_cuda_error("CUDA out of memory"))  # noqa: SLF001
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            repo_dir.mkdir()
+            (repo_dir / "ming_tts.py").write_text(
+                (
+                    "from pathlib import Path\n"
+                    "class MingTTS:\n"
+                    "    sample_rate = 16000\n"
+                    "    def __init__(self, *a, **kw): pass\n"
+                    "    def synthesize(self, **kw):\n"
+                    "        raise RuntimeError('CUDA error: an illegal memory access was encountered')\n"
+                ),
+                encoding="utf-8",
+            )
+            model_dir = root / "Ming-3.0-tts-0.5b"
+            model_dir.mkdir()
+            out_wav = root / "partial.wav"
+            out_wav.write_bytes(b"STALE")
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(Path(ming_worker.__file__)),
+                    "--repo", str(repo_dir),
+                    "--model", str(model_dir),
+                    "--device", "cpu",
+                    "--no-cuda-graph",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            assert proc.stdin and proc.stdout
+            ready = json.loads(proc.stdout.readline())
+            self.assertTrue(ready["ready"])
+            proc.stdin.write(json.dumps({
+                "id": "1",
+                "text": "测试",
+                "output": str(out_wav),
+                "task": "IP",
+                "ip": "灵小川",
+            }) + "\n")
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline())
+            rc = proc.wait(timeout=10)
+            stderr_text = proc.stderr.read() if proc.stderr else ""
+            proc.stdin.close()
+            proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+            self.assertEqual(rc, 2)
+            self.assertTrue(resp["fatal_cuda"])
+            self.assertFalse(resp["cuda_oom"])
+            self.assertFalse(out_wav.exists())
+            self.assertIn("主动退出进程以释放显存", stderr_text)
+
 
 class TestDubbingCancelCheckpoints(unittest.TestCase):
     """配音长循环必须有 check_cancel() 检查点，否则暂停/停止要等整段跑完。"""

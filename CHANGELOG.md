@@ -1,5 +1,22 @@
 # 更新日志
 
+## v4.3.46 — 2026-12-16
+
+修复后台高 GPU 占用/显存紧张触发 `CUDA error: an illegal memory access was encountered` 后，损坏的 CUDA 上下文进程未退出且被 `LocalRuntimePool` 反复复用导致后续视频连续失败的问题；同时支持突发 GPU 压力时主动让出资源、空闲后自动恢复与失败句子无损重跑。
+
+- **毒化 CUDA 进程隔离与即时自毁**：
+  - `core/dubbing/local_pool.py`：新增 `is_cuda_fatal_error()` / `is_gpu_error()`，在 `LocalRuntimePool` 的 `checkin()` / `checkout()` / `warm_count()` / `mark_idle()` 增加 `_is_provider_healthy()` 健康守卫彻底隔离毒化 worker。
+  - `core/dubbing/ming_worker.py`：捕获不可恢复 CUDA 上下文异常时清理半成品音频、标记 `fatal_cuda: true` 并立即退出子进程释放显存（OOM 时调用 `empty_cache()`）。
+  - `core/dubbing/ming.py`：`MingProvider` 新增 `_poisoned` / `is_healthy()` 与 `defer_cuda_error_recovery`，收到致命 CUDA 错误立即强杀子进程。
+- **GPU 突发让出、空闲自动恢复与无损重跑**：
+  - `core/dubbing/local_pool.py`：增强 `LocalAutoscaler`，新增 `record_gpu_fault()`、`compute_shed_count()`、`evaluate_standby_recovery()`、突发低显存多实例缩容与冷却期后并发上限自动回升。
+  - `core/dubbing/scheduler.py`：`TTSJob` 新增 `infra_retries` / `max_infra_retries`，`TTSScheduler.requeue_on_infra_error()` 在 GPU/worker 故障时无损重派句子（不消耗 `attempts`）。
+  - `core/dubbing/timeline.py`：分布式与单实例路径统一接入 GPU 故障即时销毁、按显存缺口主动让出多余/全部本地 worker 进入待机（混合模式下由 Colab 持续推进）、轮询检测到资源空闲后自动恢复并发、显存充裕连续异常时临时降级关闭 CUDA Graph（仅限当前视频且不回流热池），以及音频文件非空完整性校验。
+- **回归测试与文档**：
+  - 扩展 `tests/test_local_tts_pool.py` 与 `tests/test_dubbing.py`，同步更新 `devdocs/05-guides/12-dubbing-design.md`。
+
+---
+
 ## v4.3.45 — 2026-12-15
 
 修复队列全部完成后日志缺少汇总与空闲释放提示（暂停/继续 `_busy_count` 泄漏）、设置页 Colab 实例列表刷新未对账远端、以及释放/清理后上方账号活跃实例数不同步的问题。

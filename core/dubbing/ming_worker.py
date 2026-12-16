@@ -38,6 +38,48 @@ _EPSS_PREDEFINED = {
 }
 
 
+_OOM_MARKERS = (
+    "out of memory",
+    "cudaerrormemoryallocation",
+    "cublas_status_alloc_failed",
+)
+
+_FATAL_CUDA_MARKERS = (
+    "illegal memory access",
+    "device-side assert",
+    "unspecified launch failure",
+    "an illegal instruction was encountered",
+    "misaligned address",
+    "hardware stack error",
+    "launch timeout",
+    "ecc uncorrectable",
+    "cuda error:",
+    "cudaerrorillegaladdress",
+    "cudaerrordeviceassert",
+    "cudaerrorlaunchfailure",
+    "cudaerrorillegalinstruction",
+    "cudaerrorlaunchtimeout",
+    "cudaerrorunknown",
+    "cudnn_status_internal_error",
+    "cudnn_status_execution_failed",
+    "cublas_status_execution_failed",
+    "cublas_status_internal_error",
+    "driver shutting down",
+)
+
+
+def _is_cuda_oom_error(message: str) -> bool:
+    lower = str(message or "").lower()
+    return any(marker in lower for marker in _OOM_MARKERS)
+
+
+def _is_fatal_cuda_error(message: str) -> bool:
+    lower = str(message or "").lower()
+    if _is_cuda_oom_error(lower):
+        return False
+    return any(marker in lower for marker in _FATAL_CUDA_MARKERS)
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True)
@@ -542,9 +584,40 @@ def main() -> int:
                               "output": output, "sample_rate": model.sample_rate}),
                   flush=True)
         except Exception as error:  # noqa: BLE001
+            out_path = str((locals().get("job") or {}).get("output", "") or "")
+            if out_path:
+                try:
+                    Path(out_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            err_text = f"{type(error).__name__}: {error}"
+            fatal_cuda = _is_fatal_cuda_error(err_text)
+            cuda_oom = _is_cuda_oom_error(err_text)
             traceback.print_exc(file=sys.stderr)
-            print(json.dumps({"id": (locals().get("job") or {}).get("id"),
-                              "error": f"{type(error).__name__}: {error}"}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "id": (locals().get("job") or {}).get("id"),
+                        "error": err_text,
+                        "fatal_cuda": fatal_cuda,
+                        "cuda_oom": cuda_oom,
+                    }
+                ),
+                flush=True,
+            )
+            if fatal_cuda:
+                print(
+                    "[ming_worker] 检测到不可恢复的 CUDA 上下文错误，主动退出进程以释放显存",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
+            if cuda_oom:
+                try:
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:  # noqa: BLE001
+                    pass
     return 0
 
 
