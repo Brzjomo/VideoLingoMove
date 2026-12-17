@@ -2718,6 +2718,57 @@ class TestColabRuntimeAdoption(unittest.TestCase):
             self.assertEqual(cached2[0].consumption_rate_hourly, 0.0)
             self.assertTrue(any("正在立即释放 1 个实例" in line for line in logs), logs)
 
+    def test_auth_refresh_does_not_block_status_configure_or_pool_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cred_path = Path(tmp) / "creds.json"
+            cred_path.write_text('{"token":"old","refresh_token":"rt"}', encoding="utf-8")
+            pool = colab_pool.ColabRuntimePool(
+                account_cache_path=Path(tmp) / "colab_cache.json"
+            )
+            pool._auth = colab_auth.ColabAuthManager(  # noqa: SLF001
+                credentials_path=cred_path,
+                use_keyring=False,
+            )
+
+            class StaleCreds:
+                valid = False
+                token = "old"
+                refresh_token = "rt"
+
+                def to_json(self):
+                    return '{"token":"new","refresh_token":"rt"}'
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slow_refresh(creds):
+                entered.set()
+                release.wait(2.0)
+                creds.valid = True
+                creds.token = "ya29.refreshed"
+                return creds
+
+            with mock.patch.object(
+                pool._auth, "_load_oauth2_credentials", return_value=StaleCreds()  # noqa: SLF001
+            ), mock.patch.object(
+                pool._auth, "_refresh_creds", side_effect=slow_refresh  # noqa: SLF001
+            ):
+                t = threading.Thread(target=pool._auth.get_access_token, daemon=True)  # noqa: SLF001
+                t.start()
+                self.assertTrue(entered.wait(1.0))
+
+                t0 = time.monotonic()
+                st = pool._auth.status(probe_email=False)  # noqa: SLF001
+                pool._auth.configure(proxy="http://127.0.0.1:7890")  # noqa: SLF001
+                pool.refresh_client_config()
+                dt = time.monotonic() - t0
+
+                self.assertTrue(st["signed_in"])
+                self.assertLess(dt, 0.15, f"UI 线程调用 auth/pool 被慢刷新阻塞了 {dt:.3f}s")
+
+                release.set()
+                t.join(2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

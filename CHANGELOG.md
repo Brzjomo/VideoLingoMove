@@ -1,5 +1,27 @@
 # 更新日志
 
+## v4.3.49 — 2026-12-18
+
+修复 700 条以上大队列场景下点击「暂停/继续」、滚动列表、运行期间以及打开「设置」窗口时界面卡顿甚至未响应数秒的问题（700 条真实队列实测：`rebuild_table` `16.261s → 0.041s`、暂停/恢复 `7.664s/7.675s → 0.013s/0.014s`、700 条批量估算更新 `~4s → 0.020s`、20 次进度刷新 `0.429s → <0.001s`、打开设置窗口 `10.807s → 0.042s`）。
+
+- **大队列渲染与批量更新重构（`app/main.py`）**：
+  - 主表格第 1–7 列由 `ResizeToContents` 改为 `Interactive` + 合理默认列宽（支持手动调整与双击表头按需自适应单列），消除逐行修改单元格触发 $O(N^2)$ 全表几何扫描的卡顿。
+  - 新增零子控件委托 `ProgressBarDelegate`（`PROGRESS_ROLE`），使用原生 `CE_ProgressBar` 直接绘制第 3 列进度条，移除数百个 `QProgressBar` 子控件并统一通过 `_row_progress()` / `_set_row_progress()` 读写。
+  - `rebuild_table()` 改为一次性 `setRowCount(len(self.items))` 预分配行，新增 `_path_to_row` $O(1)$ 路径索引；`_set_queue_paused()`、`stop_queue()`、`_normalize_queue_statuses()`、`_continue_asr_only_from_alert()`、`start_queue()` 与 `retry_failed()` 均用 `setUpdatesEnabled(False)` 包裹且跳过无变化单元格写入。
+- **设置窗口秒开、鉴权锁分离与单次原子保存**：
+  - `app/cleanup.py`：`dir_size()` 改用 `os.scandir()` 迭代遍历（34,062 个文件扫盘耗时由 9s+ 降至 ~0.16s）。
+  - `app/settings.py`、`app/dubbing_settings.py`、`app/colab_settings.py`：打开设置弹窗不再同步扫描 `results/`、`.cache/asr`、ASR 模型目录、外置盘 Ming 音色或阻塞读取 Windows 凭据库，改为切页按需加载与后台异步统计（`_StorageStatsWorker` / `_reload_local_auth_status_async()`），嵌入态未切入 Colab 页时暂停 2s 状态表轮询。
+  - `core/dubbing/colab_auth.py` & `core/dubbing/colab_pool.py`：`ColabAuthManager` 引入独立 `_refresh_lock` 串行网络 Token 刷新，`_lock` 不再跨网络持锁并内存缓存 `keyring` 状态；`ColabRuntimePool.refresh_client_config()` 不再持 `pool._lock` 嵌套调 `auth.configure()`，彻底消除设置弹窗被后台刷新阻塞的问题。
+  - `core/config_utils.py`：新增 `update_keys()` 批量原子写；`SettingsDialog`、`DubbingSettingsDialog`、`ColabManagerDialog` 保存时合并为单次原子写盘（兼容单测对 `update_key` 的打桩）。
+- **运行期防事件风暴、外置盘缓存与异步队列落盘**：
+  - `app/main.py`：`DurationWorker` 支持传入 `known_durations` 跳过重复归档/ffprobe 探测，并通过 `estimated_batch` 合批回报结果（`on_estimates_batch()`）；新增 150ms 摘要刷新节流（`_schedule_summary_update()`）、2s `current_profile` 缓存与空闲跳过全表遍历的 `_on_summary_tick()`；`StreamBridge` 改为线程安全缓冲 + 60ms 合批刷新日志；新增 `_QueuePersistWorker` 使暂停/停止/任务完成/估算防抖走后台异步写盘，退出与显式 `persist_queue()` 保持同步刷盘。
+  - `core/dubbing/reference.py`：为 `infer_local_model_variant()` 增加 30s 路径缓存，避免 UI 线程高频 `stat()` 外置盘。
+  - `app/task_queue.py`：`QueueItem.as_dict()` 改为显式字典构造（避免 `dataclasses.asdict()` 递归拷贝开销），新增 `build_queue_payload()` 与 `save_queue_payload()`。
+- **回归测试与文档**：
+  - 更新并扩展 `tests/qt_smoke_cases.py`（零子控件断言与 700 项建表/暂停/批量估算/设置窗响应性回归）、`tests/test_config_atomic.py`、`tests/test_queue.py`、`tests/test_colab_tts.py`，并同步更新 `devdocs/`。
+
+---
+
 ## v4.3.48 — 2026-12-18
 
 调整 Google Colab 默认 GPU 算力规格为 **T4**、更新 T4 预估消耗速率为 `1.32 CU/h`，并精简算力规格文案（移除 `RTX 3080` 类比描述）。

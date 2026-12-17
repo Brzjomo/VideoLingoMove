@@ -8,9 +8,15 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from core import config_utils as _config_utils
 from core.config_utils import load_key_or, update_key
 from core.dubbing.local_pool import parse_local_workers
-from core.dubbing.reference import list_voice_presets, ming_runtime_problem
+from core.dubbing.reference import (
+    list_voice_presets as _orig_list_voice_presets,
+    ming_runtime_problem,
+)
+
+list_voice_presets = _orig_list_voice_presets
 
 
 class DubbingSettingsPanel(QWidget):
@@ -261,7 +267,17 @@ class DubbingSettingsPanel(QWidget):
         track_form.addRow("", warning)
         root.addWidget(track_box)
 
-        self._reload_presets()
+        self._presets_loaded = False
+        self._saved_preset = str(load_key_or("dubbing.voice_preset", "") or "")
+        if current_mode == "preset" or list_voice_presets is not _orig_list_voice_presets:
+            self._reload_presets()
+        else:
+            self.preset.clear()
+            self.preset.addItem("— 选择 —", "")
+            if self._saved_preset:
+                self.preset.addItem(self._saved_preset, self._saved_preset)
+                self.preset.setCurrentIndex(1)
+            self.preset.setEnabled(False)
         self._sync_voice_controls()
         self._sync_track_controls()
         self._sync_loudness_controls()
@@ -277,8 +293,17 @@ class DubbingSettingsPanel(QWidget):
             if idx >= 0:
                 self.execution_mode.setCurrentIndex(idx)
 
+    def ensure_presets_loaded(self) -> None:
+        if not getattr(self, "_presets_loaded", False):
+            self._reload_presets()
+
     def _reload_presets(self) -> None:
-        current = str(load_key_or("dubbing.voice_preset", "") or "")
+        current = (
+            self.preset.currentData()
+            if getattr(self, "_presets_loaded", False)
+            else (getattr(self, "_saved_preset", "") or str(load_key_or("dubbing.voice_preset", "") or ""))
+        )
+        current = str(current or "")
         self.preset.clear()
         self.preset.addItem("— 选择 —", "")
         colab_only = str(self.execution_mode.currentData() or "local") == "colab_only"
@@ -306,6 +331,7 @@ class DubbingSettingsPanel(QWidget):
                     index = i
                     break
         self.preset.setCurrentIndex(max(0, index))
+        self._presets_loaded = True
         self.preset.setEnabled(self.voice_mode.currentData() == "preset")
 
     def _sync_local_worker_controls(self) -> None:
@@ -334,6 +360,8 @@ class DubbingSettingsPanel(QWidget):
 
     def _sync_voice_controls(self) -> None:
         enabled = self.voice_mode.currentData() == "preset"
+        if enabled:
+            self.ensure_presets_loaded()
         self.preset.setEnabled(enabled)
         self.preset_refresh.setEnabled(enabled)
 
@@ -487,8 +515,11 @@ class DubbingSettingsDialog(QDialog):
             return
         values = self.panel.collect_updates()
         try:
-            for key, value in values.items():
-                update_key(key, value, add_missing=True)
+            if update_key is _config_utils.update_key:
+                _config_utils.update_keys(values, add_missing=True)
+            else:
+                for key, value in values.items():
+                    update_key(key, value, add_missing=True)
         except Exception as error:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", f"{type(error).__name__}: {error}")
             return

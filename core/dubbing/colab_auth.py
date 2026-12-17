@@ -195,8 +195,18 @@ class ColabAuthManager:
         self.proxy = str(proxy or "").strip()
         self.use_keyring = bool(use_keyring)
         self._lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
         self._cached_creds: Any = None
         self._cached_email: str = ""
+        self._keyring_checked: bool = False
+        self._keyring_token_cache: Optional[str] = None
+
+    def has_cached_credentials(self) -> bool:
+        """非阻塞判断本地凭据是否已缓存或存在免 keyring 文件，供 UI 秒开路径使用。"""
+        with self._lock:
+            if self._cached_creds is not None or self._keyring_checked:
+                return True
+        return self.credentials_path.is_file() or not self.use_keyring
 
     def configure(
         self,
@@ -238,14 +248,23 @@ class ColabAuthManager:
 
     def _load_stored_token_json(self) -> Optional[str]:
         if self.use_keyring:
-            try:
-                import keyring
+            with self._lock:
+                checked = self._keyring_checked
+                cached = self._keyring_token_cache
+            if not checked:
+                data: Optional[str] = None
+                try:
+                    import keyring
 
-                data = keyring.get_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
-                if data:
-                    return data
-            except Exception:
-                pass
+                    data = keyring.get_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
+                except Exception:
+                    data = None
+                with self._lock:
+                    self._keyring_checked = True
+                    self._keyring_token_cache = data or None
+                    cached = self._keyring_token_cache
+            if cached:
+                return cached
         if self.credentials_path.is_file():
             try:
                 return self.credentials_path.read_text(encoding="utf-8")
@@ -259,6 +278,9 @@ class ColabAuthManager:
                 import keyring
 
                 keyring.set_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME, token_json)
+                with self._lock:
+                    self._keyring_checked = True
+                    self._keyring_token_cache = token_json
                 if self.credentials_path.is_file():
                     try:
                         self.credentials_path.unlink()
@@ -275,6 +297,9 @@ class ColabAuthManager:
         except OSError:
             pass
         os.replace(tmp, self.credentials_path)
+        with self._lock:
+            self._keyring_checked = True
+            self._keyring_token_cache = None
         return "file"
 
     def _delete_stored_token(self) -> None:
@@ -290,6 +315,9 @@ class ColabAuthManager:
                 self.credentials_path.unlink()
             except OSError:
                 pass
+        with self._lock:
+            self._keyring_checked = True
+            self._keyring_token_cache = None
 
     # ------------------------------------------------------------------ OAuth2 browser flow
 
@@ -462,19 +490,44 @@ class ColabAuthManager:
         """Return a valid OAuth2 Bearer access token, refreshing when needed."""
         with self._lock:
             creds = self._cached_creds
+            if (
+                not force_refresh
+                and creds is not None
+                and getattr(creds, "valid", False)
+                and getattr(creds, "token", None)
+            ):
+                return str(creds.token)
+
+        with self._refresh_lock:
+            with self._lock:
+                creds = self._cached_creds
+                mode = self.auth_mode
             if creds is None:
-                creds = (
+                loaded = (
                     self._load_adc_credentials()
-                    if self.auth_mode == "adc"
+                    if mode == "adc"
                     else self._load_oauth2_credentials()
                 )
-                self._cached_creds = creds
+                with self._lock:
+                    if self._cached_creds is None and self.auth_mode == mode:
+                        self._cached_creds = loaded
+                        creds = loaded
+                    else:
+                        creds = self._cached_creds
+                        mode = self.auth_mode
 
-            needs_refresh = force_refresh or not getattr(creds, "valid", False) or not getattr(creds, "token", None)
+            needs_refresh = (
+                force_refresh
+                or not getattr(creds, "valid", False)
+                or not getattr(creds, "token", None)
+            )
             if needs_refresh:
-                creds = self._refresh_creds(creds)
-                self._cached_creds = creds
-                if self.auth_mode == "oauth2" and hasattr(creds, "to_json"):
+                refreshed = self._refresh_creds(creds)
+                with self._lock:
+                    if self.auth_mode == mode:
+                        self._cached_creds = refreshed
+                    creds = refreshed
+                if mode == "oauth2" and hasattr(creds, "to_json"):
                     try:
                         self._save_stored_token_json(creds.to_json())
                     except Exception:
@@ -489,56 +542,79 @@ class ColabAuthManager:
         """Return current authentication state without launching a browser."""
         with self._lock:
             mode = self.auth_mode
-            if mode == "adc":
-                try:
-                    token = self.get_access_token()
-                    if probe_email and not self._cached_email:
-                        self._cached_email = self._fetch_token_email(token)
-                    return {
-                        "signed_in": True,
-                        "email": self._cached_email or "gcloud ADC",
-                        "auth_mode": "adc",
-                        "source": "adc",
-                        "error": "",
-                    }
-                except ColabAuthError as exc:
-                    return {
-                        "signed_in": False,
-                        "email": "",
-                        "auth_mode": "adc",
-                        "source": "adc",
-                        "error": str(exc),
-                    }
+            cached_creds = self._cached_creds
+            cached_email = self._cached_email
 
-            raw = self._load_stored_token_json()
-            if not raw:
+        if mode == "adc":
+            try:
+                token = self.get_access_token()
+                if probe_email and not cached_email:
+                    email = self._fetch_token_email(token)
+                    with self._lock:
+                        self._cached_email = email
+                        cached_email = email
+                return {
+                    "signed_in": True,
+                    "email": cached_email or "gcloud ADC",
+                    "auth_mode": "adc",
+                    "source": "adc",
+                    "error": "",
+                }
+            except ColabAuthError as exc:
                 return {
                     "signed_in": False,
                     "email": "",
-                    "auth_mode": "oauth2",
-                    "source": "none",
-                    "error": "",
+                    "auth_mode": "adc",
+                    "source": "adc",
+                    "error": str(exc),
                 }
+
+        if (
+            not probe_email
+            and cached_creds is not None
+            and (getattr(cached_creds, "token", None) or getattr(cached_creds, "refresh_token", None))
+        ):
             source = "file" if self.credentials_path.is_file() else "keyring"
-            if probe_email and not self._cached_email:
-                try:
-                    token = self.get_access_token()
-                    self._cached_email = self._fetch_token_email(token)
-                except Exception as exc:
-                    return {
-                        "signed_in": False,
-                        "email": "",
-                        "auth_mode": "oauth2",
-                        "source": source,
-                        "error": str(exc),
-                    }
             return {
                 "signed_in": True,
-                "email": self._cached_email,
+                "email": cached_email,
                 "auth_mode": "oauth2",
                 "source": source,
                 "error": "",
             }
+
+        raw = self._load_stored_token_json()
+        if not raw:
+            return {
+                "signed_in": False,
+                "email": "",
+                "auth_mode": "oauth2",
+                "source": "none",
+                "error": "",
+            }
+        source = "file" if self.credentials_path.is_file() else "keyring"
+        if probe_email and not cached_email:
+            try:
+                token = self.get_access_token()
+                email = self._fetch_token_email(token)
+                with self._lock:
+                    self._cached_email = email
+                    cached_email = email
+            except Exception as exc:
+                return {
+                    "signed_in": False,
+                    "email": "",
+                    "auth_mode": "oauth2",
+                    "source": source,
+                    "error": str(exc),
+                }
+        return {
+            "signed_in": True,
+            "email": cached_email,
+            "auth_mode": "oauth2",
+            "source": source,
+            "error": "",
+        }
 
     def logout(self) -> None:
         with self._lock:

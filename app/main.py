@@ -53,19 +53,81 @@ from PySide6.QtWidgets import (  # noqa: E402
     QHeaderView,
     QLabel, QMainWindow,
     QMenu,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem,
+    QMessageBox, QPlainTextEdit, QPushButton, QStyle, QStyleOptionProgressBar,
+    QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 
+PROGRESS_ROLE = Qt.ItemDataRole.UserRole
+
+
+class ProgressBarDelegate(QStyledItemDelegate):
+    """第 3 列进度条委托：零子控件直接绘制原生进度条，避免大量行时子控件拖慢滚动与刷新。"""
+
+    def paint(self, painter, option, index) -> None:  # noqa: N802 - Qt 命名
+        raw = index.data(PROGRESS_ROLE)
+        if raw is None:
+            super().paint(painter, option, index)
+            return
+        try:
+            value = max(0, min(100, int(raw)))
+        except (TypeError, ValueError):
+            value = 0
+
+        widget = option.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        opt = QStyleOptionProgressBar()
+        if widget is not None:
+            opt.initFrom(widget)
+        opt.state = option.state | QStyle.StateFlag.State_Horizontal
+        opt.rect = option.rect.adjusted(4, 5, -4, -5)
+        opt.minimum = 0
+        opt.maximum = 100
+        opt.progress = value
+        opt.text = f"{value}%"
+        opt.textVisible = True
+        opt.textAlignment = Qt.AlignmentFlag.AlignCenter
+
+        painter.save()
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+        style.drawControl(QStyle.ControlElement.CE_ProgressBar, opt, painter, widget)
+        painter.restore()
+
+
 class StreamBridge(QObject):
-    """把任意线程的 stdout/stderr 转成 Qt 信号。"""
+    """把任意线程的 stdout/stderr 转成 Qt 信号（线程安全合批缓冲，避免高频 print 阻塞事件循环）。"""
 
     text = Signal(str)
+    flush_ready = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self._chunks: list[str] = []
+        self._notified = False
 
     def write(self, chunk):  # noqa: D401 - file-like 协议
-        if chunk:
-            self.text.emit(str(chunk))
+        if not chunk:
+            return
+        notify = False
+        with self._lock:
+            self._chunks.append(str(chunk))
+            if not self._notified:
+                self._notified = True
+                notify = True
+        if notify:
+            self.flush_ready.emit()
+
+    def drain(self) -> str:
+        with self._lock:
+            self._notified = False
+            if not self._chunks:
+                return ""
+            combined = "".join(self._chunks)
+            self._chunks.clear()
+            return combined
 
     def flush(self) -> None:
         pass
@@ -402,6 +464,7 @@ class DurationWorker(QThread):
     """
 
     estimated = Signal(str, object)
+    estimated_batch = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -419,14 +482,17 @@ class DurationWorker(QThread):
 
     def schedule(self, paths, *, known_duration=None, known_chars=None,
                  known_trans_chars=None, reload_model: bool = False,
-                 result_dirs=None) -> None:
+                 result_dirs=None, known_durations=None) -> None:
         """排入待估算路径；同一路径的“按时长估算”在途时不重复排。
 
         ``result_dirs`` 可选 ``{path: result_dir}``：已有归档的条目直接读
         task.json/字幕，不再探测源视频（外置盘上会快很多）。
+        ``known_durations`` 可选 ``{path: duration}``：已知视频时长的条目直接复用，
+        重算队列时不再反复读取归档或调用 ffprobe。
         """
         tasks = []
         result_dirs = result_dirs or {}
+        known_durations = known_durations or {}
         has_known = (known_duration is not None
                      or known_chars is not None
                      or known_trans_chars is not None)
@@ -438,8 +504,12 @@ class DurationWorker(QThread):
                     continue
                 self._pending.add(path)
                 priority = 0 if has_known else 1
+                eff_duration = (
+                    known_duration if known_duration is not None
+                    else known_durations.get(path)
+                )
                 tasks.append((priority, next(self._sequence),
-                              (generation, path, known_duration, known_chars,
+                              (generation, path, eff_duration, known_chars,
                                known_trans_chars, reload_model, result_dirs.get(path))))
         for task in tasks:
             self._tasks.put(task)
@@ -466,10 +536,27 @@ class DurationWorker(QThread):
         model = None
         profile = None
         warm_slots = 0
+        batch: list[tuple[str, dict]] = []
+        batch_generation = -1
+        last_emit = time.monotonic()
+
+        def flush_batch() -> None:
+            nonlocal batch, batch_generation, last_emit
+            if not batch:
+                return
+            with self._lock:
+                cur_gen = self._generation
+            if batch_generation >= cur_gen:
+                self.estimated_batch.emit(batch)
+            batch = []
+            batch_generation = -1
+            last_emit = time.monotonic()
+
         while not self._stop_requested:
             try:
-                _priority, _sequence, task = self._tasks.get(timeout=0.2)
+                _priority, _sequence, task = self._tasks.get(timeout=0.05 if batch else 0.2)
             except queue_module.Empty:
+                flush_batch()
                 continue
             if task is None:
                 break
@@ -480,6 +567,9 @@ class DurationWorker(QThread):
             if stale:
                 self._finish(path)
                 continue
+            if batch and generation != batch_generation:
+                batch = []
+                batch_generation = -1
             try:
                 # 每个代次只重载一次模型：_reestimate_pending() 会给一批任务都带
                 # reload_model=True，逐条重扫历史/重拟合会白费很多 IO；同时保证
@@ -513,7 +603,11 @@ class DurationWorker(QThread):
             if stale:
                 continue
             info["generation"] = generation
-            self.estimated.emit(str(path), info)
+            batch.append((str(path), info))
+            batch_generation = generation
+            now_mono = time.monotonic()
+            if len(batch) >= 40 or (now_mono - last_emit) >= 0.08:
+                flush_batch()
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -641,6 +735,73 @@ class _ShutdownWorker(QThread):
             self.done.emit()
 
 
+class _QueuePersistWorker:
+    """后台串行落盘 `.state/queue.json`，避免 UI 线程在 700 项队列上同步 os.fsync()。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._pending: tuple[dict, str | None] | None = None
+        self._writing = False
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+        self.last_error: str = ""
+
+    def _ensure_started(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._stopped = False
+            self._thread = threading.Thread(
+                target=self._run, name="queue-persist", daemon=True
+            )
+            self._thread.start()
+
+    def enqueue(self, payload: dict, path: str | None = None) -> None:
+        with self._cond:
+            self._ensure_started()
+            self._pending = (payload, path)
+            self._cond.notify_all()
+
+    def clear_pending_and_wait_inflight(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            self._pending = None
+            while self._writing and not self._stopped:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(rem)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
+    def _run(self) -> None:
+        from app import task_queue as queue_mod
+
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stopped:
+                    self._cond.wait()
+                if self._stopped and self._pending is None:
+                    return
+                item = self._pending
+                self._pending = None
+                self._writing = True
+            try:
+                payload, path = item
+                queue_mod.save_queue_payload(payload, path)
+                self.last_error = ""
+            except Exception as error:  # noqa: BLE001
+                self.last_error = f"{type(error).__name__}: {error}"
+            finally:
+                with self._cond:
+                    self._writing = False
+                    self._cond.notify_all()
+
+
 class MainWindow(QMainWindow):
     log_message = Signal(str)
 
@@ -649,6 +810,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"VideoLingo {__version__}")
         self.resize(1240, 800)
         self.items: list = []  # list[queue.QueueItem]
+        self._path_to_row: dict[str, int] = {}
         self.worker: QueueWorker | None = None
         self._redub_row = -1
         self._redub_previous_status = ""
@@ -660,8 +822,22 @@ class MainWindow(QMainWindow):
         self._close_ready = False
         self._shutdown_worker = None
         self._shutdown_watchdog = None
+        self._persist_worker = _QueuePersistWorker()
+        self._stream_bridge: StreamBridge | None = None
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.setInterval(60)
+        self._log_flush_timer.timeout.connect(self._flush_stream_bridge)
+        self._cached_profile: dict | None = None
+        self._cached_profile_at: float = 0.0
+        self._summary_dirty = True
+        self._summary_coalesce_timer = QTimer(self)
+        self._summary_coalesce_timer.setSingleShot(True)
+        self._summary_coalesce_timer.setInterval(150)
+        self._summary_coalesce_timer.timeout.connect(self.update_queue_summary)
         self.duration_worker = DurationWorker(self)
         self.duration_worker.estimated.connect(self.on_estimate_ready)
+        self.duration_worker.estimated_batch.connect(self.on_estimates_batch)
         self.log_message.connect(self.append_log)
         # 队列总计里「预计完成时间」是墙钟时间：每秒刷新一次，处理中的那一项
         # 用实时 elapsed（扣掉暂停）更新剩余，完成时间才不会每秒往后漂。
@@ -680,12 +856,12 @@ class MainWindow(QMainWindow):
         self._actual_finished_at = 0.0
         self.summary_timer = QTimer(self)
         self.summary_timer.setInterval(1000)
-        self.summary_timer.timeout.connect(self.update_queue_summary)
+        self.summary_timer.timeout.connect(self._on_summary_tick)
         self.summary_timer.start()
         self._persist_timer = QTimer(self)
         self._persist_timer.setSingleShot(True)
         self._persist_timer.setInterval(500)
-        self._persist_timer.timeout.connect(self.persist_queue)
+        self._persist_timer.timeout.connect(self._persist_queue_async)
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -723,10 +899,17 @@ class MainWindow(QMainWindow):
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
             ["文件", "视频时长", "状态", "进度", "耗时", "速度(时长/耗时)", "预计耗时", "费用"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in range(1, 8):
-            self.table.horizontalHeader().setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents)
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(56)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        default_widths = {1: 82, 2: 112, 3: 116, 4: 82, 5: 116, 6: 96, 7: 84}
+        for column, width in default_widths.items():
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(column, width)
+        header.sectionDoubleClicked.connect(
+            lambda col: self.table.resizeColumnToContents(col) if col > 0 else None
+        )
+        self.table.setItemDelegateForColumn(3, ProgressBarDelegate(self.table))
         header_tips = {
             1: "源视频/音频的总时长（ffprobe）",
             5: "视频时长 ÷ 处理耗时；1.00× = 实时，数值越大处理越快",
@@ -802,10 +985,31 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 日志 ----
 
+    def attach_stream_bridge(self, bridge: StreamBridge) -> None:
+        self._stream_bridge = bridge
+        bridge.flush_ready.connect(self._schedule_log_flush)
+
+    def _schedule_log_flush(self) -> None:
+        timer = getattr(self, "_log_flush_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+
+    def _flush_stream_bridge(self) -> None:
+        bridge = getattr(self, "_stream_bridge", None)
+        if bridge is None:
+            return
+        chunk = bridge.drain()
+        if chunk:
+            self.append_log(chunk)
+
     def append_log(self, text: str) -> None:
-        for line in str(text).replace("\r", "\n").splitlines():
-            if line.strip():
-                self.log_view.appendPlainText(line.rstrip())
+        lines = [
+            line.rstrip()
+            for line in str(text).replace("\r", "\n").splitlines()
+            if line.strip()
+        ]
+        if lines:
+            self.log_view.appendPlainText("\n".join(lines))
 
     # ------------------------------------------------------------ 入队 ----
 
@@ -898,7 +1102,30 @@ class MainWindow(QMainWindow):
         if timer is not None:
             timer.start()
         else:
+            self._persist_queue_async()
+
+    def _persist_queue_async(self) -> None:
+        from app import task_queue as queue_mod
+
+        timer = getattr(self, "_persist_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        if getattr(self.persist_queue, "__func__", None) is not MainWindow.persist_queue:
             self.persist_queue()
+            return
+        try:
+            payload = queue_mod.build_queue_payload(
+                self.items,
+                finished_at=self._actual_finished_at or None,
+                estimated_finish_at=self._predicted_finish_at or None,
+            )
+            worker = getattr(self, "_persist_worker", None)
+            if worker is not None:
+                worker.enqueue(payload)
+            else:
+                queue_mod.save_queue_payload(payload)
+        except Exception as error:  # noqa: BLE001 - 持久化失败不能影响处理
+            self.append_log(f"⚠️ 队列保存失败：{type(error).__name__}: {error}")
 
     def persist_queue(self) -> None:
         from app import task_queue as queue_mod
@@ -906,6 +1133,9 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "_persist_timer", None)
         if timer is not None and timer.isActive():
             timer.stop()
+        worker = getattr(self, "_persist_worker", None)
+        if worker is not None:
+            worker.clear_pending_and_wait_inflight()
         try:
             queue_mod.save_queue(
                 self.items,
@@ -972,41 +1202,91 @@ class MainWindow(QMainWindow):
         elif status == queue_mod.ASR_ONLY:
             cell.setForeground(QColor("#0f766e"))
         else:
-            cell.setData(Qt.ItemDataRole.ForegroundRole, None)
+            if cell.data(Qt.ItemDataRole.ForegroundRole) is not None:
+                cell.setData(Qt.ItemDataRole.ForegroundRole, None)
 
-    def _append_row(self, item, *, update_summary: bool = True) -> None:
+    @staticmethod
+    def _set_cell_text(cell: QTableWidgetItem | None, text: str) -> None:
+        if cell is not None and cell.text() != text:
+            cell.setText(text)
+
+    @staticmethod
+    def _set_cell_tooltip(cell: QTableWidgetItem | None, tooltip: str) -> None:
+        if cell is not None and cell.toolTip() != tooltip:
+            cell.setToolTip(tooltip)
+
+    def _row_progress(self, row: int) -> int:
+        if row < 0 or row >= self.table.rowCount():
+            return 0
+        cell = self.table.item(row, 3)
+        if cell is None:
+            return 0
+        raw = cell.data(PROGRESS_ROLE)
+        if raw is None:
+            return 0
+        try:
+            return max(0, min(100, int(raw)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _set_row_progress(self, row: int, value: int) -> None:
+        if row < 0 or row >= self.table.rowCount():
+            return
+        clamped = max(0, min(100, int(value)))
+        cell = self.table.item(row, 3)
+        if cell is None:
+            cell = QTableWidgetItem()
+            cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            cell.setData(PROGRESS_ROLE, clamped)
+            self.table.setItem(row, 3, cell)
+            return
+        if cell.data(PROGRESS_ROLE) != clamped:
+            cell.setData(PROGRESS_ROLE, clamped)
+
+    def _populate_row(self, row: int, item) -> None:
         from app import task_queue as queue_mod
 
-        row = self.table.rowCount()
-        self.table.insertRow(row)
         name = Path(item.path).name or item.path
         name_item = QTableWidgetItem(name)
         name_item.setToolTip(item.path)
         self.table.setItem(row, 0, name_item)
+
         duration_item = QTableWidgetItem(self._duration_text(item))
         duration_item.setToolTip(item.path)
         self.table.setItem(row, 1, duration_item)
+
         status_item = QTableWidgetItem(queue_mod.STATUS_LABELS.get(item.status, item.status))
         self._apply_status_style(status_item, item.status)
-        if item.error:
+        if item.result_dir:
+            status_item.setToolTip(f"{item.error}\n{item.result_dir}".strip())
+        elif item.error:
             status_item.setToolTip(item.error)
         self.table.setItem(row, 2, status_item)
-        bar = QProgressBar()
-        bar.setRange(0, 100)
-        bar.setValue(self._default_progress_value(item.status))
-        self.table.setCellWidget(row, 3, bar)
+
+        progress_item = QTableWidgetItem()
+        progress_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        progress_item.setData(PROGRESS_ROLE, self._default_progress_value(item.status))
+        self.table.setItem(row, 3, progress_item)
+
         self.table.setItem(row, 4, QTableWidgetItem(
             format_duration(item.seconds) if item.seconds else "-"))
+
         speed_item = QTableWidgetItem(self._speed_text(item))
         speed_item.setToolTip(self._speed_tooltip(item))
         self.table.setItem(row, 5, speed_item)
+
         estimate_item = QTableWidgetItem(self._estimate_text(item))
         estimate_item.setToolTip(self._estimate_tooltip(item))
         self.table.setItem(row, 6, estimate_item)
+
         self.table.setItem(row, 7, QTableWidgetItem(
             f"{item.amount:.3f} 元" if item.amount else "-"))
-        if item.result_dir:
-            status_item.setToolTip(f"{item.error}\n{item.result_dir}".strip())
+
+    def _append_row(self, item, *, update_summary: bool = True) -> None:
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self._populate_row(row, item)
+        self._path_to_row[item.path] = row
         if update_summary:
             self.update_queue_summary()
 
@@ -1015,47 +1295,47 @@ class MainWindow(QMainWindow):
             return
         item = self.items[row]
         cell = self.table.item(row, 1)
-        if cell is not None:
-            cell.setText(self._duration_text(item))
-            cell.setToolTip(item.path)
+        self._set_cell_text(cell, self._duration_text(item))
+        self._set_cell_tooltip(cell, item.path)
 
     def _update_speed_cell(self, row: int) -> None:
         if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
             return
         item = self.items[row]
         cell = self.table.item(row, 5)
-        if cell is not None:
-            cell.setText(self._speed_text(item))
-            cell.setToolTip(self._speed_tooltip(item))
+        self._set_cell_text(cell, self._speed_text(item))
+        self._set_cell_tooltip(cell, self._speed_tooltip(item))
 
     def _update_estimate_cell(self, row: int) -> None:
         if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
             return
         item = self.items[row]
         cell = self.table.item(row, 6)
-        if cell is not None:
-            cell.setText(self._estimate_text(item))
-            cell.setToolTip(self._estimate_tooltip(item))
+        self._set_cell_text(cell, self._estimate_text(item))
+        self._set_cell_tooltip(cell, self._estimate_tooltip(item))
+
+    def _rebuild_path_index(self) -> None:
+        self._path_to_row = {item.path: index for index, item in enumerate(self.items)}
 
     def _row_for_path(self, path: str) -> int:
-        for index, item in enumerate(self.items):
-            if item.path == path:
-                return index
-        return -1
+        row = self._path_to_row.get(path, -1)
+        if 0 <= row < len(self.items) and self.items[row].path == path:
+            return row
+        self._rebuild_path_index()
+        return self._path_to_row.get(path, -1)
 
     def rebuild_table(self) -> None:
         self.table.setUpdatesEnabled(False)
         try:
-            self.table.setRowCount(0)
-            for item in self.items:
-                self._append_row(item, update_summary=False)
+            self.table.setRowCount(len(self.items))
+            for row, item in enumerate(self.items):
+                self._populate_row(row, item)
+            self._rebuild_path_index()
         finally:
             self.table.setUpdatesEnabled(True)
         self.update_queue_summary()
 
     def _refresh_row_cells(self, row: int, *, reset_progress: bool = False) -> None:
-        from app import task_queue as queue_mod
-
         if row < 0 or row >= len(self.items) or row >= self.table.rowCount():
             return
         item = self.items[row]
@@ -1064,9 +1344,7 @@ class MainWindow(QMainWindow):
         self._update_speed_cell(row)
         self._update_estimate_cell(row)
         if reset_progress:
-            bar = self.table.cellWidget(row, 3)
-            if isinstance(bar, QProgressBar):
-                bar.setValue(self._default_progress_value(item.status))
+            self._set_row_progress(row, self._default_progress_value(item.status))
 
     def _refresh_status_cell(self, row: int) -> None:
         """按 item.status 重画状态列（保留 tooltip 里的错误/结果目录）。"""
@@ -1078,17 +1356,18 @@ class MainWindow(QMainWindow):
         if cell is None:
             return
         item = self.items[row]
-        cell.setText(queue_mod.STATUS_LABELS.get(item.status, item.status))
+        self._set_cell_text(cell, queue_mod.STATUS_LABELS.get(item.status, item.status))
         self._apply_status_style(cell, item.status)
         if item.result_dir:
-            cell.setToolTip(f"{item.error}\n{item.result_dir}".strip())
+            self._set_cell_tooltip(cell, f"{item.error}\n{item.result_dir}".strip())
         else:
-            cell.setToolTip(item.error)
+            self._set_cell_tooltip(cell, item.error)
 
     def _set_item_status(self, row: int, status: str) -> None:
         if row < 0 or row >= len(self.items):
             return
-        self.items[row].status = status
+        if self.items[row].status != status:
+            self.items[row].status = status
         self._refresh_status_cell(row)
 
     def _set_queue_paused(self, paused: bool) -> None:
@@ -1101,26 +1380,34 @@ class MainWindow(QMainWindow):
 
         worker = self.worker
         current = worker.current_index if worker is not None else -1
-        for row, item in enumerate(self.items):
-            if paused:
-                if item.status in (queue_mod.PENDING, queue_mod.RUNNING):
-                    self._set_item_status(row, queue_mod.PAUSED)
-            elif item.status == queue_mod.PAUSED:
-                self._set_item_status(
-                    row, queue_mod.RUNNING if row == current else queue_mod.PENDING)
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, item in enumerate(self.items):
+                if paused:
+                    if item.status in (queue_mod.PENDING, queue_mod.RUNNING):
+                        self._set_item_status(row, queue_mod.PAUSED)
+                elif item.status == queue_mod.PAUSED:
+                    self._set_item_status(
+                        row, queue_mod.RUNNING if row == current else queue_mod.PENDING)
+        finally:
+            self.table.setUpdatesEnabled(True)
         self.update_queue_summary()
-        self.persist_queue()
+        self._persist_queue_async()
 
     def _normalize_queue_statuses(self) -> None:
         """队列线程结束后不留「运行中/已暂停」：没有线程跑它们，就该回到排队中。"""
         from app import task_queue as queue_mod
 
         changed = False
-        for row, item in enumerate(self.items):
-            if item.status in (queue_mod.PAUSED, queue_mod.RUNNING):
-                item.status = queue_mod.PENDING
-                self._refresh_status_cell(row)
-                changed = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, item in enumerate(self.items):
+                if item.status in (queue_mod.PAUSED, queue_mod.RUNNING):
+                    item.status = queue_mod.PENDING
+                    self._refresh_status_cell(row)
+                    changed = True
+        finally:
+            self.table.setUpdatesEnabled(True)
         if changed:
             self.update_queue_summary()
 
@@ -1227,12 +1514,16 @@ class MainWindow(QMainWindow):
                 retried_rows.append(row)
         if retried_rows:
             if self.table.rowCount() == len(self.items):
-                for row in retried_rows:
-                    self._refresh_row_cells(row, reset_progress=True)
+                self.table.setUpdatesEnabled(False)
+                try:
+                    for row in retried_rows:
+                        self._refresh_row_cells(row, reset_progress=True)
+                finally:
+                    self.table.setUpdatesEnabled(True)
                 self.update_queue_summary()
             else:
                 self.rebuild_table()
-            self.persist_queue()
+            self._persist_queue_async()
             self.statusBar().showMessage(f"已把 {len(retried_rows)} 个任务重新排队")
 
     def move_selected(self, delta: int) -> None:
@@ -1458,11 +1749,16 @@ class MainWindow(QMainWindow):
         self._actual_finished_at = 0.0
         self.log_view.clear()
         if self.table.rowCount() == len(self.items):
-            for row in reset_rows:
-                self._refresh_row_cells(row, reset_progress=True)
+            self.table.setUpdatesEnabled(False)
+            try:
+                for row in reset_rows:
+                    self._refresh_row_cells(row, reset_progress=True)
+            finally:
+                self.table.setUpdatesEnabled(True)
             self.update_queue_summary()
         else:
             self.rebuild_table()
+        self._invalidate_profile_cache()
         self._mark_colab_busy_if_enabled()
         self.worker = QueueWorker(runnable, self)
         self.worker.log.connect(self.append_log)
@@ -1488,7 +1784,7 @@ class MainWindow(QMainWindow):
         if isinstance(status, str) and status in queue_mod.STATUS_LABELS:
             item.status = status
             cell = self.table.item(row, 2)
-            cell.setText(queue_mod.STATUS_LABELS[status])
+            self._set_cell_text(cell, queue_mod.STATUS_LABELS[status])
             self._apply_status_style(cell, status)
             final = status in (queue_mod.DONE, queue_mod.SKIPPED,
                                queue_mod.WAITING_BALANCE, queue_mod.ASR_ONLY,
@@ -1498,9 +1794,7 @@ class MainWindow(QMainWindow):
             if final and item.path == self._run_path:
                 self._end_run()
         if "progress" in data:
-            bar = self.table.cellWidget(row, 3)
-            if isinstance(bar, QProgressBar):
-                bar.setValue(int(float(data["progress"]) * 100))
+            self._set_row_progress(row, int(float(data["progress"]) * 100))
         if "subprogress" in data:
             try:
                 self._subprogress = float(data.get("subprogress"))
@@ -1529,11 +1823,11 @@ class MainWindow(QMainWindow):
         if "label" in data and item.status not in (
             queue_mod.PAUSED, queue_mod.WAITING_BALANCE, queue_mod.ASR_ONLY
         ):
-            self.table.item(row, 2).setText(str(data["label"]))
+            self._set_cell_text(self.table.item(row, 2), str(data["label"]))
         if "elapsed" in data and index != self._redub_row:
             # 重新配音只重跑配音，不能把整条流水线的历史耗时覆盖成几分钟
             item.seconds = float(data["elapsed"])
-            self.table.item(row, 4).setText(format_duration(item.seconds))
+            self._set_cell_text(self.table.item(row, 4), format_duration(item.seconds))
             self._update_speed_cell(row)
         if "duration" in data:
             duration = float(data["duration"] or 0)
@@ -1568,50 +1862,51 @@ class MainWindow(QMainWindow):
                         if item.result_dir else None)
         if "amount" in data and index != self._redub_row:
             item.amount = float(data["amount"])
-            self.table.item(row, 7).setText(f"{item.amount:.3f} 元")
+            self._set_cell_text(self.table.item(row, 7), f"{item.amount:.3f} 元")
         if "result_dir" in data:
             item.result_dir = str(data["result_dir"] or "")
         if "error" in data:
             item.error = str(data["error"] or "")
-        if item.error:
-            self.table.item(row, 2).setToolTip(item.error)
         if item.result_dir:
-            self.table.item(row, 2).setToolTip(f"{item.error}\n{item.result_dir}".strip())
+            self._set_cell_tooltip(self.table.item(row, 2), f"{item.error}\n{item.result_dir}".strip())
+        elif item.error:
+            self._set_cell_tooltip(self.table.item(row, 2), item.error)
         if final and index == self._redub_row:
             # 重新配音失败/中断不应把已完成任务改回失败或已停止，
             # 否则再点「开始」会把整条流水线重跑一遍。
             if (item.status in (queue_mod.FAILED, queue_mod.STOPPED)
                     and self._redub_previous_status == queue_mod.DONE):
                 item.status = queue_mod.DONE
-                self.table.item(row, 2).setText(queue_mod.STATUS_LABELS[queue_mod.DONE])
-                self.table.item(row, 2).setToolTip(f"重新配音中断：{item.error or '已停止'}")
+                self._set_cell_text(self.table.item(row, 2), queue_mod.STATUS_LABELS[queue_mod.DONE])
+                self._set_cell_tooltip(self.table.item(row, 2), f"重新配音中断：{item.error or '已停止'}")
             self._redub_row = -1
             self._redub_previous_status = ""
-        self.update_queue_summary()
         if final:
-            self.persist_queue()
+            self.update_queue_summary()
+            self._persist_queue_async()
             if item.status == queue_mod.DONE:
                 self._on_item_final(row)
+        else:
+            self._schedule_summary_update()
 
-    def on_estimate_ready(self, path: str, info) -> None:
-        """后台估算结果：按路径找行（删除/重排后也不会贴错）。"""
+    def _apply_estimate(self, path: str, info) -> bool:
+        """把单条估算结果写回内存模型与表格行；返回是否发生变更。"""
         if not isinstance(info, dict):
-            return
+            return False
         generation = int(info.get("generation", -1) or 0)
         if generation < self.duration_worker.generation:
-            return  # 设置/历史已经变化，旧代次结果丢弃
+            return False  # 设置/历史已经变化，旧代次结果丢弃
         row = self._row_for_path(str(path))
         if row < 0:
-            return
+            return False
         item = self.items[row]
         if info.get("error"):
             if not item.estimate_ready:
                 item.estimate_ready = True
                 item.estimate_note = f"估算失败：{info['error']}"
                 self._update_estimate_cell(row)
-                self._schedule_persist_queue()
-                self.update_queue_summary()
-            return
+                return True
+            return False
         duration = float(info.get("duration") or 0)
         if duration > 0:
             item.duration = duration
@@ -1624,9 +1919,7 @@ class MainWindow(QMainWindow):
         if priority.get(chars_source, 0) < priority.get(item.chars_source, 0):
             self._update_speed_cell(row)
             self._update_estimate_cell(row)
-            self._schedule_persist_queue()
-            self.update_queue_summary()
-            return
+            return True
         if chars > 0:
             item.chars = chars
             item.chars_source = chars_source
@@ -1648,20 +1941,48 @@ class MainWindow(QMainWindow):
             item.estimate_note = str(info.get("note") or "无法估算该视频")
         self._update_speed_cell(row)
         self._update_estimate_cell(row)
-        self._schedule_persist_queue()
-        self.update_queue_summary()
+        return True
+
+    def on_estimate_ready(self, path: str, info) -> None:
+        """后台估算结果：按路径找行（删除/重排后也不会贴错）。"""
+        if self._apply_estimate(path, info):
+            self._schedule_persist_queue()
+            self._schedule_summary_update()
+
+    def on_estimates_batch(self, batch: list) -> None:
+        """批量应用估算结果：一次关闭重绘 + 一次节流摘要刷新，避免信号风暴。"""
+        if not batch:
+            return
+        changed = False
+        self.table.setUpdatesEnabled(False)
+        try:
+            for path, info in batch:
+                if self._apply_estimate(path, info):
+                    changed = True
+        finally:
+            self.table.setUpdatesEnabled(True)
+        if changed:
+            self._schedule_persist_queue()
+            self._schedule_summary_update()
 
     def _schedule_estimates(self, items, *, only_missing: bool = True) -> None:
         paths = []
         result_dirs = {}
+        known_durations = {}
         for item in items:
             if only_missing and item.duration > 0 and item.estimate_ready:
                 continue
             paths.append(item.path)
             if item.result_dir:
                 result_dirs[item.path] = item.result_dir
+            if item.duration > 0:
+                known_durations[item.path] = item.duration
         if paths:
-            self.duration_worker.schedule(paths, result_dirs=result_dirs)
+            self.duration_worker.schedule(
+                paths,
+                result_dirs=result_dirs,
+                known_durations=known_durations,
+            )
 
     def _reestimate_pending(self) -> None:
         """设置或历史变化后，后台重算所有未完成项的预计耗时。"""
@@ -1673,9 +1994,12 @@ class MainWindow(QMainWindow):
         if pending:
             plain_paths = []
             result_dirs = {}
+            known_durations = {}
             for item in pending:
                 if item.result_dir:
                     result_dirs[item.path] = item.result_dir
+                if item.duration > 0:
+                    known_durations[item.path] = item.duration
                 if item.chars > 0 and item.chars_source in ("subtitle", "known"):
                     self.duration_worker.schedule(
                         [item.path],
@@ -1690,7 +2014,8 @@ class MainWindow(QMainWindow):
             if plain_paths:
                 self.duration_worker.schedule(plain_paths,
                                               reload_model=True,
-                                              result_dirs=result_dirs)
+                                              result_dirs=result_dirs,
+                                              known_durations=known_durations)
 
     def _on_item_final(self, row: int) -> None:
         """一项任务刚完成：历史已更新，重算排队中的项，并刷新本项的真实字数。"""
@@ -1712,9 +2037,12 @@ class MainWindow(QMainWindow):
         if pending:
             result_dirs = {entry.path: entry.result_dir
                            for entry in pending if entry.result_dir}
+            known_durations = {entry.path: entry.duration
+                               for entry in pending if entry.duration > 0}
             self.duration_worker.schedule([entry.path for entry in pending],
                                           reload_model=True,
-                                          result_dirs=result_dirs)
+                                          result_dirs=result_dirs,
+                                          known_durations=known_durations)
 
     def _begin_run(self, item) -> None:
         if self._run_path == item.path and self._run_started_at > 0:
@@ -1964,9 +2292,45 @@ class MainWindow(QMainWindow):
         self.queue_totals.setToolTip("\n".join(tips))
         self.queue_totals.setVisible(True)
 
+    def _invalidate_profile_cache(self) -> None:
+        self._cached_profile = None
+        self._cached_profile_at = 0.0
+
+    def _get_cached_profile(self) -> dict:
+        now = time.monotonic()
+        if self._cached_profile is not None and (now - self._cached_profile_at) < 2.0:
+            return self._cached_profile
+        from app import duration_estimate
+
+        profile = duration_estimate.current_profile()
+        self._cached_profile = profile
+        self._cached_profile_at = now
+        return profile
+
+    def _schedule_summary_update(self) -> None:
+        self._summary_dirty = True
+        timer = getattr(self, "_summary_coalesce_timer", None)
+        if timer is not None:
+            if not timer.isActive():
+                timer.start()
+        else:
+            self.update_queue_summary()
+
+    def _on_summary_tick(self) -> None:
+        worker = self.worker
+        running = bool(worker is not None and worker.isRunning())
+        if not running and not self._summary_dirty:
+            self._refresh_colab_status_bar()
+            return
+        self.update_queue_summary()
+
     def update_queue_summary(self) -> None:
         from app import task_queue as queue_mod
 
+        coalesce = getattr(self, "_summary_coalesce_timer", None)
+        if coalesce is not None and coalesce.isActive():
+            coalesce.stop()
+        self._summary_dirty = False
         self._refresh_colab_status_bar()
         if not self.items:
             self.queue_totals.setVisible(False)
@@ -1979,15 +2343,14 @@ class MainWindow(QMainWindow):
         # 先找到当前项及其实际进度；后面按它校正剩余时间。
         current_item = None
         current_progress = 0.0
-        for index, item in enumerate(self.items):
-            if (item.path == self._run_path
-                    and item.status in (queue_mod.RUNNING, queue_mod.PAUSED)):
-                current_item = item
-                if index < self.table.rowCount():
-                    bar = self.table.cellWidget(index, 3)
-                    if isinstance(bar, QProgressBar):
-                        current_progress = max(0.0, min(1.0, bar.value() / 100.0))
-                break
+        if self._run_path:
+            run_index = self._row_for_path(self._run_path)
+            if 0 <= run_index < len(self.items):
+                candidate = self.items[run_index]
+                if candidate.status in (queue_mod.RUNNING, queue_mod.PAUSED):
+                    current_item = candidate
+                    if run_index < self.table.rowCount():
+                        current_progress = max(0.0, min(1.0, self._row_progress(run_index) / 100.0))
         current_estimate = float(current_item.estimate or 0) if current_item else 0.0
         current_stages = dict(getattr(current_item, "estimate_stages", None) or {}) if current_item else {}
         is_last_step = (self._step_index >= 0 and self._total_steps > 0
@@ -2017,7 +2380,7 @@ class MainWindow(QMainWindow):
         from app import duration_estimate
 
         try:
-            cur_profile = duration_estimate.current_profile()
+            cur_profile = self._get_cached_profile()
             warm_slots = duration_estimate.live_colab_warm_slots(cur_profile)
         except Exception:
             cur_profile = {}
@@ -2052,8 +2415,8 @@ class MainWindow(QMainWindow):
                 if estimate <= 0:
                     unknown += 1
                 else:
-                    stages = dict(getattr(item, "estimate_stages", None) or {})
-                    if stages and colab_active:
+                    stages = getattr(item, "estimate_stages", None)
+                    if isinstance(stages, dict) and stages and colab_active:
                         if not cold_slot_consumed:
                             base_est = float(stages.get("seconds_cold") or estimate)
                             cold_slot_consumed = True
@@ -2068,8 +2431,7 @@ class MainWindow(QMainWindow):
                 progress_values.append(100.0)
             elif item.status in (queue_mod.RUNNING, queue_mod.PAUSED) \
                     and index < self.table.rowCount():
-                bar = self.table.cellWidget(index, 3)
-                progress_values.append(float(bar.value()) if isinstance(bar, QProgressBar) else 0.0)
+                progress_values.append(float(self._row_progress(index)))
             else:
                 progress_values.append(0.0)
         total_seconds += live
@@ -2318,9 +2680,13 @@ class MainWindow(QMainWindow):
         worker = self.worker
         if worker is None or not worker.isRunning():
             return
-        for row, item in enumerate(self.items):
-            if item.status == queue_mod.PAUSED:
-                self._set_item_status(row, queue_mod.PENDING)
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, item in enumerate(self.items):
+                if item.status == queue_mod.PAUSED:
+                    self._set_item_status(row, queue_mod.PENDING)
+        finally:
+            self.table.setUpdatesEnabled(True)
         if self._run_paused_since:
             self._run_paused_total += time.time() - self._run_paused_since
             self._run_paused_since = 0.0
@@ -2329,7 +2695,7 @@ class MainWindow(QMainWindow):
         self.append_log("⏭️ 已切换为「仅做 ASR」模式：跳过翻译与配音，为剩余视频完成本地 ASR 缓存")
         self.statusBar().showMessage("已切换为仅执行 ASR（跳过翻译与配音）")
         self.update_queue_summary()
-        self.persist_queue()
+        self._persist_queue_async()
 
     def _show_balance_alert(self, index: int, detail: str, mode: str) -> None:
         from app import task_queue as queue_mod
@@ -2463,11 +2829,15 @@ class MainWindow(QMainWindow):
         self._close_balance_dialog()
         worker.stop()
         if worker.is_batch:
-            for row, item in enumerate(self.items):
-                if item.status in (queue_mod.PENDING, queue_mod.PAUSED):
-                    self._set_item_status(row, queue_mod.STOPPED)
+            self.table.setUpdatesEnabled(False)
+            try:
+                for row, item in enumerate(self.items):
+                    if item.status in (queue_mod.PENDING, queue_mod.PAUSED):
+                        self._set_item_status(row, queue_mod.STOPPED)
+            finally:
+                self.table.setUpdatesEnabled(True)
             self.update_queue_summary()
-            self.persist_queue()
+            self._persist_queue_async()
         # 当前项还在收尾：等 on_all_done 再放开「开始」，避免和旧线程抢 output/
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
@@ -2493,6 +2863,7 @@ class MainWindow(QMainWindow):
         from core.config_utils import update_key
 
         update_key("whisper.language", code, add_missing=True)
+        self._invalidate_profile_cache()
         self.append_log(f"源语言已设为：{self.source_language.itemText(index)}（{code}）")
         self._reestimate_pending()
 
@@ -2536,6 +2907,7 @@ class MainWindow(QMainWindow):
 
         dialog = ColabManagerDialog(self)
         if dialog.exec():
+            self._invalidate_profile_cache()
             self.append_log("Colab 算力设置已保存（config.yaml）。")
             self._refresh_colab_status_bar()
             self._reestimate_pending()
@@ -2600,6 +2972,7 @@ class MainWindow(QMainWindow):
 
         dialog = SettingsDialog(self, initial_page=initial_page)
         if dialog.exec():
+            self._invalidate_profile_cache()
             current_language = str(load_key_or("whisper.language", "auto") or "auto")
             idx = self.source_language.findData(current_language)
             if idx >= 0 and idx != self.source_language.currentIndex():
@@ -2626,7 +2999,11 @@ class MainWindow(QMainWindow):
             _detach_running_thread(getattr(self, "worker", None))
             _detach_running_thread(getattr(self, "duration_worker", None))
             _detach_running_thread(getattr(self, "_shutdown_worker", None))
+            self._flush_stream_bridge()
             self.persist_queue()
+            persist_worker = getattr(self, "_persist_worker", None)
+            if persist_worker is not None:
+                persist_worker.stop(timeout=1.0)
             super().closeEvent(event)
             return
         dialog = getattr(self, "_models_dialog", None)
@@ -2642,6 +3019,13 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "summary_timer", None)
         if timer is not None:
             timer.stop()
+        coalesce_timer = getattr(self, "_summary_coalesce_timer", None)
+        if coalesce_timer is not None:
+            coalesce_timer.stop()
+        log_flush_timer = getattr(self, "_log_flush_timer", None)
+        if log_flush_timer is not None:
+            log_flush_timer.stop()
+        self._flush_stream_bridge()
         persist_timer = getattr(self, "_persist_timer", None)
         if persist_timer is not None:
             persist_timer.stop()
@@ -2672,6 +3056,9 @@ class MainWindow(QMainWindow):
             if duration_worker is not None and duration_worker.isRunning():
                 duration_worker.wait(150)
             if duration_worker is None or not duration_worker.isRunning():
+                persist_worker = getattr(self, "_persist_worker", None)
+                if persist_worker is not None:
+                    persist_worker.stop(timeout=1.0)
                 self._close_ready = True
                 super().closeEvent(event)
                 return
@@ -2728,7 +3115,7 @@ def main(argv=None) -> int:
     window = MainWindow()
     window._instance_lock = lock  # 保持引用，窗口关闭/进程退出时自动释放
     bridge = StreamBridge()
-    bridge.text.connect(window.append_log)
+    window.attach_stream_bridge(bridge)
     sys.stdout = bridge
     sys.stderr = bridge
     if args.paths:

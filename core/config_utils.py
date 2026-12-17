@@ -181,6 +181,34 @@ def load_key_or(key: str, default: Any = None) -> Any:
         return default
 
 
+def _apply_key_update(data: Any, key: str, new_value: Any, add_missing: bool = False) -> bool:
+    """在内存配置树上更新单个键值；返回是否发生写入或已命中目标。"""
+    keys = key.split('.')
+    current = data
+    for k in keys[:-1]:
+        if isinstance(current, dict) and k in current:
+            current = current[k]
+        elif add_missing and isinstance(current, dict):
+            current[k] = {}
+            current = current[k]
+        else:
+            return False
+
+    if isinstance(current, dict) and keys[-1] in current:
+        current[keys[-1]] = new_value
+        # 手动改识别语言时，原子地把 detected_language 一起对齐。
+        # 否则切换语言后残留的旧检测值会继续影响提示词与 spaCy 模型
+        # （见 devdocs 已知问题：侧边栏「识别语言」切换后提示词仍用旧语言）。
+        # 选择 "auto" 时不覆盖：此时应交给下一次转录写入真实检测结果。
+        if key == "whisper.language" and new_value != "auto" and "detected_language" in current:
+            current["detected_language"] = new_value
+        return True
+    if add_missing and isinstance(current, dict):
+        current[keys[-1]] = new_value
+        return True
+    raise KeyError(f"Key '{keys[-1]}' not found in configuration")
+
+
 def update_key(key: str, new_value: Any, add_missing: bool = False) -> bool:
     """写入配置；`add_missing=True` 时不存在的中层键会自动建出来。
 
@@ -189,35 +217,29 @@ def update_key(key: str, new_value: Any, add_missing: bool = False) -> bool:
     """
     with config_lock:
         data = _read_config()
+        applied = _apply_key_update(data, key, new_value, add_missing=add_missing)
+        if not applied:
+            return False
+        _write_config(data)
+        invalidate_config_cache()
+        return True
 
-        keys = key.split('.')
-        current = data
-        for k in keys[:-1]:
-            if isinstance(current, dict) and k in current:
-                current = current[k]
-            elif add_missing and isinstance(current, dict):
-                current[k] = {}
-                current = current[k]
-            else:
-                return False
 
-        if isinstance(current, dict) and keys[-1] in current:
-            current[keys[-1]] = new_value
-            # 手动改识别语言时，原子地把 detected_language 一起对齐。
-            # 否则切换语言后残留的旧检测值会继续影响提示词与 spaCy 模型
-            # （见 devdocs 已知问题：侧边栏「识别语言」切换后提示词仍用旧语言）。
-            # 选择 "auto" 时不覆盖：此时应交给下一次转录写入真实检测结果。
-            if key == "whisper.language" and new_value != "auto" and "detected_language" in current:
-                current["detected_language"] = new_value
-            _write_config(data)
-            invalidate_config_cache()
-            return True
-        if add_missing and isinstance(current, dict):
-            current[keys[-1]] = new_value
-            _write_config(data)
-            invalidate_config_cache()
-            return True
-        raise KeyError(f"Key '{keys[-1]}' not found in configuration")
+def update_keys(updates: dict[str, Any], add_missing: bool = False) -> bool:
+    """批量更新配置并仅执行一次原子写盘，避免设置保存时几十次连续 fsync。"""
+    if not updates:
+        return True
+    with config_lock:
+        data = _read_config()
+        changed = False
+        for key, new_value in updates.items():
+            if _apply_key_update(data, key, new_value, add_missing=add_missing):
+                changed = True
+        if not changed:
+            return False
+        _write_config(data)
+        invalidate_config_cache()
+        return True
 
 
 def get_source_language() -> str:

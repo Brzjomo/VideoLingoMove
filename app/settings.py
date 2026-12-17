@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
@@ -21,7 +21,31 @@ from PySide6.QtWidgets import (
 
 from app.colab_settings import ColabSettingsPanel
 from app.dubbing_settings import DubbingSettingsPanel
+from core import config_utils as _config_utils
 from core.config_utils import load_key_or, update_key
+
+_DETACHED_STORAGE_WORKERS: set["_StorageStatsWorker"] = set()
+
+
+class _StorageStatsWorker(QThread):
+    """后台统计转录缓存与结果目录大小，避免打开设置弹窗时在 UI 线程扫盘。"""
+
+    ready = Signal(str, str)
+
+    def run(self) -> None:  # noqa: D401 - QThread 入口
+        from app import cleanup
+
+        try:
+            c_info = cleanup.cache_info()
+            cache_txt = f"{c_info['entries']} 个视频缓存，{c_info['bytes'] / 1e9:.2f} GB"
+        except Exception as error:  # noqa: BLE001
+            cache_txt = f"统计失败：{error}"
+        try:
+            r_info = cleanup.results_info()
+            results_txt = f"{r_info['folders']} 个结果，{r_info['bytes'] / 1e9:.2f} GB"
+        except Exception as error:  # noqa: BLE001
+            results_txt = f"统计失败：{error}"
+        self.ready.emit(cache_txt, results_txt)
 
 LANGUAGES = [("自动检测", "auto"), ("简体中文", "zh"), ("English", "en"), ("日本語", "ja"),
              ("한국어", "ko"), ("Español", "es"), ("Русский", "ru"), ("Français", "fr"),
@@ -61,6 +85,11 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("设置")
         self.resize(960, 540)
         self.setMinimumSize(860, 480)
+        self._closing = False
+        self._asr_status_loaded = False
+        self._storage_stats_loaded = False
+        self._storage_stats_worker: _StorageStatsWorker | None = None
+        self._pending_batch_updates: dict | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -481,7 +510,7 @@ class SettingsDialog(QDialog):
         asr_form.addRow("Qwen 档位", self.qwen_size)
 
         model_row = QHBoxLayout()
-        self.model_status = QLabel(self._model_summary())
+        self.model_status = QLabel("切换到此页后自动检查…")
         model_button = QPushButton("本地模型管理…")
         model_button.clicked.connect(self._open_model_manager)
         model_row.addWidget(self.model_status, 1)
@@ -611,8 +640,17 @@ class SettingsDialog(QDialog):
 
     def _on_nav_changed(self, row: int) -> None:
         self.pages.setCurrentIndex(row)
+        if row == self.PAGE_ASR and not self._asr_status_loaded:
+            self._asr_status_loaded = True
+            self.model_status.setText(self._model_summary())
+        if row == self.PAGE_DUBBING:
+            self.dubbing_panel.ensure_presets_loaded()
         if row == self.PAGE_COLAB:
             self.colab_panel.refresh_on_show()
+        else:
+            self.colab_panel.pause_polling()
+        if row == self.PAGE_MAINTENANCE and not self._storage_stats_loaded:
+            self._refresh_storage_stats_async()
 
     def _sync_exec_mode(self, source: QComboBox, target: QComboBox) -> None:
         if self._syncing_exec_mode:
@@ -646,7 +684,7 @@ class SettingsDialog(QDialog):
 
         clean_box = QGroupBox("存储清理")
         clean_form = QFormLayout(clean_box)
-        self.cache_label = QLabel(self._cache_text())
+        self.cache_label = QLabel("切换到此页后自动统计…")
         cache_button = QPushButton("清理转录缓存")
         cache_button.clicked.connect(self._clear_cache)
         cache_row = QHBoxLayout()
@@ -654,7 +692,7 @@ class SettingsDialog(QDialog):
         cache_row.addWidget(cache_button)
         clean_form.addRow("转录缓存", cache_row)
 
-        self.results_label = QLabel(self._results_text())
+        self.results_label = QLabel("切换到此页后自动统计…")
         results_button = QPushButton("清空结果目录…")
         results_button.clicked.connect(self._clear_results)
         results_row = QHBoxLayout()
@@ -792,6 +830,53 @@ class SettingsDialog(QDialog):
         self._dirty_price_models.add(model)
         self._load_prices()
 
+    def _refresh_storage_stats_async(self) -> None:
+        if self._closing:
+            return
+        worker = self._storage_stats_worker
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    return
+            except RuntimeError:
+                pass
+        self._storage_stats_loaded = True
+        self.cache_label.setText("正在统计…")
+        self.results_label.setText("正在统计…")
+        worker = _StorageStatsWorker(self)
+        self._storage_stats_worker = worker
+
+        def on_ready(cache_txt: str, results_txt: str) -> None:
+            if not self._closing:
+                self.cache_label.setText(cache_txt)
+                self.results_label.setText(results_txt)
+
+        def cleanup_worker() -> None:
+            if self._storage_stats_worker is worker:
+                self._storage_stats_worker = None
+
+        worker.ready.connect(on_ready)
+        worker.finished.connect(cleanup_worker)
+        worker.start()
+
+    def _stop_background_tasks(self) -> None:
+        self._closing = True
+        self.colab_panel.stop_polling()
+        worker = self._storage_stats_worker
+        self._storage_stats_worker = None
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    try:
+                        worker.ready.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+                    worker.setParent(None)
+                    _DETACHED_STORAGE_WORKERS.add(worker)
+                    worker.finished.connect(lambda w=worker: _DETACHED_STORAGE_WORKERS.discard(w))
+            except RuntimeError:
+                pass
+
     def _cache_text(self) -> str:
         from app import cleanup
 
@@ -865,18 +950,29 @@ class SettingsDialog(QDialog):
                 f"pricing.models.{model}.output.peak": entry["output"]["peak"],
                 f"pricing.models.{model}.output.off_peak": entry["output"]["off_peak"],
             })
-        for key, value in values.items():
-            update_key(key, value, add_missing=True)
+        if self._pending_batch_updates is not None:
+            self._pending_batch_updates.update(values)
+        elif update_key is _config_utils.update_key:
+            _config_utils.update_keys(values, add_missing=True)
+        else:
+            for key, value in values.items():
+                update_key(key, value, add_missing=True)
         return True
 
     def _save(self) -> None:
         if not self.dubbing_panel.validate(self, only_when_enabled=True):
             self.nav.setCurrentRow(self.PAGE_DUBBING)
             return
-        if not self._save_prices():
-            return
+        batch: dict = {}
+        self._pending_batch_updates = batch
+        try:
+            if not self._save_prices():
+                return
+        finally:
+            self._pending_batch_updates = None
 
-        updates = {
+        updates = dict(batch)
+        updates.update({
             "asr.backend": self.backend.currentData(),
             "asr.qwen_model": self.qwen_size.currentData(),
             "asr.offline_dir": self.offline_dir.text().strip(),
@@ -900,26 +996,32 @@ class SettingsDialog(QDialog):
             "api.max_workers": int(self.api_workers.value()),
             "api.on_insufficient_balance": self.balance_action.currentData() or "pause",
             "output.results_dir": self.results_dir.text().strip() or "./results",
-        }
+        })
         updates.update(self.dubbing_panel.collect_updates())
         updates.update(self.colab_panel.collect_updates())
 
         failures = []
-        for key, value in updates.items():
+        if update_key is _config_utils.update_key:
             try:
-                update_key(key, value, add_missing=True)
+                _config_utils.update_keys(updates, add_missing=True)
             except Exception as error:  # noqa: BLE001
-                failures.append(f"{key}: {error}")
+                failures.append(f"配置保存失败：{error}")
+        else:
+            for key, value in updates.items():
+                try:
+                    update_key(key, value, add_missing=True)
+                except Exception as error:  # noqa: BLE001
+                    failures.append(f"{key}: {error}")
         if failures:
             QMessageBox.warning(self, "部分设置未保存", "\n".join(failures))
         else:
-            self.colab_panel.stop_polling()
+            self._stop_background_tasks()
             self.accept()
 
     def reject(self) -> None:
-        self.colab_panel.stop_polling()
+        self._stop_background_tasks()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self.colab_panel.stop_polling()
+        self._stop_background_tasks()
         super().closeEvent(event)

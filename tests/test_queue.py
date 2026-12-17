@@ -144,6 +144,39 @@ class TestQueuePersistence(unittest.TestCase):
         self.assertNotEqual(task_queue.STATUS_LABELS[task_queue.PAUSED],
                             task_queue.STATUS_LABELS[task_queue.RUNNING])
 
+    def test_as_dict_and_save_queue_payload_match_dataclass(self):
+        from dataclasses import fields
+
+        item = task_queue.QueueItem(
+            path="/videos/demo.mp4",
+            status=task_queue.DONE,
+            seconds=42.5,
+            amount=0.123,
+            result_dir="/results/demo",
+            duration=120.0,
+            chars=1500,
+            chars_source="subtitle",
+            trans_chars=900,
+            estimate=50.0,
+            estimate_low=40.0,
+            estimate_high=60.0,
+            estimate_note="ok",
+            estimate_ready=True,
+            estimate_stages={"asr": 10.0, "dubbing": 30.0},
+        )
+        raw = item.as_dict()
+        self.assertEqual(set(raw.keys()), {f.name for f in fields(task_queue.QueueItem)})
+        raw["estimate_stages"]["asr"] = 999.0
+        self.assertEqual(item.estimate_stages["asr"], 10.0)
+
+        payload = task_queue.build_queue_payload([item], finished_at=1234.0, estimated_finish_at=1200.0)
+        task_queue.save_queue_payload(payload, self.path)
+        loaded, meta = task_queue.load_queue_state(self.path)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].estimate_stages, {"asr": 10.0, "dubbing": 30.0})
+        self.assertEqual(meta["finished_at"], 1234.0)
+        self.assertEqual(meta["estimated_finish_at"], 1200.0)
+
 
 if __name__ == "__main__":
     unittest.main()

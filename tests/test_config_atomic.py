@@ -77,6 +77,31 @@ class TestAtomicConfigWrite(unittest.TestCase):
             config_utils.update_key("whisper.language", "ja")
             self.assertEqual(config_utils.load_key("whisper.language"), "ja")
 
+    def test_update_keys_batches_into_single_atomic_write(self):
+        Path(self.path).write_text(
+            "# top comment\nwhisper:\n  language: auto\n  detected_language: zh\n",
+            encoding="utf-8",
+        )
+        config_utils.invalidate_config_cache()
+        with mock.patch.object(
+            config_utils, "_write_config", wraps=config_utils._write_config
+        ) as spy_write:
+            ok = config_utils.update_keys(
+                {
+                    "whisper.language": "en",
+                    "asr.backend": "qwen",
+                    "dubbing.enabled": True,
+                },
+                add_missing=True,
+            )
+        self.assertTrue(ok)
+        spy_write.assert_called_once()
+        self.assertEqual(config_utils.load_key("whisper.language"), "en")
+        self.assertEqual(config_utils.load_key("whisper.detected_language"), "en")
+        self.assertEqual(config_utils.load_key("asr.backend"), "qwen")
+        self.assertIs(config_utils.load_key("dubbing.enabled"), True)
+        self.assertIn("# top comment", self._read())
+
 
 if __name__ == "__main__":
     unittest.main()

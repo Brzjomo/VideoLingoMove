@@ -51,19 +51,30 @@ BUILTIN_VOICES_FALLBACK: List[Dict[str, str]] = [
 ]
 
 
+_MODEL_VARIANT_CACHE: Dict[str, tuple[float, str]] = {}
+_MODEL_VARIANT_CACHE_TTL = 30.0
+
+
 def infer_local_model_variant(model_path: str) -> str:
     """根据本地模型路径或权重文件布局推断 Ming 3.0 权重档位（``0.5b`` / ``tiny``）。"""
     text = str(model_path or "").strip()
     if "tiny" in text.lower():
         return "tiny"
-    if text:
-        path = Path(text)
-        try:
-            if (path / "model.safetensors.index.json").is_file() or (path / "ming_tiny").is_dir():
-                return "tiny"
-        except OSError:
-            pass
-    return "0.5b"
+    if not text:
+        return "0.5b"
+    now = time.monotonic()
+    cached = _MODEL_VARIANT_CACHE.get(text)
+    if cached is not None and (now - cached[0]) < _MODEL_VARIANT_CACHE_TTL:
+        return cached[1]
+    variant = "0.5b"
+    path = Path(text)
+    try:
+        if (path / "model.safetensors.index.json").is_file() or (path / "ming_tiny").is_dir():
+            variant = "tiny"
+    except OSError:
+        variant = "0.5b"
+    _MODEL_VARIANT_CACHE[text] = (now, variant)
+    return variant
 
 
 def resolve_colab_model_variant(local_model: str, configured: str = "follow_local") -> str:

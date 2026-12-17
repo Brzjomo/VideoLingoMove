@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
 
@@ -64,7 +64,24 @@ class QueueItem:
     estimate_stages: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        return {
+            "path": self.path,
+            "status": self.status,
+            "seconds": self.seconds,
+            "amount": self.amount,
+            "result_dir": self.result_dir,
+            "error": self.error,
+            "duration": self.duration,
+            "chars": self.chars,
+            "chars_source": self.chars_source,
+            "trans_chars": self.trans_chars,
+            "estimate": self.estimate,
+            "estimate_low": self.estimate_low,
+            "estimate_high": self.estimate_high,
+            "estimate_note": self.estimate_note,
+            "estimate_ready": self.estimate_ready,
+            "estimate_stages": dict(self.estimate_stages) if self.estimate_stages else {},
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "QueueItem":
@@ -192,16 +209,23 @@ def _is_ignored_queue_path(path: str) -> bool:
         return name.startswith("._") or name in {".ds_store", "thumbs.db", "desktop.ini"}
 
 
-def save_queue(items: List[QueueItem], path: str | os.PathLike | None = None,
-               *, finished_at: float | None = None,
-               estimated_finish_at: float | None = None) -> None:
-    target = queue_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"items": [item.as_dict() for item in items]}
+def build_queue_payload(
+    items: List[QueueItem],
+    *,
+    finished_at: float | None = None,
+    estimated_finish_at: float | None = None,
+) -> dict:
+    payload: dict = {"items": [item.as_dict() for item in items]}
     if finished_at:
         payload["finished_at"] = float(finished_at)
     if estimated_finish_at:
         payload["estimated_finish_at"] = float(estimated_finish_at)
+    return payload
+
+
+def save_queue_payload(payload: dict, path: str | os.PathLike | None = None) -> None:
+    target = queue_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -215,3 +239,14 @@ def save_queue(items: List[QueueItem], path: str | os.PathLike | None = None,
         except OSError:
             pass
         raise
+
+
+def save_queue(items: List[QueueItem], path: str | os.PathLike | None = None,
+               *, finished_at: float | None = None,
+               estimated_finish_at: float | None = None) -> None:
+    payload = build_queue_payload(
+        items,
+        finished_at=finished_at,
+        estimated_finish_at=estimated_finish_at,
+    )
+    save_queue_payload(payload, path)

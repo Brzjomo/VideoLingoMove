@@ -428,8 +428,8 @@ def main() -> int:
                 item = window.items[0]
                 assert item.status == queue_mod.SKIPPED
                 assert window.table.item(0, 2).text() == "已跳过"
-                bar = window.table.cellWidget(0, 3)
-                assert bar is not None and bar.value() == 100
+                assert window.table.cellWidget(0, 3) is None
+                assert window._row_progress(0) == 100
                 window.retry_failed()
                 assert item.status == queue_mod.SKIPPED, "已跳过不应进入失败重试"
 
@@ -677,8 +677,8 @@ def main() -> int:
                 window.rebuild_table()
                 row = len(window.items) - 1
                 assert window.table.item(row, 2).text() == "已跳过"
-                bar = window.table.cellWidget(row, 3)
-                assert bar is not None and bar.value() == 100
+                assert window.table.cellWidget(row, 3) is None
+                assert window._row_progress(row) == 100
                 # 列表下方：视频总数 + 视频总时长（已知时长求和，未知标出数量）
                 totals = window.queue_totals.text()
                 assert "视频总数 2 个" in totals, totals
@@ -781,6 +781,69 @@ def main() -> int:
                         lambda: slow_pool.released and window._close_ready,
                         timeout=5.0,
                     ), "异步关闭未完成"
+
+                # 700 条大队列：建表、暂停/恢复、批量估算刷新与打开设置窗口均不卡顿
+                from app.settings import SettingsDialog
+
+                big_window = MainWindow()
+                big_window.summary_timer.stop()
+                big_window.items = [
+                    queue_mod.QueueItem(
+                        path=str(Path(tmp) / f"big_{i:04d}.mp4"),
+                        status=queue_mod.PENDING,
+                        duration=600.0,
+                        estimate=120.0,
+                        estimate_ready=True,
+                    )
+                    for i in range(700)
+                ]
+                t0 = time.perf_counter()
+                big_window.rebuild_table()
+                big_rebuild_dt = time.perf_counter() - t0
+                assert big_window.table.rowCount() == 700
+                assert big_window.table.cellWidget(0, 3) is None, "进度列不应创建 QProgressBar 子控件"
+                assert big_rebuild_dt < 0.5, f"700 行 rebuild_table 过慢：{big_rebuild_dt:.3f}s"
+
+                t0 = time.perf_counter()
+                big_window._set_queue_paused(True)
+                pause_dt = time.perf_counter() - t0
+                assert pause_dt < 0.2, f"700 行暂停过慢：{pause_dt:.3f}s"
+
+                t0 = time.perf_counter()
+                big_window._set_queue_paused(False)
+                resume_dt = time.perf_counter() - t0
+                assert resume_dt < 0.2, f"700 行恢复过慢：{resume_dt:.3f}s"
+
+                gen = big_window.duration_worker.generation
+                batch = [
+                    (
+                        item.path,
+                        {
+                            "generation": gen,
+                            "duration": 620.0,
+                            "chars": 4200,
+                            "chars_source": "duration",
+                            "trans_chars": 1800,
+                            "estimate": 135.0,
+                            "low": 110.0,
+                            "high": 160.0,
+                            "note": "ok",
+                            "stages": {},
+                        },
+                    )
+                    for item in big_window.items
+                ]
+                t0 = time.perf_counter()
+                big_window.on_estimates_batch(batch)
+                batch_dt = time.perf_counter() - t0
+                assert batch_dt < 0.5, f"700 条批量估算更新过慢：{batch_dt:.3f}s"
+
+                t0 = time.perf_counter()
+                dlg = SettingsDialog(big_window)
+                settings_dt = time.perf_counter() - t0
+                assert settings_dt < 0.5, f"SettingsDialog 打开过慢：{settings_dt:.3f}s"
+                dlg.close()
+                big_window.close()
             finally:
                 queue_mod.QUEUE_PATH = old_path
 

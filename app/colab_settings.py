@@ -29,12 +29,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core import config_utils as _config_utils
 from core.config_utils import load_key_or, update_key
 from core.dubbing.colab_api import (
     HIGH_MEM_ONLY_ACCELERATORS,
     build_gpu_specs,
     choose_default_accelerator,
 )
+from core.dubbing.colab_auth import ColabAuthManager
 from core.dubbing.colab_pool import get_colab_pool
 from core.dubbing.reference import infer_local_model_variant
 
@@ -373,14 +375,25 @@ class ColabSettingsPanel(QWidget):
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
         self._poll_timer.timeout.connect(self.refresh_runtime_table)
-        self._poll_timer.start()
+        if not self._embedded:
+            self._poll_timer.start()
 
-        self._reload_local_auth_status()
-        has_fresh_cache = self._restore_cached_account_info()
-        self._sync_hints()
-        self.refresh_runtime_table()
-        if self._signed_in and (not self._embedded or not has_fresh_cache):
-            QTimer.singleShot(0, self.refresh_on_show)
+        self._auth_checked = False
+        self._auth_check_in_flight = False
+        if self._should_sync_auth_status():
+            self._reload_local_auth_status()
+            has_fresh_cache = self._restore_cached_account_info()
+            self._sync_hints()
+            self.refresh_runtime_table()
+            if self._signed_in and (not self._embedded or not has_fresh_cache):
+                QTimer.singleShot(0, self.refresh_on_show)
+        else:
+            self.account_label.setText("正在检测登录状态…")
+            self.account_label.setStyleSheet("color: #666")
+            self._sync_hints()
+            self.refresh_runtime_table()
+            if not self._embedded:
+                QTimer.singleShot(0, self._reload_local_auth_status_async)
 
     # ------------------------------------------------------------------ UI helpers
 
@@ -492,14 +505,18 @@ class ColabSettingsPanel(QWidget):
             f"当前并发：{count} 个 Colab 实例（计算单元消耗 ≈ 单实例 × {count}）；{idle_txt}。"
         )
 
-    def _reload_local_auth_status(self) -> None:
+    def _should_sync_auth_status(self) -> bool:
         pool = get_colab_pool()
         auth = pool.auth
-        auth.configure(
-            auth_mode=str(self.auth_mode.currentData() or "oauth2"),
-            proxy=self.proxy.text().strip(),
-        )
-        info = auth.status(probe_email=False)
+        if getattr(auth.status, "__func__", None) is not ColabAuthManager.status:
+            return True
+        if str(self.auth_mode.currentData() or "oauth2") == "adc":
+            return False
+        has_cached = getattr(auth, "has_cached_credentials", None)
+        return not callable(has_cached) or bool(has_cached())
+
+    def _apply_auth_status_info(self, info: Dict[str, Any]) -> None:
+        self._auth_checked = True
         self._signed_in = bool(info.get("signed_in"))
         if self._signed_in:
             who = info.get("email") or f"已登录（{info.get('source')}）"
@@ -508,6 +525,47 @@ class ColabSettingsPanel(QWidget):
         else:
             self.account_label.setText("未登录（点击右侧登录 Google 账号）")
             self.account_label.setStyleSheet("color: #666")
+
+    def _reload_local_auth_status(self) -> None:
+        pool = get_colab_pool()
+        auth = pool.auth
+        auth.configure(
+            auth_mode=str(self.auth_mode.currentData() or "oauth2"),
+            proxy=self.proxy.text().strip(),
+        )
+        info = auth.status(probe_email=False)
+        self._apply_auth_status_info(info)
+
+    def _reload_local_auth_status_async(self) -> None:
+        if self._closing or self._auth_check_in_flight:
+            return
+        self._auth_check_in_flight = True
+        auth_mode = str(self.auth_mode.currentData() or "oauth2")
+        proxy = self.proxy.text().strip()
+
+        def probe() -> Dict[str, Any]:
+            pool = get_colab_pool()
+            auth = pool.auth
+            auth.configure(auth_mode=auth_mode, proxy=proxy)
+            return auth.status(probe_email=False)
+
+        def ok(info: Dict[str, Any]) -> None:
+            self._auth_check_in_flight = False
+            if self._closing:
+                return
+            self._apply_auth_status_info(info)
+            if self._signed_in:
+                has_fresh_cache = self._restore_cached_account_info()
+                if (not self._embedded or not has_fresh_cache) and (
+                    self._last_account_fetched_at <= 0.0
+                    or (time.time() - self._last_account_fetched_at) > 15.0
+                ):
+                    self.refresh_account_async()
+
+        def err(_msg: str) -> None:
+            self._auth_check_in_flight = False
+
+        self._run_async(probe, ok, err)
 
     @staticmethod
     def _balance_key(info) -> tuple:
@@ -617,10 +675,24 @@ class ColabSettingsPanel(QWidget):
         self.refresh_runtime_table()
         self.monitor_status.setText("已退出 Google Colab 登录并清除本地令牌。")
 
+    def pause_polling(self) -> None:
+        if self._poll_timer.isActive():
+            self._poll_timer.stop()
+
     def refresh_on_show(self) -> None:
         if self._closing:
             return
+        if not self._poll_timer.isActive():
+            self._poll_timer.start()
         self.refresh_runtime_table()
+        if not self._auth_checked:
+            if self._should_sync_auth_status():
+                self._reload_local_auth_status()
+                if self._signed_in:
+                    self._restore_cached_account_info()
+            else:
+                self._reload_local_auth_status_async()
+                return
         if not self._signed_in or self._refresh_in_flight:
             return
         if self._last_account_fetched_at <= 0.0 or (time.time() - self._last_account_fetched_at) > 15.0:
@@ -889,8 +961,11 @@ class ColabManagerDialog(QDialog):
             return
         values = self.panel.collect_updates()
         try:
-            for key, value in values.items():
-                update_key(key, value, add_missing=True)
+            if update_key is _config_utils.update_key:
+                _config_utils.update_keys(values, add_missing=True)
+            else:
+                for key, value in values.items():
+                    update_key(key, value, add_missing=True)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", f"{type(exc).__name__}: {exc}")
             return

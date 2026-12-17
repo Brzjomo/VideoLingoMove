@@ -51,14 +51,13 @@ class ColabRuntimePool:
         auth_mode = str(load_key_or("dubbing.colab.auth_mode", "oauth2") or "oauth2")
         proxy = str(load_key_or("dubbing.colab.proxy", "") or "")
         oauth_cfg = str(load_key_or("dubbing.colab.oauth_client_config", "") or "")
-        with self._lock:
-            self._auth.configure(
-                auth_mode=auth_mode,
-                proxy=proxy,
-                client_config_path=oauth_cfg,
-            )
-            self._client.set_proxy(proxy)
-            return self._auth, self._client
+        self._auth.configure(
+            auth_mode=auth_mode,
+            proxy=proxy,
+            client_config_path=oauth_cfg,
+        )
+        self._client.set_proxy(proxy)
+        return self._auth, self._client
 
     @property
     def auth(self) -> ColabAuthManager:

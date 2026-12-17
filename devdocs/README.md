@@ -3,7 +3,7 @@
 > 本目录是给**开发者**看的工程文档（与面向用户的 `README.md` 区分开）。
 > 目标：读完本文件 + `00-overview/` 即可理解全局；按需跳转到具体模块文档即可动手改代码。
 
-- 项目：VideoLingo（视频翻译 / 本地化字幕工具），app 版本 `4.3.48`（`app/__init__.py`），配置 schema `3.0.4`
+- 项目：VideoLingo（视频翻译 / 本地化字幕工具），app 版本 `4.3.49`（`app/__init__.py`），配置 schema `3.0.4`
 - 技术栈：Python 3.10–3.13（推荐 3.11）+ torch 2.8.0 + WhisperX 3.8.6 + Qwen3-ASR + PySide6 原生窗口 + spaCy 3.8 + OpenAI 兼容 LLM API + FFmpeg 4–7（共享库构建）+ 可选 Ming-3.0-tts（独立 Python 环境）+ 可选 Google Colab
 - 环境：**uv 建的项目内 `.venv`**（`Install.bat` 一键装，`run_native.bat` 启动）；Colab 客户端依赖用 `SetupColab.bat` 安装
 - 入口：`app/main.py`（PySide6 原生窗口，v4 起**没有 Streamlit / 批处理 / yt-dlp 下载**）
