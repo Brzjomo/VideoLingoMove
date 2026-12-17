@@ -648,6 +648,290 @@ class TestColabApi(unittest.TestCase):
         self.assertEqual(len(files_hits), 1)
         self.assertEqual(len(contents_hits), 2)
 
+    def test_token_refresh_defers_closing_inflight_websocket_until_after_use(self):
+        import websocket
+
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok-old",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k-1",
+        )
+
+        in_recv = threading.Event()
+        allow_finish = threading.Event()
+        created = []
+
+        class BlockingFakeWS:
+            def __init__(self, idx: int):
+                self.idx = idx
+                self.closed = False
+                self.connected = True
+                self.queue = []
+                self.block_on_recv = (idx == 1)
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, payload):
+                req = json.loads(payload)
+                msg_id = req["header"]["msg_id"]
+                if self.block_on_recv:
+                    self.queue.append(
+                        json.dumps({
+                            "header": {"msg_type": "status"},
+                            "parent_header": {"msg_id": msg_id},
+                            "content": {"execution_state": "busy"},
+                        })
+                    )
+                self.queue.extend([
+                    json.dumps({
+                        "header": {"msg_type": "stream"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"name": "stdout", "text": f"ws-{self.idx}\n"},
+                    }),
+                    json.dumps({
+                        "header": {"msg_type": "execute_reply"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"status": "ok"},
+                    }),
+                    json.dumps({
+                        "header": {"msg_type": "status"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"execution_state": "idle"},
+                    }),
+                ])
+
+            def recv(self):
+                if self.closed:
+                    raise OSError(10038, "在一个非套接字上尝试了一个操作。")
+                if self.queue:
+                    item = self.queue.pop(0)
+                    if self.block_on_recv and '"busy"' in item:
+                        return item
+                    if self.block_on_recv:
+                        in_recv.set()
+                        allow_finish.wait(timeout=3.0)
+                        self.block_on_recv = False
+                        if self.closed:
+                            raise OSError(10038, "在一个非套接字上尝试了一个操作。")
+                    return item
+                raise websocket.WebSocketTimeoutException("timeout")
+
+            def close(self):
+                self.closed = True
+                self.connected = False
+
+        def fake_create_conn(url, **kwargs):
+            ws = BlockingFakeWS(len(created) + 1)
+            created.append((url, ws))
+            return ws
+
+        client.list_assignments = mock.MagicMock(return_value=[{
+            "endpoint": "ep1",
+            "runtimeProxyInfo": {
+                "url": "https://8080-test.prod.r.colab.dev",
+                "token": "tok-new",
+                "tokenExpiresInSeconds": 3600,
+            },
+        }])
+
+        results = []
+        errors = []
+
+        def run_exec():
+            try:
+                results.append(client.execute_code(rt, "print(1)", reuse_connection=True))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch("websocket.create_connection", side_effect=fake_create_conn):
+            t = threading.Thread(target=run_exec, daemon=True)
+            t.start()
+            self.assertTrue(in_recv.wait(timeout=2.0))
+
+            # Trigger keepalive-style token refresh while execute_code is mid-recv()
+            rt.token_expires_at = time.time() - 1.0
+            client.ensure_fresh_token(rt)
+            self.assertEqual(rt.proxy_token, "tok-new")
+            self.assertFalse(created[0][1].closed)
+
+            allow_finish.set()
+            t.join(timeout=2.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].ok)
+            self.assertEqual(results[0].stdout, "ws-1\n")
+            self.assertTrue(created[0][1].closed)
+
+            r2 = client.execute_code(rt, "print(2)", reuse_connection=True)
+            self.assertTrue(r2.ok)
+            self.assertEqual(r2.stdout, "ws-2\n")
+            self.assertEqual(len(created), 2)
+            self.assertIn("tok-new", created[1][0])
+
+    def test_token_refresh_closes_idle_ws_and_stale_settimeout_reconnects(self):
+        import websocket
+
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok-1",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k-1",
+        )
+
+        class FakeWS:
+            def __init__(self, idx: int):
+                self.idx = idx
+                self.closed = False
+                self.connected = True
+                self.fail_settimeout = False
+                self.queue = []
+
+            def settimeout(self, t):
+                if self.fail_settimeout:
+                    raise OSError(10038, "在一个非套接字上尝试了一个操作。")
+
+            def send(self, payload):
+                req = json.loads(payload)
+                msg_id = req["header"]["msg_id"]
+                self.queue.extend([
+                    json.dumps({
+                        "header": {"msg_type": "stream"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"name": "stdout", "text": f"ok-{self.idx}\n"},
+                    }),
+                    json.dumps({
+                        "header": {"msg_type": "execute_reply"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"status": "ok"},
+                    }),
+                    json.dumps({
+                        "header": {"msg_type": "status"},
+                        "parent_header": {"msg_id": msg_id},
+                        "content": {"execution_state": "idle"},
+                    }),
+                ])
+
+            def recv(self):
+                if self.queue:
+                    return self.queue.pop(0)
+                raise websocket.WebSocketTimeoutException("timeout")
+
+            def close(self):
+                self.closed = True
+                self.connected = False
+
+        created = []
+
+        def fake_create_conn(url, **kwargs):
+            ws = FakeWS(len(created) + 1)
+            created.append(ws)
+            return ws
+
+        with mock.patch("websocket.create_connection", side_effect=fake_create_conn):
+            r1 = client.execute_code(rt, "print(1)", reuse_connection=True)
+            self.assertEqual(r1.stdout, "ok-1\n")
+
+            # Unchanged token should keep idle WS open
+            client.list_assignments = mock.MagicMock(return_value=[{
+                "endpoint": "ep1",
+                "runtimeProxyInfo": {
+                    "url": "https://8080-test.prod.r.colab.dev",
+                    "token": "tok-1",
+                    "tokenExpiresInSeconds": 3600,
+                },
+            }])
+            client.refresh_runtime_token(rt)
+            self.assertFalse(created[0].closed)
+
+            # Changed token should close idle WS immediately
+            client.list_assignments.return_value = [{
+                "endpoint": "ep1",
+                "runtimeProxyInfo": {
+                    "url": "https://8080-test.prod.r.colab.dev",
+                    "token": "tok-2",
+                    "tokenExpiresInSeconds": 3600,
+                },
+            }]
+            client.refresh_runtime_token(rt)
+            self.assertTrue(created[0].closed)
+
+            r2 = client.execute_code(rt, "print(2)", reuse_connection=True)
+            self.assertEqual(r2.stdout, "ok-2\n")
+
+            # Cached WS failing inside settimeout() (e.g. WinError 10038) reconnects transparently
+            created[1].fail_settimeout = True
+            r3 = client.execute_code(rt, "print(3)", reuse_connection=True)
+            self.assertEqual(r3.stdout, "ok-3\n")
+            self.assertTrue(created[1].closed)
+            self.assertEqual(len(created), 3)
+
+    def test_open_kernel_ws_refreshes_token_once_on_401(self):
+        fake_auth = mock.MagicMock()
+        fake_auth.proxy = ""
+        fake_auth.get_access_token.return_value = "ya29.test"
+        client = colab_api.ColabClient(fake_auth)
+        rt = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://8080-test.prod.r.colab.dev",
+            proxy_token="tok-expired",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k-1",
+        )
+
+        client.list_assignments = mock.MagicMock(return_value=[{
+            "endpoint": "ep1",
+            "runtimeProxyInfo": {
+                "url": "https://8080-test.prod.r.colab.dev",
+                "token": "tok-refreshed",
+                "tokenExpiresInSeconds": 3600,
+            },
+        }])
+
+        seen_urls = []
+        fake_ws = mock.MagicMock()
+
+        def fake_create_conn(url, **kwargs):
+            seen_urls.append(url)
+            if len(seen_urls) == 1:
+                raise RuntimeError("Handshake status 401 Unauthorized")
+            return fake_ws
+
+        with mock.patch("websocket.create_connection", side_effect=fake_create_conn):
+            ws, _sid = client._open_kernel_ws(rt, "k-1")  # noqa: SLF001
+
+        self.assertIs(ws, fake_ws)
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn("tok-expired", seen_urls[0])
+        self.assertIn("tok-refreshed", seen_urls[1])
+
 
 class TestColabWorkerAndPool(unittest.TestCase):
     def test_model_variant_inference(self):
@@ -1052,6 +1336,75 @@ class TestColabWorkerAndPool(unittest.TestCase):
                 self.assertEqual(len(pool.snapshot()), 1)
                 self.assertEqual(pool.snapshot()[0]["status"], "ready")
                 pool.mark_idle(idle_minutes=0.0)
+
+    def test_worker_slot_reconnects_once_on_ws_disconnect_and_respects_release(self):
+        import base64
+        import io
+        import numpy as np
+        import soundfile as sf
+
+        buf = io.BytesIO()
+        sf.write(buf, np.zeros(2400, dtype=np.float32), 24000, format="FLAC", subtype="PCM_16")
+        flac_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        fake_client = mock.MagicMock()
+        ok_exec = colab_api.ExecResult(
+            ok=True,
+            stdout='__MING_COLAB_JSON__:{"ok": true, "duration": 0.1, "sample_rate": 24000, '
+                   f'"audio_format": "flac", "audio_b64": "{flac_b64}", "infer_seconds": 0.5}}\n',
+        )
+        fake_client.execute_code.side_effect = [
+            colab_api.ColabWsDisconnectedError("Colab Kernel 连接中断：[WinError 10038]"),
+            ok_exec,
+        ]
+
+        logs = []
+        slot = colab_worker.ColabWorkerSlot("colab-1", fake_client, log=logs.append)
+        slot.runtime = colab_api.ColabRuntime(
+            runtime_id="ep1",
+            endpoint="ep1",
+            nbh="n1",
+            accelerator="L4",
+            shape="standard",
+            variant="GPU",
+            proxy_url="https://example",
+            proxy_token="tok",
+            token_expires_at=time.time() + 3600,
+            kernel_id="k-1",
+        )
+        slot.status = "ready"
+        slot._script_loaded = True  # noqa: SLF001
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out1 = Path(tmp) / "out1.wav"
+            dur = slot.synthesize("测试重连。", {"task": "IP", "ip": "灵小川", "text": ""}, out1)
+            self.assertAlmostEqual(dur, 0.1)
+            self.assertTrue(out1.is_file())
+            self.assertEqual(slot.status, "ready")
+            self.assertEqual(slot.runtime.kernel_id, "k-1")
+            self.assertEqual(fake_client.execute_code.call_count, 2)
+            fake_client.close_kernel_channel.assert_called_once_with(slot.runtime)
+            self.assertTrue(any("尝试重连当前 Kernel 重试本句" in msg for msg in logs))
+
+            # Genuine session loss (404) must NOT retry
+            fake_client.reset_mock()
+            fake_client.execute_code.side_effect = colab_api.ColabSessionLostError("404", status_code=404)
+            with self.assertRaises(colab_worker.TTSError):
+                slot.synthesize("远端已释放。", {"task": "IP", "ip": "灵小川", "text": ""}, Path(tmp) / "out2.wav")
+            self.assertEqual(fake_client.execute_code.call_count, 1)
+            self.assertEqual(slot.status, "error")
+            self.assertEqual(slot.runtime.kernel_id, "")
+
+            # Releasing slot must NOT retry on ColabWsDisconnectedError
+            fake_client.reset_mock()
+            slot.status = "ready"
+            slot._script_loaded = True  # noqa: SLF001
+            slot._releasing = True  # noqa: SLF001
+            slot.runtime.kernel_id = "k-1"
+            fake_client.execute_code.side_effect = colab_api.ColabWsDisconnectedError("interrupted")
+            with self.assertRaises(colab_worker.TTSError):
+                slot.synthesize("正在释放。", {"task": "IP", "ip": "灵小川", "text": ""}, Path(tmp) / "out3.wav")
+            self.assertEqual(fake_client.execute_code.call_count, 1)
 
 
 class TestTTSScheduler(unittest.TestCase):

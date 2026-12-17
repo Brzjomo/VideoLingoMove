@@ -169,6 +169,10 @@ class ColabSessionLostError(ColabApiError):
     """Raised when runtime proxy returns 401/404 or kernel is dead/disconnected."""
 
 
+class ColabWsDisconnectedError(ColabSessionLostError):
+    """Raised when a Kernel WebSocket drops at the transport/socket layer while the VM/kernel may still be alive."""
+
+
 @dataclass(frozen=True)
 class ColabGpuSpec:
     name: str
@@ -223,11 +227,25 @@ class ExecResult:
 
 @dataclass
 class _KernelWsChannel:
-    ws: Any
-    session_id: str
-    kernel_id: str
-    proxy_token: str
+    ws: Any = None
+    session_id: str = ""
+    kernel_id: str = ""
+    proxy_token: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
+    retire_after_use: bool = False
+
+
+def _ws_is_usable(ws: Any) -> bool:
+    if ws is None or not getattr(ws, "connected", True):
+        return False
+    sock = getattr(ws, "sock", None)
+    if sock is not None and callable(getattr(sock, "fileno", None)):
+        try:
+            if sock.fileno() < 0:
+                return False
+        except Exception:
+            return False
+    return True
 
 
 class _PreFrameWsDisconnect(Exception):
@@ -367,6 +385,7 @@ class ColabClient:
         self._session_epoch: int = 0
         self._ws_channels: Dict[str, _KernelWsChannel] = {}
         self._ws_lock = threading.Lock()
+        self._token_locks: Dict[str, threading.Lock] = {}
         self._files_endpoint_unsupported: set[str] = set()
 
     def set_proxy(self, proxy: str) -> None:
@@ -782,7 +801,16 @@ class ColabClient:
             token_expires_at=time.time() + max(60, expires_in),
         )
 
-    def refresh_runtime_token(self, runtime: ColabRuntime) -> ColabRuntime:
+    def _get_token_lock(self, runtime: ColabRuntime) -> threading.Lock:
+        key = self._runtime_key(runtime)
+        with self._lock:
+            lock = self._token_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._token_locks[key] = lock
+            return lock
+
+    def _refresh_runtime_token_locked(self, runtime: ColabRuntime) -> ColabRuntime:
         """Refresh the ~1h runtime proxy token via ``/tun/m/assignments``."""
         assignments = self.list_assignments()
         for item in assignments:
@@ -792,19 +820,29 @@ class ColabClient:
                 url = str(proxy_info.get("url") or runtime.proxy_url).rstrip("/")
                 expires_in = int(proxy_info.get("tokenExpiresInSeconds") or 3600)
                 if token:
+                    token_changed = (token != runtime.proxy_token) or (url != runtime.proxy_url)
                     runtime.proxy_token = token
                     runtime.proxy_url = url
                     runtime.token_expires_at = time.time() + max(60, expires_in)
-                    self.close_kernel_channel(runtime)
+                    if token_changed:
+                        self.close_kernel_channel(runtime, force=False)
                     return runtime
         raise ColabSessionLostError(
             f"Colab 实例 {runtime.endpoint} 已在远端释放或不存在",
             status_code=404,
         )
 
+    def refresh_runtime_token(self, runtime: ColabRuntime) -> ColabRuntime:
+        """Refresh the ~1h runtime proxy token via ``/tun/m/assignments``."""
+        with self._get_token_lock(runtime):
+            return self._refresh_runtime_token_locked(runtime)
+
     def ensure_fresh_token(self, runtime: ColabRuntime, *, margin_seconds: float = 300.0) -> None:
-        if time.time() >= runtime.token_expires_at - margin_seconds:
-            self.refresh_runtime_token(runtime)
+        if time.time() < runtime.token_expires_at - margin_seconds:
+            return
+        with self._get_token_lock(runtime):
+            if time.time() >= runtime.token_expires_at - margin_seconds:
+                self._refresh_runtime_token_locked(runtime)
 
     def keep_alive(self, runtime: ColabRuntime) -> None:
         """Ping Colab tunnel keep-alive and Jupyter proxy so the VM stays active."""
@@ -1088,13 +1126,40 @@ class ColabClient:
     def _runtime_key(runtime: ColabRuntime) -> str:
         return runtime.endpoint or runtime.proxy_url
 
-    def close_kernel_channel(self, runtime: ColabRuntime) -> None:
+    def close_kernel_channel(self, runtime: ColabRuntime, *, force: bool = True) -> None:
         key = self._runtime_key(runtime)
+        ws_to_close = None
+        locked_ch: Optional[_KernelWsChannel] = None
         with self._ws_lock:
-            ch = self._ws_channels.pop(key, None)
-        if ch is not None:
+            if force:
+                ch = self._ws_channels.pop(key, None)
+                if ch is not None:
+                    ch.retire_after_use = True
+                    ws_to_close = ch.ws
+                    ch.ws = None
+            else:
+                ch = self._ws_channels.get(key)
+                if ch is not None:
+                    if ch.lock.acquire(blocking=False):
+                        locked_ch = ch
+                        self._ws_channels.pop(key, None)
+                        ws_to_close = ch.ws
+                        ch.ws = None
+                        ch.retire_after_use = False
+                    else:
+                        ch.retire_after_use = True
+        if locked_ch is not None:
             try:
-                ch.ws.close()
+                if ws_to_close is not None:
+                    try:
+                        ws_to_close.close()
+                    except Exception:
+                        pass
+            finally:
+                locked_ch.lock.release()
+        elif ws_to_close is not None:
+            try:
+                ws_to_close.close()
             except Exception:
                 pass
 
@@ -1114,26 +1179,27 @@ class ColabClient:
         import websocket
 
         session_id = uuid.uuid4().hex
-        parsed = urlparse(runtime.proxy_url)
-        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-        base_path = parsed.path.rstrip("/")
-        ws_url = (
-            f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{quote(kid)}/channels"
-            f"?session_id={quote(session_id)}"
-            f"&authuser=0"
-            f"&colab-runtime-proxy-token={quote(runtime.proxy_token)}"
-        )
-        headers = [
-            f"X-Colab-Client-Agent: {CLIENT_AGENT}",
-            f"X-Colab-Runtime-Proxy-Token: {runtime.proxy_token}",
-        ]
         proxy_kwargs = parse_websocket_proxy(self.proxy or self.auth.proxy)
         sslopt = {"context": build_colab_ssl_context()}
         ws = None
         ws_delays = (1.5, 3.0)
+        token_refreshed = False
         for attempt in range(3):
             if cancel_check is not None:
                 cancel_check()
+            parsed = urlparse(runtime.proxy_url)
+            ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+            base_path = parsed.path.rstrip("/")
+            ws_url = (
+                f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{quote(kid)}/channels"
+                f"?session_id={quote(session_id)}"
+                f"&authuser=0"
+                f"&colab-runtime-proxy-token={quote(runtime.proxy_token)}"
+            )
+            headers = [
+                f"X-Colab-Client-Agent: {CLIENT_AGENT}",
+                f"X-Colab-Runtime-Proxy-Token: {runtime.proxy_token}",
+            ]
             try:
                 ws = websocket.create_connection(
                     ws_url,
@@ -1145,6 +1211,10 @@ class ColabClient:
                 break
             except Exception as exc:
                 msg = str(exc)
+                if "401" in msg and not token_refreshed:
+                    token_refreshed = True
+                    self.refresh_runtime_token(runtime)
+                    continue
                 if "401" in msg or "404" in msg:
                     raise ColabSessionLostError(
                         f"Kernel WebSocket 握手失败：{_sanitize_error_text(exc)}",
@@ -1228,40 +1298,42 @@ class ColabClient:
                 except Exception:
                     pass
 
-        reused_cached = False
         with self._ws_lock:
             ch = self._ws_channels.get(key)
-            if ch is not None and (
-                ch.kernel_id != kid
-                or ch.proxy_token != runtime.proxy_token
-                or not getattr(ch.ws, "connected", True)
-            ):
-                self._ws_channels.pop(key, None)
-                try:
-                    ch.ws.close()
-                except Exception:
-                    pass
-                ch = None
-        if ch is None:
-            ws, session_id = self._open_kernel_ws(runtime, kid, cancel_check=cancel_check)
-            ch = _KernelWsChannel(
-                ws=ws,
-                session_id=session_id,
-                kernel_id=kid,
-                proxy_token=runtime.proxy_token,
-            )
-            with self._ws_lock:
-                old = self._ws_channels.get(key)
-                if old is not None and old is not ch:
-                    try:
-                        old.ws.close()
-                    except Exception:
-                        pass
+            if ch is None:
+                ch = _KernelWsChannel()
                 self._ws_channels[key] = ch
-        else:
-            reused_cached = True
 
         with ch.lock:
+            if ch.ws is not None and (
+                ch.retire_after_use
+                or ch.kernel_id != kid
+                or ch.proxy_token != runtime.proxy_token
+                or not _ws_is_usable(ch.ws)
+            ):
+                old_ws, ch.ws = ch.ws, None
+                ch.retire_after_use = False
+                try:
+                    old_ws.close()
+                except Exception:
+                    pass
+
+            if ch.ws is None:
+                ch.retire_after_use = False
+                used_token = runtime.proxy_token
+                ws, session_id = self._open_kernel_ws(runtime, kid, cancel_check=cancel_check)
+                ch.ws = ws
+                ch.session_id = session_id
+                ch.kernel_id = kid
+                ch.proxy_token = used_token
+                with self._ws_lock:
+                    existing = self._ws_channels.get(key)
+                    if existing is None or existing is ch:
+                        self._ws_channels[key] = ch
+                reused_cached = False
+            else:
+                reused_cached = True
+
             for attempt in range(2):
                 try:
                     res, clean = self._run_ws_execute(
@@ -1274,42 +1346,63 @@ class ColabClient:
                         ws_timeout_exc=websocket.WebSocketTimeoutException,
                         allow_preframe_retry=(reused_cached and attempt == 0),
                     )
-                    if not clean:
-                        with self._ws_lock:
-                            if self._ws_channels.get(key) is ch:
-                                self._ws_channels.pop(key, None)
-                        try:
-                            ch.ws.close()
-                        except Exception:
-                            pass
+                    should_retire = (
+                        not clean
+                        or ch.retire_after_use
+                        or ch.proxy_token != runtime.proxy_token
+                        or ch.kernel_id != kid
+                        or not _ws_is_usable(ch.ws)
+                    )
+                    with self._ws_lock:
+                        registered = self._ws_channels.get(key) is ch
+                        if should_retire and registered:
+                            self._ws_channels.pop(key, None)
+                    if should_retire or not registered:
+                        old_ws, ch.ws = ch.ws, None
+                        ch.retire_after_use = False
+                        if old_ws is not None:
+                            try:
+                                old_ws.close()
+                            except Exception:
+                                pass
                     return res
                 except _PreFrameWsDisconnect as exc:
-                    with self._ws_lock:
-                        if self._ws_channels.get(key) is ch:
-                            self._ws_channels.pop(key, None)
-                    try:
-                        ch.ws.close()
-                    except Exception:
-                        pass
+                    old_ws, ch.ws = ch.ws, None
+                    ch.retire_after_use = False
+                    if old_ws is not None:
+                        try:
+                            old_ws.close()
+                        except Exception:
+                            pass
                     if reused_cached and attempt == 0:
                         reused_cached = False
+                        self.ensure_fresh_token(runtime)
+                        used_token = runtime.proxy_token
                         ws, session_id = self._open_kernel_ws(runtime, kid, cancel_check=cancel_check)
                         ch.ws = ws
                         ch.session_id = session_id
                         ch.kernel_id = kid
-                        ch.proxy_token = runtime.proxy_token
+                        ch.proxy_token = used_token
                         with self._ws_lock:
-                            self._ws_channels[key] = ch
+                            existing = self._ws_channels.get(key)
+                            if existing is None or existing is ch:
+                                self._ws_channels[key] = ch
                         continue
-                    raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc.cause}") from exc.cause
+                    with self._ws_lock:
+                        if self._ws_channels.get(key) is ch:
+                            self._ws_channels.pop(key, None)
+                    raise ColabWsDisconnectedError(f"Colab Kernel 连接中断：{exc.cause}") from exc.cause
                 except Exception:
                     with self._ws_lock:
                         if self._ws_channels.get(key) is ch:
                             self._ws_channels.pop(key, None)
-                    try:
-                        ch.ws.close()
-                    except Exception:
-                        pass
+                    old_ws, ch.ws = ch.ws, None
+                    ch.retire_after_use = False
+                    if old_ws is not None:
+                        try:
+                            old_ws.close()
+                        except Exception:
+                            pass
                     raise
         raise AssertionError("unreachable")
 
@@ -1343,13 +1436,13 @@ class ColabClient:
         idle_seen_at: Optional[float] = None
         received_own_frame = False
 
-        ws.settimeout(0.5)
         try:
+            ws.settimeout(0.5)
             ws.send(json.dumps(req))
         except Exception as exc:
             if allow_preframe_retry:
                 raise _PreFrameWsDisconnect(exc) from exc
-            raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc}") from exc
+            raise ColabWsDisconnectedError(f"Colab Kernel 连接中断：{exc}") from exc
 
         deadline = (time.monotonic() + float(timeout)) if timeout and timeout > 0 else None
         while not (seen_idle and seen_reply):
@@ -1373,7 +1466,7 @@ class ColabClient:
             except Exception as exc:
                 if allow_preframe_retry and not received_own_frame:
                     raise _PreFrameWsDisconnect(exc) from exc
-                raise ColabSessionLostError(f"Colab Kernel 连接中断：{exc}") from exc
+                raise ColabWsDisconnectedError(f"Colab Kernel 连接中断：{exc}") from exc
             if not raw:
                 continue
             msg = _decode_jupyter_ws_message(raw)

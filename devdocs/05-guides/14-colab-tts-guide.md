@@ -2,7 +2,7 @@
 title: Google Colab 集成 Ming-3.0-tts 配置与使用指南
 layer: 05-guides
 status: implemented
-last_verified: 2026-12-14
+last_verified: 2026-12-18
 ---
 
 # Google Colab 集成 Ming-3.0-tts 配置与使用指南
@@ -144,6 +144,8 @@ uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauth
 - **远端活跃实例自动发现与接管（v4.3.40）**：
   - `colab_api.py` 新增 `find_reusable_runtimes()`、`runtime_from_assignment()` 与 `list_kernels()`，可在应用重启后或本机未持有历史状态时探测当前 Google 账号下远端仍在运行的 GPU 实例；遇新分配请求返回 `HTTP 412`（实例数达上限）时也会兜底尝试接管已有活跃实例。
   - `ColabWorkerSlot.start()` 会在接管 VM 时优先复用已有活跃内核，且 `COLAB_MING_RUNTIME_PY` 通过 `globals().get("_STATE")` 保留已加载权重状态，避免重复装包或重复下载模型；`app/colab_settings.py` 状态表直接显示未纳管的远端活跃实例。
+- **Proxy Token 续期平滑换线与瞬时断链重连（v4.3.47）**：
+  - `ColabClient` 按实例加锁串行刷新 Proxy Token；仅当 Token/URL 实际变更时以 `close_kernel_channel(runtime, force=False)` 延迟淘汰在途 WebSocket（标记 `retire_after_use` 待当前 `execute_code()` 结束后关闭），避免后台 `colab-keepalive` 跨线程关闭正在 `ws.recv()` 的句柄触发 Windows `WinError 10038`；同时在 `ch.lock` 内统一管理长连接、将 `settimeout()` 纳入预帧重连并在握手 `401` 时自动刷新 Token 一次；`ColabWorkerSlot.synthesize()` 对传输层 `ColabWsDisconnectedError` 在未释放/未取消时自动重连同一活跃 Kernel 重试本句一次。
 
 ---
 

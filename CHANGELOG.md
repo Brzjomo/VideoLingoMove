@@ -1,5 +1,20 @@
 # 更新日志
 
+## v4.3.47 — 2026-12-18
+
+修复长任务期间 Colab Proxy Token 到期前续期并发关闭在途 WebSocket 导致 `[WinError 10038] 在一个非套接字上尝试了一个操作` 并使远程实例误判失效回退本地的问题，并补齐瞬时 WebSocket 断链无损重连。
+
+- **`core/dubbing/colab_api.py`**：
+  - 新增 `ColabWsDisconnectedError(ColabSessionLostError)` 区分传输层断链与远端 VM/Kernel 失效。
+  - 为每个 runtime 增加 `_token_locks` 串行化 Token 刷新；仅当 `proxy_token`/`proxy_url` 发生变化时调用 `close_kernel_channel(runtime, force=False)`，若通道正在执行任务则标记 `retire_after_use = True` 待本句完成后再平滑关闭，不再从 `colab-keepalive` 线程强拆在途 socket（`force=True` 保留用于主动释放实例/删除 Kernel 时立即唤醒阻塞线程）。
+  - `execute_code(..., reuse_connection=True)` 全程在 `ch.lock` 内完成通道校验、创建与关闭；新增 `_ws_is_usable()` 校验 `connected` 与底层 `sock.fileno()`；将 `ws.settimeout(0.5)` 移入预帧断连重试范围；`_open_kernel_ws()` 遇到握手 `401` 时自动刷新一次 Token 后重试。
+- **`core/dubbing/colab_worker.py`**：
+  - `ColabWorkerSlot.synthesize()` 捕获 `ColabWsDisconnectedError` 且实例未进入 `release()`（`_releasing` 标记）时，自动关闭坏连接并重连同一活跃 Kernel 重试本句一次，保留已加载模型与同步音色；若远端返回 `NameError: synthesize_job` 则转为 `ColabSessionLostError` 触发重部署。
+- **回归测试与文档**：
+  - 扩展 `tests/test_colab_tts.py` 覆盖执行期 Token 续期延迟关断、空闲通道关闭与 `settimeout()` 报错重连、握手 401 刷新 Token 及 worker 单次断链重连/释放边界；同步更新 `devdocs/05-guides/14-colab-tts-guide.md`。
+
+---
+
 ## v4.3.46 — 2026-12-16
 
 修复后台高 GPU 占用/显存紧张触发 `CUDA error: an illegal memory access was encountered` 后，损坏的 CUDA 上下文进程未退出且被 `LocalRuntimePool` 反复复用导致后续视频连续失败的问题；同时支持突发 GPU 压力时主动让出资源、空闲后自动恢复与失败句子无损重跑。

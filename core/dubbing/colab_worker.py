@@ -20,6 +20,7 @@ from .colab_api import (
     ColabRuntime,
     ColabSessionLostError,
     ColabTooManyAssignmentsError,
+    ColabWsDisconnectedError,
 )
 from .ming import TTSError
 
@@ -574,6 +575,7 @@ class ColabWorkerSlot:
         self._pending_cleanup: List[str] = []
         self._exec_lock = threading.Lock()
         self._script_loaded: bool = False
+        self._releasing: bool = False
 
     def is_ready(self) -> bool:
         return self.runtime is not None and self.status in ("ready", "busy")
@@ -581,6 +583,7 @@ class ColabWorkerSlot:
     def start(self, cancel_check: Optional[Callable[[], None]] = None) -> None:
         """Allocate Colab VM (if needed), deploy Ming runtime, and load weights."""
         with self._exec_lock:
+            self._releasing = False
             if self.is_ready() and self._script_loaded:
                 return
             self.status = "starting"
@@ -859,30 +862,55 @@ class ColabWorkerSlot:
             try:
                 t0 = time.monotonic()
                 task = str(voice.get("task") or "TTS").upper()
-                voice_hash = ""
-                if task != "IP":
-                    voice_hash = self.sync_voice(voice, cancel_check=cancel_check)
-                job_id = f"job_{uuid.uuid4().hex[:10]}"
-                job: Dict[str, Any] = {
-                    "id": job_id,
-                    "text": text,
-                    "task": task,
-                    "language": "Chinese",
-                    "ip": str(voice.get("ip") or ""),
-                    "voice_hash": voice_hash,
-                    "reference_text": str(voice.get("text") or ""),
-                }
-                if self._pending_cleanup:
-                    job["cleanup_rel_wavs"] = list(self._pending_cleanup)
-                code = f"synthesize_job({json.dumps(job, ensure_ascii=False)})"
-                res = self.client.execute_code(
-                    self.runtime,
-                    code,
-                    timeout=self.request_timeout,
-                    cancel_check=cancel_check,
-                    reuse_connection=True,
-                )
+                res = None
+                for ws_attempt in range(2):
+                    try:
+                        voice_hash = ""
+                        if task != "IP":
+                            voice_hash = self.sync_voice(voice, cancel_check=cancel_check)
+                        job_id = f"job_{uuid.uuid4().hex[:10]}"
+                        job: Dict[str, Any] = {
+                            "id": job_id,
+                            "text": text,
+                            "task": task,
+                            "language": "Chinese",
+                            "ip": str(voice.get("ip") or ""),
+                            "voice_hash": voice_hash,
+                            "reference_text": str(voice.get("text") or ""),
+                        }
+                        if self._pending_cleanup:
+                            job["cleanup_rel_wavs"] = list(self._pending_cleanup)
+                        code = f"synthesize_job({json.dumps(job, ensure_ascii=False)})"
+                        res = self.client.execute_code(
+                            self.runtime,
+                            code,
+                            timeout=self.request_timeout,
+                            cancel_check=cancel_check,
+                            reuse_connection=True,
+                        )
+                        break
+                    except ColabWsDisconnectedError as exc:
+                        if (
+                            ws_attempt == 0
+                            and not self._releasing
+                            and self.status != "released"
+                            and self.runtime is not None
+                        ):
+                            if cancel_check is not None:
+                                cancel_check()
+                            self.client.close_kernel_channel(self.runtime)
+                            self.log(
+                                f"[{self.slot_id}] Colab Kernel WebSocket 连接中断（{exc}），"
+                                "尝试重连当前 Kernel 重试本句…"
+                            )
+                            continue
+                        raise
+                assert res is not None
                 if not res.ok:
+                    if res.error_name == "NameError" and "synthesize_job" in str(res.error_value):
+                        raise ColabSessionLostError(
+                            "Colab Kernel 运行时状态已丢失（NameError: synthesize_job）"
+                        )
                     tail_tb = " | ".join(
                         _strip_ansi(line).strip()
                         for line in res.traceback[-2:]
@@ -961,6 +989,7 @@ class ColabWorkerSlot:
             pass
 
     def release(self, *, timeout: float = 20.0, fast: bool = False) -> None:
+        self._releasing = True
         # 先断开 WebSocket 通道，唤醒正在 execute_code() 中阻塞的线程
         rt = self.runtime
         if rt is not None:
