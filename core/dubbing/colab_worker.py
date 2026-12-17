@@ -538,7 +538,7 @@ class ColabWorkerSlot:
         client: ColabClient,
         *,
         model_variant: str = "0.5b",
-        accelerator: str = "L4",
+        accelerator: str = "T4",
         fallback_accelerators: Optional[List[str]] = None,
         shape: str = "standard",
         git_url: str = "https://github.com/inclusionAI/Ming-3.0-tts.git",
@@ -549,7 +549,7 @@ class ColabWorkerSlot:
         self.slot_id = slot_id
         self.client = client
         self.model_variant = "tiny" if str(model_variant).strip().lower() == "tiny" else "0.5b"
-        self.accelerator = str(accelerator or "L4").strip().upper()
+        self.accelerator = str(accelerator or "T4").strip().upper()
         self.fallback_accelerators: List[str] = [
             str(a).strip().upper() for a in (fallback_accelerators or []) if str(a).strip()
         ]

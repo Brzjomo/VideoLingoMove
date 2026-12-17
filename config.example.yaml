@@ -81,7 +81,7 @@ dubbing:
     auth_mode: oauth2              # oauth2（浏览器登录）| adc（gcloud 凭证）
     proxy: ""                      # 代理 URL（留空跟随系统/环境变量）
     model_variant: follow_local    # follow_local（跟随本地）| 0.5b | tiny
-    accelerator: auto              # auto（默认 RTX 3080 相当算力 L4 优先）| L4 | T4 | A100 | H100 ...
+    accelerator: auto              # auto（默认 T4 优先，tiny 权重优先 L4）| T4 | L4 | A100 | H100 ...
     shape: standard                # standard | highmem
     instance_count: 1              # 并发拉起的 Colab 实例数（1–4）
     idle_release_minutes: 5        # 整批队列结束后空闲几分钟自动释放（0=立刻释放）

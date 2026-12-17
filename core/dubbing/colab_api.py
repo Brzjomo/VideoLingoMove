@@ -31,20 +31,20 @@ TUN_ENDPOINT = "/tun/m"
 XSSI_PREFIX = ")]}'\n"
 CLIENT_AGENT = "colab-cli"
 
-#: GPU 规格静态元数据：围绕 RTX 3080 20GB 等效推理算力进行排序。
+#: GPU 规格静态元数据：按默认推荐顺序排列（0.5b 默认优先 T4，tiny 需 24GB+ 显存）。
 GPU_CATALOG: Dict[str, Dict[str, Any]] = {
     "L4": {
         "label": "NVIDIA L4 (24GB)",
         "vram_gb": 24,
-        "rtx3080_rank": 1,
+        "rtx3080_rank": 2,
         "supports_tiny": True,
         "approx_cu_rate": 2.73,
-        "note": "默认推荐（最接近 RTX 3080 20GB 算力，24GB 显存支持 0.5b/tiny）",
+        "note": "24GB 显存，支持 0.5b/tiny（固定 High-RAM）",
     },
     "G4": {
         "label": "NVIDIA G4 (24GB+)",
         "vram_gb": 24,
-        "rtx3080_rank": 2,
+        "rtx3080_rank": 3,
         "supports_tiny": True,
         "approx_cu_rate": 2.2,
         "note": "高性价比中高端 GPU，支持 0.5b/tiny",
@@ -52,15 +52,15 @@ GPU_CATALOG: Dict[str, Dict[str, Any]] = {
     "A10G": {
         "label": "NVIDIA A10G (24GB)",
         "vram_gb": 24,
-        "rtx3080_rank": 3,
+        "rtx3080_rank": 4,
         "supports_tiny": True,
         "approx_cu_rate": 2.5,
-        "note": "24GB 显存，性能接近 RTX 3080/3090",
+        "note": "24GB 显存，支持 0.5b/tiny",
     },
     "V100": {
         "label": "NVIDIA V100 (16GB)",
         "vram_gb": 16,
-        "rtx3080_rank": 4,
+        "rtx3080_rank": 5,
         "supports_tiny": False,
         "approx_cu_rate": 5.0,
         "note": "16GB 显存，适合 0.5b（tiny 显存略紧）",
@@ -68,10 +68,10 @@ GPU_CATALOG: Dict[str, Dict[str, Any]] = {
     "T4": {
         "label": "NVIDIA T4 (16GB)",
         "vram_gb": 16,
-        "rtx3080_rank": 5,
+        "rtx3080_rank": 1,
         "supports_tiny": False,
-        "approx_cu_rate": 1.1,
-        "note": "入门省算力（16GB 显存，仅推荐 0.5b）",
+        "approx_cu_rate": 1.32,
+        "note": "默认推荐（16GB 显存，入门省算力，仅推荐 0.5b）",
     },
     "A100": {
         "label": "NVIDIA A100 (40GB/80GB)",
@@ -288,7 +288,7 @@ def build_gpu_specs(
     ineligible_gpus: Iterable[str] = (),
     model_variant: str = "0.5b",
 ) -> List[ColabGpuSpec]:
-    """Build GPU spec list sorted by RTX 3080 equivalence and availability."""
+    """Build GPU spec list sorted by default recommendation and availability."""
     eligible = _normalize_gpu_list(eligible_gpus)
     ineligible = [g for g in _normalize_gpu_list(ineligible_gpus) if g not in eligible]
     all_names = list(dict.fromkeys([*eligible, *ineligible, *GPU_CATALOG.keys()]))
@@ -330,7 +330,7 @@ def ordered_accelerators(
     eligible_gpus: Iterable[str],
     model_variant: str = "0.5b",
 ) -> List[str]:
-    """Order eligible GPUs by RTX 3080 equivalence and cost efficiency."""
+    """Order eligible GPUs by cost efficiency and model VRAM requirements."""
     eligible = _normalize_gpu_list(eligible_gpus)
     variant = str(model_variant or "0.5b").strip().lower()
     if not eligible:
@@ -338,7 +338,7 @@ def ordered_accelerators(
     if variant == "tiny":
         preference = ["L4", "G4", "A10G", "A100", "H100", "V100", "T4"]
     else:
-        preference = ["L4", "G4", "A10G", "V100", "T4", "A100", "H100"]
+        preference = ["T4", "L4", "G4", "A10G", "V100", "A100", "H100"]
     ordered = [candidate for candidate in preference if candidate in eligible]
     for candidate in eligible:
         if candidate not in ordered:
@@ -350,7 +350,7 @@ def choose_default_accelerator(
     eligible_gpus: Iterable[str],
     model_variant: str = "0.5b",
 ) -> str:
-    """Pick the eligible GPU closest to local RTX 3080 20GB compute & cost efficiency."""
+    """Pick the default eligible GPU for the given model variant."""
     return ordered_accelerators(eligible_gpus, model_variant=model_variant)[0]
 
 
@@ -694,7 +694,7 @@ class ColabClient:
 
     def assign_runtime(
         self,
-        accelerator: str = "L4",
+        accelerator: str = "T4",
         shape: str = "standard",
         *,
         variant: str = "GPU",
@@ -703,7 +703,7 @@ class ColabClient:
         backoff: float = 8.0,
     ) -> ColabRuntime:
         """Allocate a new Colab VM runtime with a unique ``nbh`` for multi-instance safety."""
-        acc = str(accelerator or "L4").strip().upper()
+        acc = str(accelerator or "T4").strip().upper()
         if acc in ("NONE", "CPU"):
             variant = "DEFAULT"
             acc = "NONE"

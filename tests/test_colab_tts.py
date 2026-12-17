@@ -136,7 +136,7 @@ class TestColabApi(unittest.TestCase):
         self.assertEqual(colab_api.strip_xssi_prefix(")]}'\n{\"a\":1}"), '{"a":1}')
         self.assertEqual(
             colab_api.choose_default_accelerator(["T4", "L4", "A100"], model_variant="0.5b"),
-            "L4",
+            "T4",
         )
         self.assertEqual(
             colab_api.choose_default_accelerator(["T4", "A100"], model_variant="tiny"),
@@ -148,12 +148,13 @@ class TestColabApi(unittest.TestCase):
         )
         self.assertEqual(
             colab_api.ordered_accelerators(["T4", "L4", "A100"], model_variant="0.5b"),
-            ["L4", "T4", "A100"],
+            ["T4", "L4", "A100"],
         )
         self.assertEqual(
             colab_api.ordered_accelerators(["T4", "L4", "A100"], model_variant="tiny"),
             ["L4", "A100", "T4"],
         )
+        self.assertNotIn("3080", colab_api.GPU_CATALOG["L4"]["note"])
         self.assertIn("G4", colab_api.HIGH_MEM_ONLY_ACCELERATORS)
         self.assertIn("L4", colab_api.HIGH_MEM_ONLY_ACCELERATORS)
 
@@ -231,7 +232,7 @@ class TestColabApi(unittest.TestCase):
             self.assertEqual(info.email, "user@example.com")
             self.assertAlmostEqual(info.current_balance, 98.5)
             self.assertEqual(info.eligible_gpus, ["T4", "L4", "A100"])
-            self.assertEqual(info.specs[0].name, "L4")
+            self.assertEqual(info.specs[0].name, "T4")
 
             rt1 = client.assign_runtime(accelerator="L4")
             rt2 = client.assign_runtime(accelerator="L4")
@@ -950,6 +951,7 @@ class TestColabWorkerAndPool(unittest.TestCase):
         self.assertIn(".flac", colab_worker.COLAB_MING_RUNTIME_PY)
         self.assertNotIn("audio_b64", colab_worker.COLAB_MING_RUNTIME_PY)
         self.assertEqual(colab_api.GPU_CATALOG["L4"]["approx_cu_rate"], 2.73)
+        self.assertEqual(colab_api.GPU_CATALOG["T4"]["approx_cu_rate"], 1.32)
         self.assertEqual(
             colab_worker._strip_ansi("\x1b[0;31mImportError\x1b[0m: boom"),  # noqa: SLF001
             "ImportError: boom",

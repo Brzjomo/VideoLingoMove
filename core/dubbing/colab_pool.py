@@ -375,7 +375,7 @@ class ColabRuntimePool:
         if info is not None and info.eligible_gpus:
             ordered = ordered_accelerators(info.eligible_gpus, model_variant=model_variant)
         else:
-            ordered = ["L4", "T4"]
+            ordered = ["T4", "L4"]
         if str(model_variant or "0.5b").strip().lower() == "tiny":
             tiny_ok = [g for g in ordered if bool(GPU_CATALOG.get(g, {}).get("supports_tiny", True))]
             if tiny_ok:

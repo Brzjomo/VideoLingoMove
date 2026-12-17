@@ -268,7 +268,7 @@ def _resolve_colab_accelerator_nonblocking(configured: str, colab_variant: str) 
                 return str(ordered[0]).strip().upper()
     except Exception:
         pass
-    return "L4"
+    return "L4" if str(colab_variant or "0.5b").strip().lower() == "tiny" else "T4"
 
 
 def live_colab_warm_slots(profile: Optional[dict] = None) -> int:
@@ -1469,7 +1469,7 @@ def estimate_dubbing_breakdown(
             "dubbing_speedup": 1.0,
             "execution_mode": str(profile.get("dubbing_execution_mode") or "local"),
             "colab_count": 0,
-            "colab_accelerator": str(profile.get("colab_accelerator") or "L4"),
+            "colab_accelerator": str(profile.get("colab_accelerator") or "T4"),
             "warm_colab_slots": 0,
         }
 
@@ -1479,7 +1479,7 @@ def estimate_dubbing_breakdown(
     local_var = str(profile.get("dubbing_local_variant") or "0.5b").strip().lower()
     colab_var = str(profile.get("dubbing_colab_variant") or local_var).strip().lower()
     colab_count = max(1, min(4, int(profile.get("colab_instance_count", 1) or 1)))
-    colab_acc = str(profile.get("colab_accelerator") or "L4").strip().upper()
+    colab_acc = str(profile.get("colab_accelerator") or "T4").strip().upper()
     warm_slots = max(0, min(colab_count, int(warm_colab_slots or 0)))
 
     use_legacy_local = (

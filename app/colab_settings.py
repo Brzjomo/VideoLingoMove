@@ -442,7 +442,7 @@ class ColabSettingsPanel(QWidget):
         self.accelerator.blockSignals(True)
         self.accelerator.clear()
         self.accelerator.addItem(
-            f"自动选择（默认 RTX 3080 相当算力：{default_pick} 优先）",
+            f"自动选择（默认 {default_pick} 优先）",
             "auto",
         )
         specs = build_gpu_specs(

@@ -1,5 +1,18 @@
 # 更新日志
 
+## v4.3.48 — 2026-12-18
+
+调整 Google Colab 默认 GPU 算力规格为 **T4**、更新 T4 预估消耗速率为 `1.32 CU/h`，并精简算力规格文案（移除 `RTX 3080` 类比描述）。
+
+- **Colab 默认规格与消耗速率调整**：
+  - `core/dubbing/colab_api.py`：将 `GPU_CATALOG["T4"]["approx_cu_rate"]` 更新为 `1.32`、将 `T4` 设为 `0.5b` 模型默认推荐与 `ordered_accelerators()` 首位优先级（`tiny` 权重因 24GB+ 显存需求仍优先 `L4`），`assign_runtime()` 默认参数改为 `"T4"`；移除 `L4` / `A10G` 备注中的 `RTX 3080` 说明。
+  - `core/dubbing/colab_pool.py`、`core/dubbing/colab_worker.py`、`app/duration_estimate.py`：同步将默认兜底 GPU 规格由 `L4` 调整为 `T4`（估算器对 `tiny` 仍兜底 `L4`）。
+  - `app/colab_settings.py` & `config.example.yaml`：自动选择下拉框文案改为 `自动选择（默认 {default_pick} 优先）`，移除 `RTX 3080 相当算力` 描述，并更新示例配置注释。
+- **回归测试与文档**：
+  - 更新 `tests/test_colab_tts.py`（补充 T4 `1.32` 速率、默认 T4 选择及 L4 无 `3080` 文案断言）与 `devdocs/05-guides/14-colab-tts-guide.md`。
+
+---
+
 ## v4.3.47 — 2026-12-18
 
 修复长任务期间 Colab Proxy Token 到期前续期并发关闭在途 WebSocket 导致 `[WinError 10038] 在一个非套接字上尝试了一个操作` 并使远程实例误判失效回退本地的问题，并补齐瞬时 WebSocket 断链无损重连。
