@@ -2,7 +2,7 @@
 title: 整段（开口到闭口）翻译模式设计方案
 layer: 05-guides
 status: implemented-experimental
-last_verified: 2026-12-03
+last_verified: 2026-12-18
 ---
 
 # 整段（开口到闭口）翻译模式设计方案
@@ -76,8 +76,8 @@ ASR cleaned_chunks（词 + start/end）
 [step5.2] 可选润色（对已切好的字幕行，时间不变）
 ```
 
-新的 U1–U5 放在 `core/utterance_*` 模块中，由 `app/engine.py` 根据开关选择；
-现有 step3/4/5/6 路径完全保留，作为默认与回退。
+新的 U1–U5 全部在 `core/utterance_mode.py` 中，由 `app/engine.py: build_steps` 根据 `translation.utterance_mode` 与 `transcription_only` 选择；
+现有 step3/4/5/6 路径保留，作为 `utterance_mode=false` 或 `transcription_only=true` 时的回退链路。
 
 ## 四、utterance 分组（U1）
 
@@ -95,17 +95,7 @@ ASR cleaned_chunks（词 + start/end）
 6. step2 需要把 ASR segment 边界写入新产物 `output/log/asr_segments.json`（或
    在 `cleaned_chunks.xlsx` 增加 `segment_id` 列），供 U1 使用。
 
-产物：
-
-```json
-{
-  "utterances": [
-    {"id": 0, "start": 12.34, "end": 27.89,
-     "text": "完整原文（含段内停顿）", "segment_id": 3,
-     "word_start": 120, "word_end": 168, "forced_split": false}
-  ]
-}
-```
+产物 `output/log/utterances.json`（设计示例；实际字段以 `core/utterance_mode.load_utterances` 为准）：`{"utterances": [{id, text, start, end, words, forced_split?}]}`；没有 ASR segment 时按 0.8s 词间停顿兜底并带 `fallback: true`。
 
 ## 五、句子单元与分批翻译（U2，v4.3.16 重写）
 

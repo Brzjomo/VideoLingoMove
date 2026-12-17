@@ -1,5 +1,5 @@
 ---
-title: Streamlit 主应用入口（st.py）——启动链路、页面结构与隐式状态机
+title: Streamlit 主应用入口（st.py，历史归档）
 layer: 01-entrypoints
 source_files:
  - st.py
@@ -9,9 +9,13 @@ source_files:
  - core/config_utils.py
  - run_native.bat
  - .streamlit/config.toml
-status: partially-obsolete
+status: archived
 last_verified: 2026-09-19
 ---
+
+> ## 📦 历史归档（已失效）
+> `st.py`、`st_components/` 与 `.streamlit/` 已在 v4 原生重构中删除，当前入口是 [`03-原生桌面应用入口.md`](03-原生桌面应用入口.md)（`app/main.py`）。
+> 本文仅保留 v3 网页版的页面结构、`build_task_steps` 与 Streamlit `TaskRunner` 设计记录，**不要按本文施工**；当前步骤装配见 `app/engine.py: build_steps`，当前任务执行器见 `core/task_runner.py`。
 
 > ## ⚠️ 本文部分内容已在「重构 Round 1」后失效
 >

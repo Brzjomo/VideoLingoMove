@@ -27,16 +27,17 @@ last_verified: 2026-12-18
 .\SetupColab.bat
 ```
 
-脚本会自动使用项目 `.venv` 安装以下 4 个纯 Python 依赖并完成连通性体检：
-- `google-auth`
-- `google-auth-oauthlib`
-- `websocket-client`
-- `keyring`
+脚本会自动使用项目 `.venv` 安装以下 5 个纯 Python 依赖并完成连通性体检：
+- `google-auth>=2.29.0`
+- `google-auth-oauthlib>=1.2.0`
+- `websocket-client>=1.7.0`
+- `keyring>=25.0.0`
+- `requests>=2.31.0`（通常已随主依赖安装）
 
 ### 方法 B：手动安装与体检
 
 ```powershell
-uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauthlib websocket-client keyring
+uv pip install --python .\.venv\Scripts\python.exe google-auth google-auth-oauthlib websocket-client keyring requests
 .\.venv\Scripts\python.exe scripts\setup_colab.py --check
 ```
 

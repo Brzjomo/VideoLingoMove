@@ -1,5 +1,5 @@
 ---
-title: Streamlit 界面组件（st_components/）——侧边栏配置控件与视频下载区块
+title: Streamlit 界面组件（st_components/，历史归档）
 layer: 04-interfaces
 source_files:
  - st_components/sidebar_setting.py
@@ -10,9 +10,13 @@ source_files:
  - config.yaml
  - .streamlit/config.toml
  - st.py
-status: partially-obsolete
+status: archived
 last_verified: 2026-09-21
 ---
+
+> ## 📦 历史归档（已失效）
+> `st_components/`、`st.py`、`.streamlit/` 已在 v4 删除；当前设置界面是 `app/settings.py` 的 `SettingsDialog`（6 页左侧导航）与 `app/dubbing_settings.py` / `app/colab_settings.py`，主界面见 [`../01-entrypoints/03-原生桌面应用入口.md`](../01-entrypoints/03-原生桌面应用入口.md)。
+> 本文中的侧边栏控件与配置键对照仅作历史参考，**不要按本文施工**。
 
 > ## ⚠️ 本文部分内容已在「重构 Round 1」后失效
 >

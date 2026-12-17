@@ -14,23 +14,25 @@ source_files:
  - core/prompts_storage.py
  - core/config_utils.py
  - config.yaml
-status: verified
-last_verified: 2026-12-02
+status: partially-obsolete
+last_verified: 2026-12-18
 ---
 
 # step3 句子切分（spaCy 规则切分 + LLM 语义切分）
 
-> **v4.1.1 现状（以此为准）**
-> - `llm_sentence_split` 对**翻译/仅转录两种模式都生效**；关闭后 step3_2 会先按字幕宽度机械切分（`split_sentences_mechanically`），不再把整段 spaCy 输出直接当一行。
-> - 开启时先对异常长句按标点预切（`presplit_overlong`，阈值约 3× 字幕宽度），避免单句塞满 8192 输出 tokens 后返回空内容。
-> - `api.max_workers` 默认 8、最大 2500；旧 `max_workers` 已彻底移除。`api.max_tokens` 默认 8192。
-> 下方历史内容中「翻译模式强制开启」「关闭时直接复制 spaCy 结果」「max_workers=1000」等描述已过时。
+> **当前状态（2026-12-18 核对，以此为准）**
+> - **只有逐句分支会执行 step3**：`app/engine.build_steps` 在 `transcription_only=true` 或 `translation.utterance_mode=false` 时调用 `step3_1.split_by_spacy` + `step3_2.split_sentences_by_meaning`。默认的整段翻译模式（`utterance_mode=true`）**跳过 step3**，由 `core/utterance_mode.prepare_utterances` 直接把 ASR 段原文写入 `sentence_splitbymeaning.txt` 供术语提取。整段模式见 [`../05-guides/11-utterance-translation-design.md`](../05-guides/11-utterance-translation-design.md)。
+> - 入口已不是 `st.py` / `batch/`：统一由 `app/engine.build_steps` 装配、`core/task_runner.TaskRunner` 执行。
+> - `llm_sentence_split` 对**翻译/仅转录两种模式都生效**；关闭后 step3_2 先按字幕宽度机械切分（`split_sentences_mechanically`），不再把整段 spaCy 输出直接当一行，零 LLM 调用。
+> - 开启时先对异常长句按标点预切（`presplit_overlong`，阈值约 3× 字幕宽度），避免单句塞满 8192 tokens 后返回空内容。
+> - `api.max_workers` 默认 8、最大 2500；旧顶层 `max_workers` 已彻底移除。`api.max_tokens` 默认 8192；并发由 `core/workers.api_workers()` 统一读取。
+> - 下方正文中残留的 `st.py` / `batch/utils/video_processor.py` / `st_components/sidebar_setting.py` / 行号引用与「翻译模式强制开启」「关闭时直接复制 spaCy 结果」「spacy 3.7.4」「max_workers=1000」等描述已过时；事实以本提示块与源码为准。
 
 ## 一、职责与边界
 
 step3 把 step2 产出的**逐词**转写表 `output/log/cleaned_chunks.xlsx` 转换成**每行一句、句长受控**的纯文本 `output/log/sentence_splitbymeaning.txt`，供 step4（翻译）、step5（字幕再切分）、step6（时间轴）逐行消费。
 
-它由两个阶段组成：`split_by_spacy`（`core/step3_1_spacy_split.py`）用 spaCy 做**无网络**的四级规则切分；`split_sentences_by_meaning`（`core/step3_2_splitbymeaning.py`）只把**仍然超长**的句子交给 LLM 按语义再切——**是否调 LLM 由 `core.config_utils.use_llm_sentence_split` 统一判定**（正常翻译模式强制开启；仅转录模式下可用 `llm_sentence_split: false` 关掉，此时直接复制 spaCy 结果，零 LLM 调用）。
+它由两个阶段组成：`split_by_spacy`（`core/step3_1_spacy_split.py`）用 spaCy 做**无网络**的四级规则切分；`split_sentences_by_meaning`（`core/step3_2_splitbymeaning.py`）只把**仍然超长**的句子交给 LLM 按语义再切——**是否调 LLM 由 `core.config_utils.use_llm_sentence_split` 统一判定**（两种模式都受 `llm_sentence_split` 控制；关闭时先机械切分，零 LLM 调用）。
 
 不负责：时间戳对齐（step6 用文本相似度把句子重新映射回 `cleaned_chunks.xlsx` 的词级时间）、翻译、字幕行长度约束（`subtitle.max_length` 由 step5 处理）。
 
@@ -58,13 +60,13 @@ step3 把 step2 产出的**逐词**转写表 `output/log/cleaned_chunks.xlsx` �
 
 | 入口 | 调用点 |
 | --- | --- |
-| Streamlit 主流程 | `st.py` `step3_1_spacy_split.split_by_spacy`；`st.py` `step3_2_splitbymeaning.split_sentences_by_meaning`（同在 `step_split_sentences` 里） |
-| 批处理模式 | `batch/utils/video_processor.py`-（同一对调用，包在 `split_sentences` 中） |
+| 原生 app（逐句分支） | `app/engine.build_steps` 的 `split_sentences()`：`step3_1_spacy_split.split_by_spacy` → `step3_2_splitbymeaning.split_sentences_by_meaning`（仅 `transcription_only=true` 或 `translation.utterance_mode=false` 时装配） |
+| 单步调试 | `python -m core.step3_1_spacy_split` / `python -m core.step3_2_splitbymeaning`（需先有上游产物） |
 
 ```mermaid
 flowchart TD
  X["output/log/cleaned_chunks.xlsx<br/>逐词 text/start/end"] --> ENT
- ENT["st.py / video_processor.py<br/>split_by_spacy"] --> IDEM{"sentence_splitbynlp.txt<br/>存在?"}
+ ENT["app/engine.build_steps<br/>split_by_spacy"] --> IDEM{"sentence_splitbynlp.txt<br/>存在?"}
  IDEM -- 是 --> SKIP["打印跳过并 return"]
  IDEM -- 否 --> INIT["load_nlp_model.py init_nlp"]
  INIT --> M["split_by_mark.py split_by_mark(nlp)"]
@@ -270,7 +272,7 @@ flowchart TD
 | `language_split_with_space` | - | en, es, fr, de, it, ru, ko, pt | joiner = `" "` |
 | `language_split_without_space` | - | zh, ja | joiner = `""` |
 | `summary_length` | | `8000` | 不属于 step3，但下游 `step4_1_summarize.py` 用它截断 step3 的产物 |
-| `transcription_only` | | `true` | 决定 `use_llm_sentence_split` 是"强制开启"还是"可由 `llm_sentence_split` 关闭" |
+| `transcription_only` | | `false`（模板默认） | 仅转录时 `build_steps` 跳过 `step4_1`、`step4_2` 直通；`llm_sentence_split` 在两种模式下都可独立关闭 |
 
 ## 七、技术要点与坑
 
@@ -298,23 +300,23 @@ flowchart TD
 
 | 需求 | 改哪里 | 注意 |
 | --- | --- | --- |
-| 改变"粗切"的粒度（让每个句子更长/更短） | 自动档位见 `core/subtitle_limits.py`（中日 30 / 韩 28 / 拉丁 26 / 泰 20）；要手调得先在**侧边栏**的「✂️ 字幕长度调节」（`st_components/sidebar_setting.py`）里**关掉「按语言自动设置」**，再改 `config.yaml` 的 `max_split_length` | 它同时是 LLM 的 `word_limit` 和 `num_parts` 的分母；调小会让 step4 的翻译上下文变碎，调大会让 step5/step6 的对齐变难。⚠️ 仅转录模式关掉 LLM 断句时它不参与 |
+| 改变"粗切"的粒度（让每个句子更长/更短） | 自动档位见 `core/subtitle_limits.py`（中日 30 / 韩 28 / 拉丁 26 / 泰 20）；要手调得先关闭 `subtitle.auto_length_by_language`，再改 `config.yaml` 的 `max_split_length` | 它同时是 LLM 的 `word_limit` 和 `num_parts` 的分母；调小会让 step4 的翻译上下文变碎，调大会让 step5/step6 的对齐变难。⚠️ 仅转录模式关掉 LLM 断句时它不参与 |
 | 换 spaCy 模型 / 加语言 | `config.yaml`- `spacy_model_map` | 细节见 `../03-subsystems/04-NLP切分工具.md` 第八节 |
 | 加语言但不想改 py 代码 | `config.yaml`- 两个 joiner 列表 | 不在任一列表里的语言会在 `get_joiner` 抛 `ValueError`（`core/config_utils.py`） |
 | 让 LLM 切分更守规矩（减少三轮重试） | `core/prompts_storage.py`- `get_split_prompt` | 不要改动 JSON 键名 `split1`/`split2`/`choice` 与 `[br]` 约定，二者是 `valid_split`（`step3_2_splitbymeaning.py`）与 `find_split_positions` 的硬契约；改动后要同步 `tests/test_prompt_contract.py` |
 | 降低 0.9 的误报 / 提高映射可靠性 | `core/step3_2_splitbymeaning.py` 阈值、 的归一化方式 | 阈值只影响告警文案，不改切点；真正能减少漂移的是改 的归一化（例如保留空格差异、或改用 token 级对齐） |
-| 控制并发 / 成本 | `config.yaml` `max_workers` | 本地 LLM 设为 1；该键被 step4/step5 共用 |
+| 控制并发 / 成本 | `config.yaml` `api.max_workers` | 由 `core/workers.api_workers()` 统一读取；本地 CPU 并发用 `local.max_workers` |
 | 只转录时省掉全部断句 token | `config.yaml` `llm_sentence_split: false` | 两种模式都生效；此时先 `split_sentences_mechanically` 按字幕宽度机械切分（无标点长段也能切开） |
 | 关掉"不许把词切开"的出口守卫 | `config.yaml` `subtitle.merge_broken_lines: false` | 只在排查"是不是守卫并错了行"时临时关掉；关掉后坏切点会进 step4 被翻译成重复内容（见七.15）。守卫本体是 `core/subtitle_split.merge_broken_cuts`，改判定要同步 `tests/` |
 | 断点续跑优化 | `core/step3_1_spacy_split.py`、`core/spacy_utils/*.py` 中 3 处 `os.remove` | 现状是"消费即删除"，若想去掉 `os.remove` 让中间产物留存，注意 `split_by_comma_main` 等函数是覆盖写（`w` 模式），重复执行会得到同内容文件 |
-| 减少一次模型加载 | `core/step3_2_splitbymeaning.py` | 可由 `st.py`- 的调用方把 step3_1 的 `nlp` 传进来，或给 `init_nlp` 加缓存（`core/spacy_utils/load_nlp_model.py`） |
+| 减少一次模型加载 | `core/step3_2_splitbymeaning.py` | 可由调用方把 step3_1 的 `nlp` 传进来，或给 `init_nlp` 加缓存（`core/spacy_utils/load_nlp_model.py`） |
 | 换掉 spaCy 阶段（例如全交给 LLM） | `core/step3_1_spacy_split.py`- | 阶段二只读 `sentence_splitbynlp.txt`（`step3_2_splitbymeaning.py`），只要保证该文件存在且每行一句，就可以整体替换阶段一 |
 
 > 💡 建议：新增语言时把 `whisper.detected_language` 与 `whisper.language` 一起改，避免第 7 条描述的"joiner 与模型语言不一致"。
 
 ## 九、验证方式
 
-工作目录必须是仓库根（代码里全是 `output/log/...` 相对路径），且依赖已安装（`requirements.txt` `spacy==3.7.4` 及对应语言模型）。
+工作目录必须是仓库根（代码里全是 `output/log/...` 相对路径），且依赖已安装（`requirements.txt` 的 `spacy>=3.8.7,<3.9.0` 及对应语言模型）。
 
 ```powershell
 # 1) spaCy 模型是否就绪（缺模型时 init_nlp 会自动 pip 下载）

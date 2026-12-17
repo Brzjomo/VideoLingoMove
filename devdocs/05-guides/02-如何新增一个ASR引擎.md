@@ -2,205 +2,161 @@
 title: 如何新增一个 ASR 引擎
 layer: 05-guides
 source_files:
- - core/step2_whisperX.py
+ - core/asr_router.py
+ - core/step2_asr.py
+ - core/qwen_asr.py
  - core/all_whisper_methods/whisperX_utils.py
- - core/all_whisper_methods/volcano_asr.py
  - core/all_whisper_methods/transcription_cache.py
+ - core/asr_models.py
  - core/config_utils.py
  - config.example.yaml
 status: verified
-last_verified: 2026-09-16
+last_verified: 2026-12-18
 ---
 
 # 如何新增一个 ASR 引擎
 
-现有两个引擎：`whisper`（本地 WhisperX）与 `volcano`（火山引擎在线 ASR）。本文给出增加第三个引擎（下称 `my_asr`）的完整改动路径，并指出最容易搞错的地方：**返回结构必须伪装成 WhisperX 的形状**。
+以"新增一个本地/远程 ASR 后端"为例，给出可照做的清单。核心原则：**保持返回结构契约、把引擎差异收在适配层、缓存身份包含所有影响识别结果的参数、显存/子进程用完即释放**。
 
-> 📌 **引擎键名是 `asr_engine`，不要改名。** 上游 3.x 把它重命名成了 `whisper.runtime`，
-> 本次合并**刻意不跟**：改名会破坏所有既有 `config.yaml`（见
-> 上游合并记录第七节）。新增引擎时要改的是
-> `asr_engine` 的可选值集合，不是键名。
+> 历史背景：火山引擎 ASR（`volcano_asr.py`）与 TOS（`tos_service.py`）已删除，旧 `asr_engine` 键与 `config_utils.get_source_language` 之外的火山配置都不再存在；当前只有 Qwen3-ASR 与 WhisperX 两个后端，可对照实现。
 
 ---
 
-## 一、先理解契约
+## 一、设计前先回答 4 个问题
 
-### 1.1 引擎的调用契约
+1. **返回结构怎么对齐？** 统一契约（必须）：
+   ```python
+   {
+     "segments": [
+       {"start": 0.0, "end": 3.2, "text": "句子文本",
+        "words": [{"word": "词", "start": 0.0, "end": 0.4}, ...]}
+     ],
+     "language": "zh",  # ISO 639-1（Cantonese 归 zh）
+   }
+   ```
+   时间单位秒且必须是**整条音频的全局时间**（分段调用时把片段内时间加回 `start`）；`words` 必须非空（`process_transcription` 强依赖）。没有词级时间的引擎需要自己把句子文本按字数/对齐器分配到词。
+2. **整段音频还是分段？** 外层 `step2_asr.transcribe` 会先 `split_audio(for_whisper.mp3)` 切成 ≤30 分钟段并逐段调用 `transcribe_audio(audio_file, start, end)`；如果引擎适合整条处理，可以在适配器内部忽略 `start/end` 但要保证输出全局时间。WhisperX/Qwen 都按段调用。
+3. **需不需要模型管理？** 需要独立模型文件的，在 `core/asr_models.py` 的 `MODELS` 增加 `ModelSpec`（key/repo/folder/approx_gb/required/label/kind/aliases），并实现 `local_*_path` / 完整性校验；否则可跳过，由引擎自己下载。
+4. **要不要缓存？** 统一走 `core/all_whisper_methods/transcription_cache.py`（`.cache/asr/<key>/<part>.json`），不要另建缓存目录；ASR 相关设置必须进入 `step2_asr._asr_cache_settings()`。
 
-`core/step2_whisperX.py` 的 `transcribe_audio` 是唯一分发点（下列为真实结构，配置不完整时会回退到 whisper）：
+---
 
-```python
-def transcribe_audio(audio_file: str, start: float, end: float) -> Dict:
- asr_engine = load_key("asr_engine")
- ...
- if asr_engine == "volcano":
- app_id = load_key("volcano_asr.app_id")
- access_token = load_key("volcano_asr.access_token")
- if not app_id or not access_token:
- rprint("[yellow]⚠️ 火山引擎ASR配置不完整，回退到Whisper引擎[/yellow]")
- asr_engine = "whisper"
+## 二、文件清单（改哪些）
 
- if asr_engine == "volcano":
- return transcribe_audio_with_volcano(audio_file, start, end)
- else:
- return transcribe_audio_with_whisper(audio_file, start, end)
+| 文件 | 改什么 |
+| --- | --- |
+| `core/asr_router.py` | 把新后端名加入 `BACKENDS`；`installed(backend)` 映射到可 import 的包；`available()` 自动包含；决定 `preferred_for()` 路由规则或只允许显式配置 |
+| `core/step2_asr.py` | `transcribe_audio(audio_file, start, end)` 里增加分支（当前 `_ACTIVE_BACKEND` 为 `qwen`/`whisper`）；`_asr_cache_settings()` 写入新后端与模型标识；`resolve_backend` 失败回退逻辑确认覆盖新后端；如需独立音频准备在 `transcribe()` 中加分支 |
+| 新适配模块（如 `core/xxx_asr.py`） | 引擎实现、模型加载与释放、`transcribe_audio(...)` 返回统一结构；不要在模块级持有大模型全局引用而不提供释放函数 |
+| `core/asr_models.py` | （可选）模型下载/完整性/路径解析；`app/models.py` / `app/models_dialog.py` 可扩展按钮或 CLI key |
+| `config.example.yaml` | 在 `asr:` 下新增配置键与注释；旧 `config.yaml` 用 `load_key_or` 读取兼容 |
+| `app/settings.py` | 「语音识别（ASR）」页：`asr.backend` 下拉加选项；若新引擎有专属参数加到该页并在 `_sync_asr_controls` 中联动禁用无关项；`_save()` 的 `updates` 加键 |
+| `core/workers.py` | 若需要新的并发规则，复用 `api_workers()` / `local_workers()`，不要恢复顶层 `max_workers` |
+| `tests/` | 路由（强制/回退/依赖缺失）、返回结构契约、缓存键、空语音/`SkipTask`、释放与异常路径 |
+
+**不用改**：`utterance_mode` / `step3~7` / `dubbing` / `engine.build_steps`（它们只消费 `cleaned_chunks.xlsx`、`asr_segments.json` 与缓存结果）。
+
+---
+
+## 三、调用链与接入点
+
+```mermaid
+flowchart TD
+ T["core/step2_asr.transcribe()"] --> F["find_media_file → convert_video_to_audio / demucs / compress"]
+ F --> S["split_audio(for_whisper.mp3)"]
+ S --> L["逐段 eu.check_cancel → 分段缓存 → transcribe_audio(audio, start, end)"]
+ L --> D{"_ACTIVE_BACKEND"}
+ D -->|qwen| Q["core/qwen_asr.transcribe_audio(raw, vocal, start, end)"]
+ D -->|whisper| W["step2_asr.transcribe_audio_with_whisper(...)"]
+ D -->|new| X["core/xxx_asr.transcribe_audio(...) → 统一结构"]
+ Q --> C["transcription_cache.write_result(part) → 合并 → complete 缓存"]
+ W --> C
+ X --> C
+ C --> P["process_transcription → output/log/cleaned_chunks.xlsx"]
+ C --> A["_save_asr_segments → output/log/asr_segments.json"]
 ```
 
-- **输入**：一个音频文件路径 + 一个时间区间 `[start, end)`（秒）。注意：是**整段音频文件 + 区间**，不是已切好的小文件；引擎要么自己切片，要么整段处理。
-- **输出**：一个 `dict`，**必须**含 `segments` 列表，结构见下。
+- 路由在 `transcribe()` 内完成：语言为 `auto` 且 `asr.backend=auto` 时先 `qwen_asr.detect_language(raw.mp3, 30s)`；若新后端也要参与自动分流，在 `preferred_for()` 返回它，或让用户显式设置 `asr.backend: xxx`。
+- 分段循环对每段先查 `part = f"{start:.2f}_{end:.2f}"` 缓存，命中直接用；新引擎只需保证返回结构正确，缓存由外围统一处理。
+- 结束 `finally` 里已有 `detect_and_reclaim_main_process_vram(threshold_mb=128)`；若引擎用 torch/CUDA，释放模型后调用 `core.vram_utils.reclaim_torch_cuda_vram(clear_cublas=True)`。
+- 无人声：若最终 `combined_result['segments']` 无文本，`transcribe()` 会抛 `SkipTask`（不是失败，归档 `_skipped`）；新引擎返回空 segments 即可复用这套语义。
 
-### 1.2 返回结构契约（关键）
+---
 
-`transcribe` 把多个区间的结果合并后交给 `process_transcription`：
+## 四、关键数据结构
 
-```python
-combined_result = {'segments': []}
-for result in all_results:
- combined_result['segments'].extend(result['segments'])
-df = process_transcription(combined_result)
-```
+- **输入**：`transcribe_audio(audio_file: str, start: float, end: float)`；`audio_file` 是 `output/audio/for_whisper.mp3`（16k/96k/mono；无 libmp3lame 时可能是 WAV 内容但后缀 `.mp3`，用 ffmpeg/librosa 解码时按文件头识别）。
+- **输出**：见 §一；`language` 用 ISO 码（`qwen_asr.QWEN_TO_ISO` 可参考）。
+- **中间落盘**：不要求引擎自己写文件；需要调试可写 `output/audio/` 或 `output/log/`，但不要覆盖 `cleaned_chunks.xlsx` / `asr_segments.json`（由 `step2_asr` 统一写）。
+- **模型**：若用 `core/asr_models.ModelSpec`，放在 `asr.model_dir`（默认 `./_model_cache/qwen3_asr`）下并实现 `is_complete_model` / `model_path` 判定；离线目录 `asr.offline_dir` 优先。
 
-而 `process_transcription` 期望：
+---
 
-```python
-for segment in result['segments']:
- for word in segment['words']:
- word.get("word", "") # 词文本
- word['start'], word['end'] # 秒；允许缺失（有补齐逻辑）
-```
+## 五、逐点实现说明与异常
 
-⚠️ **这是最容易踩的坑**：如果你的引擎只返回句子级（无词级 `words`），`process_transcription` 里 `segment['words']` 会直接 `KeyError`。两种应对：
-
-| 方案 | 做法 | 代价 |
+| 位置 | 要做的事 | 常见坑 |
 | --- | --- | --- |
-| A（推荐） | 在引擎内部做**词级强制对齐**（forced alignment），产出 `words` 列表 | 需要对齐模型（如 whisperx 的 align 模型） |
-| B | 把每个句子包装成一个"只有一个 word"的 segment，`word` 用整句文本 | 丢失词级精度 → 下游 `step6` 的句级时间戳会退化为"整句起止"，字幕时间轴粗但可用 |
-| C | 若引擎本身就返回句级时间戳，也可让 `segment` 只带 `start`/`end`/`text`，然后**改写 `process_transcription`** 增加兼容分支 | 改动扩散到公共函数，风险高 |
-
-另外，`save_language(result['language'])` 依赖返回 dict 里含 `language` 键，两个分支各自调用一次：
-Whisper 分支是 `core/step2_whisperX.py`（`save_language(result['language'])`），火山分支是
-`core/step2_whisperX.py`（`save_language(result.get('language'))`）。请一并提供该键。
-
-`save_language` 本体在 `core/all_whisper_methods/whisperX_utils.py`：只在拿到
-非空且不等于 `'auto'` 的字符串时才写入 `whisper.detected_language`。**不要为了"有值可写"而伪造语言**
-（例如自动检测失败时兜底 `'en'`）——`core/config_utils.py` 的 `get_source_language` 会把它当成真实源语言，
-让提示词与 spaCy 模型全部用错语种。
-
-### 1.3 缓存身份契约（新增，容易漏）
-
-`transcribe` 会按内容寻址缓存每个分段的结果（`core/step2_whisperX.py`，缓存键由
-`_asr_cache_settings` 构造，`core/step2_whisperX.py`）。新增引擎时**必须**把"会实质改变识别结果"
-的参数加进这个字典，否则换了参数仍会命中旧缓存、表现为"改了参数没效果"。
-
-| 现状 | 位置 |
-| --- | --- |
-| 公共字段：`asr_engine` / `model` / `language` / `demucs` | `core/step2_whisperX.py` |
-| 引擎私有字段：仅当 `asr_engine == "volcano"` 时追加 `volcano` 子字典（`resource_id`、`language`、`enable_punc`、`enable_itn`、`enable_ddc`、`enable_speaker_info`、`show_utterances`、`enable_channel_split`、`vad_segment`、`model_version`） | `core/step2_whisperX.py` |
-| 缓存目录 `.cache/asr/<key>/<part>.json`，`part = f"{start:.2f}_{end:.2f}"` | `core/all_whisper_methods/transcription_cache.py`、`core/step2_whisperX.py` |
-
-新增引擎请照火山分支的写法加一个同构的 `if settings["asr_engine"] == "my_asr":` 段。
-注意 `cache_key` 还会自动带上 `whisperx` / `faster-whisper` / `demucs` 的包版本
-（`transcription_cache.py`）与源媒体 md5，这些无需你手动加。
+| `asr_router.BACKENDS` / `installed` | 注册新后端与 import 探测（`importlib.util.find_spec`） | 只查模块不加载模型；缺包时要能回退到其它可用后端并打印原因 |
+| `step2_asr.transcribe_audio` | 根据 `_ACTIVE_BACKEND` 分发；Qwen 双轨（raw 识别/vocal 对齐）的分支保持 | 不要在每次分段调用里重复探测语言/加载模型；用 `_ACTIVE_BACKEND` 与模块级缓存，但退出时释放 |
+| `step2_asr._asr_cache_settings` | 把 `asr_backend`、模型档位/名、语言、demucs 写进设置字典 | 漏掉任何影响识别结果的参数 → 换模型/参数后仍命中旧缓存 |
+| 异常类型 | 用户停止/暂停用 `easy_util.check_cancel()` / `TaskRunner.check_cancel()`；空语音用 `SkipTask`；余额类错误（若引擎调用付费 API）可复用 `InsufficientBalanceError` | 不要吞 `StopTask` / `InsufficientBalanceError` |
+| 模型释放 | 用 `try/finally` 清掉本地引用后调 `gc.collect()` + `reclaim_torch_cuda_vram(clear_cublas=True)` | 残留局部变量/闭包强引用会钉住显存（见 `core/qwen_asr.py` 的 `asr_session` / `_align` 写法） |
+| 超时/重试 | 网络引擎自行设 `timeout`，重试策略放在适配器内部；不要把整段重试无限拉长 | 长视频 30 分钟分段里每段都要响应 `check_cancel()` |
+| 进度/日志 | 用 `print`/rich 输出会进窗口日志区；不要写 `logs/` | — |
+| 测试 | 用假模型/假响应验证结构与缓存键；Qt 冒烟覆盖设置页选项 | 确保 `tests/test_import_smoke.py` 不会因新依赖失败 |
 
 ---
 
-## 二、改动清单（5 步）
+## 六、关键参数与配置
 
-### 步骤 1：实现引擎模块
-
-新建 `core/all_whisper_methods/my_asr.py`，导出一个类（参考 [`volcano_asr.py`](../../core/all_whisper_methods/volcano_asr.py) 的 `VolcanoASR`）或一组函数。
-
-必须处理的边界：
-
-| 边界 | 参考现有实现 |
-| --- | --- |
-| 音频格式要求 | 火山要求 16 kHz / 单声道 / 16-bit PCM WAV，为此有 `convert_video_to_audio` 里的 `raw.wav` 分支与常量 `RAW_AUDIO_WAV_FILE`（`core/all_whisper_methods/whisperX_utils.py`） |
-| 文件大小限制 | Whisper 有 25 MB 限制，为此有 `split_audio` 分段（`core/all_whisper_methods/whisperX_utils.py`） |
-| 鉴权失败 | 抛明确异常，不要静默返回空结果（火山分支见 `core/all_whisper_methods/volcano_asr.py` 的 `transcribe_audio`） |
-| 时间戳偏移 | 若你切了片，**必须把结果的时间戳加回 `start` 偏移**。Whisper 分支见 `core/step2_whisperX.py`；火山分支见 `core/all_whisper_methods/volcano_asr.py` 的 `result_start_offset` |
-| 长循环可取消 | 分段循环已经由 `transcribe` 里的 `eu.check_cancel` 覆盖（`core/step2_whisperX.py`），但**引擎内部若有自己的长循环/轮询等待**（如上传 TOS 后轮询任务状态），也应在循环里调一次 `eu.check_cancel`，否则"停止"要等整段跑完 |
-| Windows 控制台 | 若新模块带 `__main__` 且会打印 emoji，照现有 18 个模块的写法在入口调 `easy_util.ensure_utf8_console`（示例见 `core/step2_whisperX.py`），否则 `python -m core.all_whisper_methods.my_asr` 会抛 `UnicodeEncodeError` |
-
-### 步骤 2：在 `step2_whisperX.py` 加分发
-
-```python
-# 参照现有结构，新增:
-def transcribe_audio_with_my_asr(audio_file: str, start: float, end: float) -> Dict:
- ...
-```
-
-并在 `transcribe_audio` 中增加分支，同时处理「配置不完整时回退 whisper」的逻辑（现有 volcano 分支的做法见 `core/step2_whisperX.py`，推荐照抄这个模式）。
-
-### 步骤 3：准备输入音频
-
-`transcribe` 里有两条音频准备路径（`core/step2_whisperX.py`）：
-
-```python
-if asr_engine == "volcano":
- choose_audio = ...或 RAW_AUDIO_WAV_FILE
-else:
- choose_audio = ...或 RAW_AUDIO_FILE
- whisper_audio = compress_audio(choose_audio, WHISPER_FILE)
-```
-
-如果你的引擎需要特定格式，在这里加一个分支准备音频，并复用 `whisperX_utils` 里已有的转换函数（或新增一个同风格的）。
-注意 `raw.wav` 的 16 kHz/单声道/s16 是火山侧用 ffprobe 校验的硬契约，而 `raw.mp3` 必须**直接从源媒体**编码
-（`core/all_whisper_methods/whisperX_utils.py`）——不要在新增分支里把它们改成从彼此转码。
-
-### 步骤 4：加配置
-
-```yaml
-# ASR engine selection ["whisper", "volcano", "my_asr"]
-asr_engine: 'whisper'
-
-my_asr:
- api_key: ''
- language: ''
-```
-
-注意 `asr_engine` 在模板里的位置是 `config.example.yaml`（**不是** `config.yaml`）。
-若你把合法取值写进注释，**改代码时同步更新这行注释与 `st_components/sidebar_setting.py` 的
-`asr_engines` 字典**（两处都要改，否则 UI 无法选中新引擎）。
-
-### 步骤 5：接入转录缓存
-
-照 1.3 的写法在 `_asr_cache_settings`（`core/step2_whisperX.py`）里为新引擎补一段，
-把"会改变识别结果"的参数写进去。漏掉这一步的后果是：改参数后仍命中旧缓存。自测方法见「四」。
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `asr.backend` | `'auto'` | 增加新值（如 `xxx`）后在 `configured_backend`/`resolve_backend` 的合法集合里接受 |
+| `asr.<engine>_model` 等 | — | 新引擎专属键放 `asr:` 下，用 `load_key_or` 读默认值 |
+| `asr.model_dir` / `asr.offline_dir` | `./_model_cache/qwen3_asr` / `''` | 模型位置 |
+| `whisper.language` | `'auto'` | 源语言；`auto` 时先探测 |
+| `demucs` | `false` | 开启时传给引擎的音频可能是人声增强版；如需双轨在 `transcribe_audio` 里判断 |
 
 ---
 
-## 三、如果引擎是"整段处理"怎么办
+## 七、技术要点与坑
 
-有些云端 ASR 接受整个音频文件并一次性返回全文时间轴（火山就是这种）。此时：
-
-- 可以让 `transcribe` 只跑一个区间 `(0, duration)`，即绕过 `split_audio`——但 `transcribe` 当前结构是硬编码的循环 + 合并，需要加分支；
-- 更省事的做法：仍然按现有循环调用，引擎内部**忽略 `start`/`end` 参数**、每次都对整段音频请求一次。⚠️ 这会产生 N 倍重复请求（现有 git 历史里有一条 `尝试修复音频重复转录的问题`，说明这个问题真实发生过）。**请务必避免**。
-
-> 📌 若必须整段处理，建议在 `transcribe` 里显式加分支：`if asr_engine == 'my_asr': all_results = [transcribe_audio_with_my_asr(audio, 0, duration)] else: <现有循环>`。
+1. **最大的坑是返回结构**：`segments[].words` 必须是词级列表且时间全局递增；缺 `words` 会让 `process_transcription` 抛 `KeyError`，`utterance_mode` 也无法生成句子单元。
+2. **缓存身份必须含新后端**：`cache_key()` 会把 `_asr_cache_settings()` 的字段拼进 sha256；新增参数忘记加入会让"换了参数没生效"复现。
+3. **不要自己绕过 `step2_asr.transcribe` 的缓存与 `SkipTask` 逻辑**：统一入口已处理分段缓存、complete 缓存、空结果缓存、语言写回。
+4. **显存与模型复用**：`transcribe()` 用 `qwen_asr.keep_models_loaded()` 包裹整个分段循环；新引擎如也要会话复用，照此提供上下文管理器，并在选定其它后端时释放。
+5. **`whisper.initial_prompt` 与 `whisper.detected_language`** 由 `step2_asr` 统一处理；新引擎不要另外写这两个键（除非像 Qwen 的文字不符自动改 `whisper.language=auto` 那样有明确理由）。
+6. **本地模型管理对话框**：`app/models_dialog.py` 的「下载缺失项」会在当前档位就绪后把 `asr.backend` 切到 `qwen`；新增后端若不想被自动切走，要同步该逻辑或让用户手动改回。
 
 ---
 
-## 四、自测清单
+## 八、扩展点
 
-| 测试 | 命令 / 方法 |
-| --- | --- |
-| 单引擎冒烟 | 删 `output/log/cleaned_chunks.xlsx`，`python -m core.step2_whisperX` |
-| 产物结构 | `python -c "import pandas as pd; d=pd.read_excel('output/log/cleaned_chunks.xlsx'); print(d.columns.tolist, len(d)); print(d.head)"` |
-| 词级精度 | 观察 `cleaned_chunks.xlsx` 的 `start`/`end` 是否**逐词递增**且间隔合理（若全是一个句子的起止时间重复出现，说明退化成方案 B） |
-| 下游连通 | 继续跑 step3~step6，确认 `step6` 不报 `未找到与句子匹配的内容` |
-| 语言回写 | 检查 `config.yaml: whisper.detected_language` 是否被正确更新 |
-| 缓存身份 | 缓存条目在 `.cache/asr/<key>/<part>.json`。改一个引擎参数后重跑，控制台**不应**再打印 `♻️ 复用缓存分段 ...`；若仍复用，说明该参数没进 `_asr_cache_settings` |
-| 缓存单测 | `python -m unittest tests.test_transcription_cache -v`（12 例；其中 `test_engine_is_part_of_identity` / `test_volcano_params_are_part_of_identity` 正是这条契约的回归保护） |
-| 整体回归 | `python -m unittest discover -s tests -v`（**242 例**，标准库 unittest，不需 pytest；实测约 86 秒） |
+- 只增加引擎参数：优先 `asr.qwen_*` 风格的新键 + 设置页控件，无需动路由。
+- 需要新语言路由：改 `asr_router.preferred_for` / `WHISPER_LANGUAGES` 并补 `tests/test_asr_router.py`。
+- 需要付费云 ASR：在适配器里复用 `ask_gpt.is_insufficient_balance_error` 风格识别余额错误；注意不要把 API Key 写进 `output/run.log`。
+- 需要模型下载：在 `core/asr_models.MODELS` 注册并在 `app/models.py` CLI 可选 key 列表自动生效（`MODELS` 动态遍历）。
 
-清理手段：UI 侧边栏底部的「♻️ 转录缓存」折叠区有「清空转录缓存」按钮
-（`st.py` 的 `cache_maintenance_section` → `transcription_cache.clear_cache`）。
+---
+
+## 九、验证方式
+
+```powershell
+$py = ".venv\Scripts\python.exe"
+& $py -m unittest tests.test_asr_router tests.test_asr_models tests.test_transcription_cache tests.test_no_speech -v
+& $py -m unittest tests.test_qwen_fallback tests.test_qwen_asr_perf -v
+# 单步跑（先准备 output/input_manifest.json）
+& $py -m core.step2_asr
+# 检查产物
+& $py -c "import pandas as pd; print(pd.read_excel('output/log/cleaned_chunks.xlsx').head())"
+```
 
 ---
 
 ## 十、相关文档
 
-- [`../02-pipeline/02-语音识别ASR.md`](../02-pipeline/02-语音识别ASR.md) — `step2` 的完整流程与分段算法
-- [`../03-subsystems/03-ASR引擎适配层.md`](../03-subsystems/03-ASR引擎适配层.md) — whisper / volcano 的实现对照
-- [`../00-overview/02-数据流与中间产物.md`](../00-overview/02-数据流与中间产物.md) — `cleaned_chunks.xlsx` 的字段契约
-- `参考文档/` 目录 — 火山引擎 ASR 与 TOS 的原始 API 文档
+- [`../02-pipeline/02-语音识别ASR.md`](../02-pipeline/02-语音识别ASR.md)
+- [`../03-subsystems/03-ASR引擎适配层.md`](../03-subsystems/03-ASR引擎适配层.md)
+- [`../03-subsystems/01-LLM调用与提示词.md`](../03-subsystems/01-LLM调用与提示词.md)
+- [`../05-guides/15-qwen-asr-cuda-optimization.md`](../05-guides/15-qwen-asr-cuda-optimization.md)
+- [`../04-interfaces/01-配置文件与参数.md`](../04-interfaces/01-配置文件与参数.md)

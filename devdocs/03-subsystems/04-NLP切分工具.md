@@ -10,11 +10,13 @@ source_files:
  - core/config_utils.py
  - core/step3_2_splitbymeaning.py
  - config.example.yaml
-status: verified
-last_verified: 2026-09-21
+status: partially-obsolete
+last_verified: 2026-12-18
 ---
 
 # NLP 切分工具（core/spacy_utils/ 逐函数手册）
+
+> **当前状态（2026-12-18）**：本工具只在**逐句分支**（`transcription_only=true` 或 `translation.utterance_mode=false`）被 `core/step3_1_spacy_split.py` 调用；默认的整段翻译模式不经过 spacy_utils。入口是 `app/engine.build_steps`，不再是 `st.py` / `batch/`；正文中的这类路径与行号仅作历史参考。
 
 ## 一、职责与边界
 
@@ -43,8 +45,7 @@ last_verified: 2026-09-21
 ```mermaid
 flowchart TD
  subgraph ENT["入口"]
- ST["st.py split_by_spacy"]
- BP["batch/utils/video_processor.py"]
+ ST["app/engine.build_steps: split_by_spacy（仅逐句分支）"]
  STD["python core/spacy_utils/xxx.py<br/>（各文件 __main__ 自建 nlp）"]
  end
  ST --> S1["core/step3_1_spacy_split.py"]
@@ -375,7 +376,7 @@ DP 的真实参数（-）：
 
 | 想要的效果 | 动哪里 | 代价 |
 | --- | --- | --- |
-| 整体少切一点（行长变长） | 先在**侧边栏**的「✂️ 字幕长度调节」（`st_components/sidebar_setting.py`）里**关掉「按语言自动设置」**，再改 `config.example.yaml` 的 `max_split_length`（只影响阶段二 LLM） | 太大 → step5/step6 对齐变难；开着自动时该值由语言档位决定（中日 30 / 韩 28 / 拉丁 26），手改无效 |
+| 整体少切一点（行长变长） | 先关闭 `subtitle.auto_length_by_language`，再改 `config.yaml` 的 `max_split_length`（只影响阶段二 LLM） | 太大 → step5/step6 对齐变难；开着自动时该值由语言档位决定（中日 30 / 韩 28 / 拉丁 26），手改无效 |
 | 逗号处更少切 | `split_by_comma.py` 的 `<= 3` 门槛（改成 `<= 5` 等） | 硬编码，改后需回归 |
 | 连接词处更少切 | `split_by_connector.py` 的 `context_words` 默认值；或 的 `>= context_words` | 调用处 未显式传参，改默认值即可全局生效 |
 | root 切分更积极 | `split_long_by_root.py` 的 `> 60`、 的 `100`、 的 `30` | 段数目标是最少段数，调窗口比调目标更有效 |

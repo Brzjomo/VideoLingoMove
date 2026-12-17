@@ -9,13 +9,22 @@ source_files:
  - easy_util.py
  - core/pypi_autochoose.py
 status: partially-obsolete
-last_verified: 2026-09-16
+last_verified: 2026-12-18
 ---
 
-> ## ⚠️ 本文的「配音/LLM 旧实现」段落已失效，其余已按现状更正
+> ## ⚠️ 当前状态（2026-12-18 核对；历史段落请以本块为准）
 >
-> - 涉及**已删除的配音链路**的段落一律保留原标注、不再复原：`get_correct_text_prompt`、`core/all_tts_functions/tts_main.py`、`core/step8_1_gen_audio_task.py`、`log_title='tts_correct_text'` 都已不存在（`devdocs/README.md:15` 已声明失效）。
-> - `ask_gpt` 曾在「重构 Round 1」被**重写**，本次「上游 3.0.4 合并」（`afff2bb`）又加了 base_url 归一化与显式超时。本文 §三/§四/§五/§七 已按当前代码逐条核对（取舍理由见 `05-guides/04-已知问题与技术债.md` 的「六」）。
+> - **已删除**：`st.py` / `st_components/` / `batch/` 与旧配音链路（`get_correct_text_prompt`、`core/all_tts_functions/tts_main.py`、`core/step8_1_gen_audio_task.py`、`log_title='tts_correct_text'`）均不存在；文中这些路径仅作历史参考。
+> - **当前 LLM 调用入口仍是 `core/ask_gpt.ask_gpt`**；新增/变更：
+>   - 单次输出上限 `api.max_tokens`（默认 8192），请求超时 `REQUEST_TIMEOUT = 300` 秒；JSON mode 白名单仍为 `llm_support_json` 精确匹配；
+>   - **余额不足识别与熔断（v4.3.44）**：`is_insufficient_balance_error()` 识别 HTTP 402、`insufficient_balance_error`、`insufficient_quota`、`account_overdue`、`payment_required` 及常见中英文余额不足文案（排除普通 429 限流、401、500、超时）；命中后**不重试**、`TaskRunner.signal_balance_error(detail)` 通知同任务并发线程（`check_balance_abort()` / `check_cancel()` 抛 `InsufficientBalanceError`），上层归档 `results/<名>_asr/` 并由队列暂停或切换仅 ASR；
+>   - 每次拿到响应后 `pricing.record_response_usage(stage, response.usage, model=model)` 写入 `core/pricing.Ledger`（按北京时间峰谷逐次计价）；`easy_util` 的 `cached_token_rate=0.3` 估算口径已不再用于出片费用，费用来自真实 usage；
+>   - `step4_2.translate_all` / `utterance_mode` / `step5` / `step5_2` / `subtitle_trim` 会把 `StopTask` / `InsufficientBalanceError` 向上透传，并取消未开始的并发 future；
+>   - `ask_gpt(..., response_json=False)` 同样拦截 `finish_reason == "length"` 截断；JSON 解析失败与业务校验失败分别记录；重试时把上次失败原因回注给模型。
+> - **并发**：`core/workers.api_workers()` 读 `api.max_workers`（默认 8、最大 2500）；本地 CPU 并发 `local.max_workers`（默认 min(8, 核数)）。旧顶层 `max_workers: 1000` 已移除。
+> - **整段翻译**（默认 `translation.utterance_mode=true`）走 `core/utterance_mode.py` 的 `utterance_translate` 分区（`_translate_batch` 批量、`_translate_plain` 单句兜底），不再调用 `translate_faithfulness/expressiveness`；逐句模式仍走 `translate_once.translate_lines`。
+> - `pause_before_translate` 键仍在模板中但**没有读取点**；`TaskRunner.request_review_pause()` 也无调用方。
+> - `easy_util` 仍保留旧 token 累加函数，但当前任务费用以 `pricing.Ledger`（`output/log/cost_ledger.json`、`cost_report.txt`、`output/cost.txt`）为准。
 
 
 # LLM 调用层与提示词工程
@@ -29,8 +38,8 @@ VideoLingo 的所有「智能」能力（按句意切分、术语总结、三步
 | `config.yaml` 已不入库 | `.gitignore:172` 忽略 `config.yaml`；仓库里只有模板 `config.example.yaml`（密钥位是 `YOUR_API_KEY` 之类占位符）。本地 `config.yaml` 由首次 `load_key` 从模板自动复制生成（`core/config_utils.py`） |
 | 密钥可以不落盘 | `load_key` 优先读环境变量 `VIDEOLINGO_<KEY>`（`api.key` → `VIDEOLINGO_API_KEY`，`core/config_utils.py-88`），字符串里的 `${VAR}` 也会被展开 |
 | 未配置的判定 | `is_placeholder`（`core/config_utils.py`）把含 `YOUR_`/`your_`/`密钥`/`<`/`>` 或空串的值视为"未配置"，UI 据此提示 |
-| 仍可能落盘的秘密 | 若把真实密钥写进本地 `config.yaml`（`volcano_asr.access_token`、`tos.access_key`/`secret_key` 等），它仍是明文——只是不再进版本历史 |
-| 已实现的「环境变量回退」范例 | `core/all_whisper_methods/tos_service.py` 读 `TOS_ACCESS_KEY`/`TOS_SECRET_KEY`， 另外接受 `VIDEOLINGO_TOS_ACCESS_KEY`/`VIDEOLINGO_TOS_SECRET_KEY` |
+| 仍可能落盘的秘密 | 若把真实密钥写进本地 `config.yaml`（`api.key`、`deepseek_api.key` 等），它仍是明文——只是不再进版本历史 |
+| 环境变量回退 | `load_key` 统一读 `VIDEOLINGO_<KEY>`（如 `api.key` → `VIDEOLINGO_API_KEY`），并展开值里的 `${VAR}`；`volcano_asr`/`tos_service` 已删除 |
 | 另一处易被忽略 | `.gitignore:208` 是 `*.md`、 是 `!devdocs/**/*.md`：**`devdocs/` 下的文档是被跟踪的**（`git ls-files devdocs` 现有 32 个文件），而仓库其它位置的 `.md` 默认不进 git |
 
 > 💡 建议：不要在本地 `config.yaml` 里填真实密钥，改用 `VIDEOLINGO_API_KEY` 等环境变量（`core/config_utils.py`）；模板里保持 `YOUR_*` 占位符，`is_placeholder` 才能正确提示"未配置"。若历史提交里曾经提交过密钥，仍需轮换并清理历史。
@@ -185,11 +194,12 @@ ask_gpt(prompt, response_json=True, valid_def=None, core/ask_gpt.py
 | `'polish_subs'` | `output/gpt_log/polish_subs.json` | `core/step5_2_polish_subs.py`（`polish_lines`，**每 20 行一次**） | 字幕润色（step5.2，可选，默认关）。**关思考时分区名改成 `polish_subs_nothink`**（见 §5.1） |
 | `'polish_audit'` | `output/gpt_log/polish_audit.json` | `core/step5_2_polish_subs.py`（`_audit_info_changes`，**对确实改动过的行每个批次一次**） | 润色审校：逐 id 判定 `info_changed`。**固定按模型默认档（思考开）跑，不随 `subtitle.polish_thinking` 换分区**，所以只有 `polish_audit` 一个分区（见 §5.1） |
 | `'subtitle_trim'` | `output/gpt_log/subtitle_trim.json` | `core/subtitle_trim.py` | 超长字幕压缩（由 step4_2 在 `duration > min_trim_duration` 时触发，`core/step4_2_translate_all.py`） |
+| `'utterance_translate'` | `output/gpt_log/utterance_translate.json` | `core/utterance_mode.py`（`_translate_group` / `_translate_plain`） | 整段翻译模式的批量翻译（默认链路） |
 | `'translate_faithfulness'` | `output/gpt_log/translate_faithfulness.json` | `core/translate_once.py`（`f'translate_{step_name}'`，`step_name='faithfulness'`） | 直译阶段 |
 | `'translate_expressiveness'` | `output/gpt_log/translate_expressiveness.json` | `core/translate_once.py`（`step_name='expressiveness'`） | 反思+意译阶段 |
 | `'error'` | `output/gpt_log/error.json` | `core/ask_gpt.py`（解析失败）、（校验失败） | 排错第一现场 |
 | `'default'` | `output/gpt_log/default.json` | 无显式调用点，仅 `core/ask_gpt.py` 的默认参数值 | 一旦有代码漏传 `log_title`，日志会混进同一个文件 |
-| `None` 或 `'None'`（**字符串**） | **不写文件、也不读缓存** | `st_components/sidebar_setting.py`、`batch/utils/gui.py`、`batch/utils/batch_processor.py`（后两者同时传 `use_cache=False`） | API 连通性自测，故意不留痕；见 `NO_LOG_TITLES`（`core/ask_gpt.py`） |
+| `None` 或 `'None'`（**字符串**） | **不写文件、也不读缓存** | 连通性自测（`use_cache=False` 的调用方） | 故意不留痕；见 `NO_LOG_TITLES`（`core/ask_gpt.py`） |
 
 > ⚠️ 注意两点：① **不存在名为 `translation` 的 log_title**，翻译相关日志只有 `translate_faithfulness` / `translate_expressiveness` 两个；② `'tts_correct_text'` 与 `core/all_tts_functions/tts_main.py` 属于**已删除的配音链路**，现已无对应代码。
 
@@ -413,12 +423,12 @@ response_format = {"type": "json_object"} if response_json and model in llm_supp
 | `whisper.language` | `'zh'` | **源语言的唯一判定入口**：`get_source_language` 以它为准，仅 `'auto'` 时回退 `detected_language`（`core/config_utils.py`）；被 5 个提示词/工具处读取（`core/prompts_storage.py`） |
 | `whisper.detected_language` | `'zh'` | ASR 写回的真实检测语言（`core/all_whisper_methods/whisperX_utils.py` 的 `save_language`）；`update_key("whisper.language", ...)` 时会被原子同步（`core/config_utils.py`） |
 | `summary_length` | `8000` | `core/step4_1_summarize.py` 截断送入总结的字符数；改它=改 prompt=缓存失效 |
-| `max_workers` | `1000` | 并发线程数：`core/step3_2_splitbymeaning.py`（`parallel_split_sentences` 的调用处）、`core/step4_2_translate_all.py`、`core/step5_splitforsub.py` |
+| `api.max_workers` | `8`（最大 2500） | LLM 并发；由 `core/workers.api_workers()` 统一读取，`step3_2`/`step4_2`/`step5`/`step5_2`/`utterance_mode`/`subtitle_trim` 共用。本地 CPU 并发用 `local.max_workers` |
 | `max_split_length` | 自动档位（中日 30 / 韩 28 / 拉丁 26 / 泰 20） | step3_2 判断"这一行是否需要 LLM 再切"的 token 上限（`core/step3_2_splitbymeaning.py`），同时作为 `get_split_prompt` 的 `word_limit`。取哪个数由 `core/subtitle_limits.py` 按语言决定；关闭"按语言自动设置"后才读 config 里的手填值 |
 | `reflect_translate` | `true` | `core/translate_once.py` 决定是否执行「反思+意译」第二步；关闭可省约一半翻译 token，但字幕自然度下降 |
 | `transcription_only` | `false` | `core/step4_2_translate_all.py`：为真时**完全跳过所有翻译 LLM 调用**，直接把源文复制成译文 |
 | `min_trim_duration` | `3.5` | `core/step4_2_translate_all.py`：只有 `duration` 超过它才调 `check_len_then_trim`（即 `subtitle_trim` 提示词） |
-| `pause_before_translate` | `false` | `st.py`：为真时在翻译前 `input` 阻塞等待人工改 `output/log/terminology.json` |
+| `pause_before_translate` | `false` | 当前**无读取点**（历史 Streamlit 术语确认暂停已移除）；保留键仅兼容 |
 | `subtitle.polish_thinking` | `true` | **2026-09-21 新增**。**只管润色调用**：决定 `polish_lines` 是否带 `extra_body={"thinking": {"type": "disabled"}}`（关掉思考；实测 20 行/批 −91% tokens），并顺带让 step5.2 把覆盖率门槛收紧到 0.85；关思考时润色换到 `_nothink` 缓存分区（见 §5.1，所以**切换立即生效**）。审校调用 `_audit_info_changes` **不跟随**这个开关（无 `extra_body` 形参，恒按默认档、恒落 `polish_audit` 分区），见 §5.1 |
 
 ## 七、技术要点与坑
@@ -498,9 +508,9 @@ Remove-Item -Force output\log\translation_results.xlsx, `
 
 ### 7.5 并发与限流
 
-- 默认 `max_workers: 1000`（`config.example.yaml`）对多数云厂商是**远超配额**的：`core/step4_2_translate_all.py` 会一次性把整个视频的所有 chunk 全部 submit，`core/step3_2_splitbymeaning.py` 同样对全部长句并发。触发 429/超时后由 `ask_gpt` 的「2 秒 + 3 次」兜底，失败即整条流水线抛异常（没有队列、没有退避；断点续跑只能靠已写盘的 `gpt_log` 与中间产物，暂停/停止由 `easy_util.check_cancel` + `TaskRunner` 提供，见 `../01-entrypoints/01-Streamlit主应用入口.md`）。
+- 并发由 `core/workers.api_workers()` 读 `api.max_workers` 决定（默认 8，最大 2500）；`step4_2` / `utterance_mode` 对全部 chunk/utterance 提交线程池，`step3_2` 对长句并发、`step5`/`step5_2` 按批次并发。`ask_gpt` 失败时按 `_retry_delay()` 退避重试 3 次；余额不足错误零重试直接熔断（`InsufficientBalanceError`）。
 - `LOCK`（`core/ask_gpt.py`）只保证日志文件读写的互斥，**不是速率限制器**。
-- 若用本地 Ollama，请**手动**把 `max_workers` 调小（如 1）：模板里 `max_workers` 那行已经没有相关注释了，`ollama_api` 块（`config.example.yaml`）也只剩密钥/地址/模型三项。
+- 若用本地 Ollama，请**手动**把 `api.max_workers` 调小（如 1）。
 
 ### 7.6 单条 user message + 无 system message
 
@@ -517,7 +527,7 @@ Remove-Item -Force output\log\translation_results.xlsx, `
 ## 八、扩展点
 
 1. **换 LLM 供应商**
- - 只换同一家/兼容 OpenAI 协议的服务：改 `api.base_url`、`api.key`、`api.model` 三个键即可，UI 路径是侧边栏「LLM 配置」（`st_components/sidebar_setting.py`，模型选择在），或「一键切换配置」下拉（→ `apply_config`，把 `deepseek_api/qwen_api/siliconflow_api/ollama_api` 的值 `assign_key` 覆盖到 `api.*`）。
+ - 只换同一家/兼容 OpenAI 协议的服务：改 `api.base_url`、`api.key`、`api.model` 三个键即可，UI 路径是「设置… → 大模型与计费」（`app/settings.py`）；`deepseek_api/qwen_api/siliconflow_api/ollama_api` 预设池仍在 config 中但当前 UI 不提供一键切换。
  - 新模型若不支持 `response_format: json_object`，**不要**加进 `llm_support_json`（它是**逐模型精确匹配的列表**，不是布尔开关，见 §5.3）；但要意识到此时 JSON 合规性只靠 `json_repair` 兜底。
  - 需要自定义 header / query / 超时：`core/ask_gpt.py` 是唯一构造 client 与请求参数的地方，`OpenAI(api_key=..., base_url=fix_base_url(...))` 之外要加参数只能改这里；超时已由 的 `timeout=REQUEST_TIMEOUT` 统一给出，改超时只需改 的常量。
 2. **新增一个提示词**
@@ -533,8 +543,7 @@ Remove-Item -Force output\log\translation_results.xlsx, `
  - 加大上下文：`core/step4_2_translate_all.py` 只取前文末 3 行、后文前 2 行；`split_chunks_by_chars(chunk_size=600, max_i=10)`决定 chunk 粒度（该函数的两个参数都是**必填**、没有默认值，定义在）。
  - `summary_length`（`config.example.yaml`）越大，总结看到的上下文越全，但首轮 token 成本越高。
 4. **调并发**
- - 改 `max_workers`（`config.example.yaml`），一次性影响断句、翻译、字幕对齐三处 LLM 调用（`core/step3_2_splitbymeaning.py`、`core/step4_2_translate_all.py`、`core/step5_splitforsub.py`）。
- - 想只调 LLM 并发：把这三处的 `load_key("max_workers")` 换成新键（例如 `llm_max_workers`）。
+ - 改 `api.max_workers`（`config.example.yaml`），一次性影响断句、翻译、对齐、润色、整段翻译等所有 LLM 并发（统一经 `core.workers.api_workers()`）；本地 CPU 并发用 `local.max_workers`。
 5. **给缓存加维度（建议）**
  - 现状缓存键是 `(model, prompt)`（`core/ask_gpt.py`），已覆盖"换供应商/换模型"这一最常见的串味场景。
  - > 💡 建议：把缓存键改为 `hash(model + target_language + prompt)` 并在条目里记录 `target_language` 与 `prompt_version`，这样调参时能精确失效而不必手删文件（会让历史日志中所有条目失效一次）。
